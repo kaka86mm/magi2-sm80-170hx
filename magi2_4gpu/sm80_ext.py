@@ -30,6 +30,33 @@ def sm80_a2a_enabled() -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+def _env_flag(name: str, default: str) -> bool:
+    if not sm80_cpp_enabled():
+        return False
+    val = os.environ.get(name, default).strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def sm80_pipe_a2a_enabled() -> bool:
+    """Runtime switch: Track A 4-chunk Attention + 4-head MoE compute-comm overlap pipeline."""
+    return _env_flag("MAGI2_PIPE_A2A", "1")
+
+
+def sm80_moe_int8_enabled() -> bool:
+    """Runtime switch: Track B1 Fused W4A8 INT8 block-256 MoE engine."""
+    return _env_flag("MAGI2_MOE_INT8", "0")
+
+
+def sm80_sage_attn_enabled() -> bool:
+    """Runtime switch: Track B2 SM80 SageAttention H8 backend."""
+    return _env_flag("MAGI2_SAGE_ATTN", "0")
+
+
+def sm80_vram_cache_enabled() -> bool:
+    """Runtime switch: VRAM-resident First-Block Cache when free VRAM >= 2.0 GiB."""
+    return _env_flag("MAGI2_VRAM_CACHE", "1")
+
+
 def get_lib() -> Optional[ctypes.CDLL]:
     global _LIB
     if not sm80_cpp_enabled():
@@ -78,6 +105,53 @@ def get_lib() -> Optional[ctypes.CDLL]:
         c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_f, c_vp
     ]
 
+    # --- v0.2 Track A/B bindings ---
+    lib.magi2_moe_int8_init_lut.argtypes = [c_i]
+    lib.magi2_a2a_run_async.argtypes = [c_vp, c_vp, c_vp, c_sz, c_vp, c_i]
+    lib.magi2_a2a_wait.argtypes = [c_vp, c_vp, c_i]
+    lib.magi2_linear_2part_bf16.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_vp
+    ]
+    lib.magi2_gather_rows_i32.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+    lib.magi2_weighted_scatter_add_i32.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i64, c_vp]
+    lib.magi2_f32_to_bf16_u4.argtypes = [c_vp, c_vp, c_i64, c_vp]
+    lib.magi2_moe_count_and_perm_e256.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp
+    ]
+    lib.magi2_moe_extract_head_s2h.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_vp]
+    lib.magi2_moe_insert_head_h2s.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_vp]
+    lib.magi2_transpose_s2h_u4.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_vp]
+    lib.magi2_transpose_h2s_u4.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_vp]
+    lib.magi2_mhc_sinkhorn20_n4.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_f, c_vp]
+    lib.magi2_mhc_pre_mix_n4.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+    lib.magi2_mhc_pre_mix_rmsnorm_n4.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_f, c_vp
+    ]
+    lib.magi2_mhc_post_n4_inplace.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+    lib.magi2_qkv_norm_rope_pack_s2h_chunk.argtypes = (
+        [c_vp] * 6 + [c_i] * 11 + [c_f] * 2 + [c_vp]
+    )
+    lib.magi2_h2s_perm_sigmoid_gate_chunk.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_i, c_vp
+    ]
+    lib.magi2_moe_route_exact_1head.argtypes = [c_vp] * 9 + [c_i] * 3 + [c_f, c_vp]
+    lib.magi2_unpack_w4a8_to_i8.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_vp
+    ]
+    lib.magi2_fwht256_to_i8_blk256.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_i64, c_vp]
+    lib.magi2_gather_rows_i8_blk256.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+    lib.magi2_moe_gate_up_swiglu_fwht_i8.argtypes = (
+        [c_vp] * 6 + [c_i] + [c_vp] * 2 + [c_i] * 3 + [c_vp]
+    )
+    lib.magi2_moe_down_i8_blk256.argtypes = (
+        [c_vp] * 6 + [c_i] + [c_vp] + [c_i] * 3 + [c_vp]
+    )
+    lib.magi2_sage_attn_ws_bytes.argtypes = [c_i, c_i, c_i]
+    lib.magi2_sage_attn_ws_bytes.restype = c_sz
+    lib.magi2_sage_attn_d128.argtypes = (
+        [c_vp] * 6 + [c_sz] + [c_i] * 5 + [c_f, c_vp]
+    )
+
     _LIB = lib
     return _LIB
 
@@ -93,6 +167,7 @@ def ensure_lut_init(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     if idx not in _LUT_INIT_DEVS:
         lib.magi2_sm80_init_lut(int(idx))
+        lib.magi2_moe_int8_init_lut(int(idx))
         _LUT_INIT_DEVS.add(idx)
     return True
 
@@ -143,6 +218,33 @@ def dual_island_all_to_all(recv: Tensor, send: Tensor) -> bool:
         return True
     lib.magi2_a2a_run(h, send.data_ptr(), recv.data_ptr(), q_bytes, _stream_ptr(send.device))
     return True
+
+
+def dual_island_all_to_all_async(recv: Tensor, send: Tensor, slot_id: int) -> bool:
+    """Enqueue async Dual-Island A2A on internal high-priority s_comm stream (slot_id in 0..7)."""
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None:
+        return False
+    total_bytes = send.numel() * send.element_size()
+    if total_bytes % 4 != 0:
+        return False
+    q_bytes = total_bytes // 4
+    if q_bytes == 0:
+        return True
+    lib.magi2_a2a_run_async(
+        h, send.data_ptr(), recv.data_ptr(), q_bytes, _stream_ptr(send.device), int(slot_id)
+    )
+    return True
+
+
+def dual_island_all_to_all_wait(slot_id: int, device: torch.device) -> None:
+    """Make the current stream wait for an async Dual-Island A2A slot."""
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None or device.type != "cuda":
+        return
+    lib.magi2_a2a_wait(h, _stream_ptr(device), int(slot_id))
 
 
 def shutdown_sm80_ext() -> None:
@@ -437,3 +539,663 @@ def moe_route_exact_cpp(
         s, lh, e, d, float(route_scale), _stream_ptr(dev),
     )
     return probs, ids
+
+
+# =========================================================================
+# v0.2 Track A / B1 / B2 typed wrappers
+# =========================================================================
+
+def linear_2part_bf16_cpp(
+    x_bf16: Tensor,
+    w_hi: Tensor,
+    w_lo: Tensor,
+    bias: Optional[Tensor] = None,
+    out_buf: Optional[Tensor] = None,
+) -> Tensor:
+    """2-part BF16-TC exact FP32 linear: [T, K] bf16 @ [N, K]^T -> [T, N] fp32."""
+    lib = get_lib()
+    assert lib is not None
+    pool = get_cublas_pool(x_bf16.device)
+    assert pool is not None
+    x_c = x_bf16 if x_bf16.is_contiguous() else x_bf16.contiguous()
+    w_hi_c = w_hi if w_hi.is_contiguous() else w_hi.contiguous()
+    w_lo_c = w_lo if w_lo.is_contiguous() else w_lo.contiguous()
+    t_len, k = int(x_c.shape[0]), int(x_c.shape[1])
+    n_dim = int(w_hi_c.shape[0])
+    if out_buf is not None:
+        out = out_buf.view(-1)[: t_len * n_dim].view(t_len, n_dim)
+    else:
+        out = torch.empty((t_len, n_dim), dtype=torch.float32, device=x_c.device)
+    if t_len == 0 or n_dim == 0:
+        return out
+    bias_ptr = 0
+    if bias is not None:
+        b = bias if bias.dtype == torch.float32 else bias.float()
+        b = b if b.is_contiguous() else b.contiguous()
+        bias_ptr = b.data_ptr()
+    lib.magi2_linear_2part_bf16(
+        pool,
+        x_c.data_ptr(),
+        w_hi_c.data_ptr(),
+        w_lo_c.data_ptr(),
+        bias_ptr,
+        out.data_ptr(),
+        t_len,
+        n_dim,
+        k,
+        _stream_ptr(x_c.device),
+    )
+    return out
+
+
+def qkv_norm_rope_pack_s2h_chunk_cpp(
+    qkv: Tensor,
+    qw: Tensor,
+    kw: Tensor,
+    inv_perm: Tensor,
+    rope: Tensor,
+    send: Tensor,
+    hq: int,
+    hkv: int,
+    q_lo: int,
+    q_cnt: int,
+    kv_lo: int,
+    kv_cnt: int,
+    sizes: list[int],
+    q_eps: float = 1e-6,
+    k_eps: float = 1e-6,
+) -> None:
+    """Fused strided QKV [rows, (4*hq+8*hkv)*128] -> Send [4, rows, q_cnt+2*kv_cnt, 128]."""
+    lib = get_lib()
+    assert lib is not None
+    rows = int(qkv.shape[0])
+    d = 128
+    rope_dim = int(rope.shape[-1])
+    num_mod = int(qw.numel()) // d
+    s0 = int(sizes[0]) if len(sizes) >= 1 else rows
+    s1 = int(sizes[1]) if len(sizes) >= 2 else 0
+    if rows == 0:
+        return
+    lib.magi2_qkv_norm_rope_pack_s2h_chunk(
+        qkv.data_ptr(),
+        qw.data_ptr(),
+        kw.data_ptr(),
+        inv_perm.data_ptr(),
+        rope.data_ptr(),
+        send.data_ptr(),
+        rows,
+        int(hq),
+        int(hkv),
+        int(q_lo),
+        int(q_cnt),
+        int(kv_lo),
+        int(kv_cnt),
+        rope_dim,
+        s0,
+        s1,
+        num_mod,
+        float(q_eps),
+        float(k_eps),
+        _stream_ptr(qkv.device),
+    )
+
+
+def h2s_perm_sigmoid_gate_chunk_cpp(
+    recv_chunk: Tensor,
+    perm: Tensor,
+    gate: Tensor,
+    out: Tensor,
+    h_loc_tot: int,
+    h_lo: int,
+) -> None:
+    """Recv_chunk [ws, s, h_cnt, D] -> heads [rk*h_loc_tot + h_lo .. +h_cnt) in Out."""
+    lib = get_lib()
+    assert lib is not None
+    ws, s, h_cnt, d = (int(recv_chunk.shape[i]) for i in range(4))
+    if s == 0 or ws == 0 or h_cnt == 0 or d == 0:
+        return
+    lib.magi2_h2s_perm_sigmoid_gate_chunk(
+        recv_chunk.data_ptr(),
+        perm.data_ptr(),
+        gate.data_ptr(),
+        out.data_ptr(),
+        s,
+        ws,
+        int(h_loc_tot),
+        int(h_lo),
+        h_cnt,
+        d,
+        _stream_ptr(recv_chunk.device),
+    )
+
+
+def moe_extract_head_s2h_cpp(
+    x_shd: Tensor, send_head: Tensor, head_idx: int, ws: int = 4
+) -> None:
+    lib = get_lib()
+    assert lib is not None
+    s, h_tot, d = int(x_shd.shape[0]), int(x_shd.shape[1]), int(x_shd.shape[2])
+    l_h = h_tot // int(ws)
+    if s == 0:
+        return
+    lib.magi2_moe_extract_head_s2h(
+        x_shd.data_ptr(),
+        send_head.data_ptr(),
+        s,
+        int(ws),
+        l_h,
+        int(head_idx),
+        d,
+        _stream_ptr(x_shd.device),
+    )
+
+
+def moe_insert_head_h2s_cpp(
+    recv_head: Tensor, out_shd: Tensor, head_idx: int, ws: int = 4
+) -> None:
+    lib = get_lib()
+    assert lib is not None
+    s, h_tot, d = int(out_shd.shape[0]), int(out_shd.shape[1]), int(out_shd.shape[2])
+    l_h = h_tot // int(ws)
+    if s == 0:
+        return
+    lib.magi2_moe_insert_head_h2s(
+        recv_head.data_ptr(),
+        out_shd.data_ptr(),
+        s,
+        int(ws),
+        l_h,
+        int(head_idx),
+        d,
+        _stream_ptr(out_shd.device),
+    )
+
+
+def transpose_s2h_u4_cpp(x_shd: Tensor, send_wshd: Tensor) -> None:
+    lib = get_lib()
+    assert lib is not None
+    ws, s, h_loc, d = (int(send_wshd.shape[i]) for i in range(4))
+    if s == 0:
+        return
+    lib.magi2_transpose_s2h_u4(
+        x_shd.data_ptr(), send_wshd.data_ptr(), s, ws, h_loc, d, _stream_ptr(x_shd.device)
+    )
+
+
+def transpose_h2s_u4_cpp(recv_wshd: Tensor, out_shd: Tensor) -> None:
+    lib = get_lib()
+    assert lib is not None
+    ws, s, h_loc, d = (int(recv_wshd.shape[i]) for i in range(4))
+    if s == 0:
+        return
+    lib.magi2_transpose_h2s_u4(
+        recv_wshd.data_ptr(), out_shd.data_ptr(), s, ws, h_loc, d, _stream_ptr(recv_wshd.device)
+    )
+
+
+def moe_count_and_perm_e256_cpp(
+    ids_i64: Tensor,
+    probs_f32: Tensor,
+    counts_buf: Tensor,
+    offsets_buf: Tensor,
+    sorted_toks_buf: Tensor,
+    sorted_wts_buf: Tensor,
+) -> None:
+    lib = get_lib()
+    assert lib is not None
+    s_len, top_k = int(ids_i64.shape[0]), int(ids_i64.shape[1])
+    if s_len == 0:
+        return
+    lib.magi2_moe_count_and_perm_e256(
+        ids_i64.data_ptr(),
+        probs_f32.data_ptr(),
+        counts_buf.data_ptr(),
+        offsets_buf.data_ptr(),
+        sorted_toks_buf.data_ptr(),
+        sorted_wts_buf.data_ptr(),
+        s_len,
+        top_k,
+        _stream_ptr(ids_i64.device),
+    )
+
+
+def gather_rows_i32_cpp(
+    src: Tensor, idx_i32: Tensor, out_buf: Optional[Tensor] = None
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    m = int(idx_i32.numel())
+    d = int(src.shape[1])
+    if out_buf is not None:
+        out = out_buf.view(-1)[: m * d].view(m, d)
+    else:
+        out = torch.empty((m, d), dtype=src.dtype, device=src.device)
+    if m > 0:
+        lib.magi2_gather_rows_i32(
+            src.data_ptr(), idx_i32.data_ptr(), out.data_ptr(), m, d, _stream_ptr(src.device)
+        )
+    return out
+
+
+def weighted_scatter_add_i32_cpp(
+    src_bf16: Tensor,
+    toks_i32: Tensor,
+    wts_f32: Tensor,
+    dst_fp32_head_view: Tensor,
+) -> None:
+    lib = get_lib()
+    assert lib is not None
+    m, d = int(src_bf16.shape[0]), int(src_bf16.shape[1])
+    if m == 0:
+        return
+    lib.magi2_weighted_scatter_add_i32(
+        src_bf16.data_ptr(),
+        toks_i32.data_ptr(),
+        wts_f32.data_ptr(),
+        dst_fp32_head_view.data_ptr(),
+        m,
+        d,
+        int(dst_fp32_head_view.stride(0)),
+        _stream_ptr(src_bf16.device),
+    )
+
+
+def f32_to_bf16_cpp(in_f32: Tensor, out_bf16: Optional[Tensor] = None) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    n_elems = int(in_f32.numel())
+    if out_bf16 is not None:
+        out = out_bf16.view(-1)[:n_elems].view(in_f32.shape)
+    else:
+        out = torch.empty(in_f32.shape, dtype=torch.bfloat16, device=in_f32.device)
+    if n_elems > 0:
+        lib.magi2_f32_to_bf16_u4(
+            in_f32.data_ptr(), out.data_ptr(), n_elems, _stream_ptr(in_f32.device)
+        )
+    return out
+
+
+def moe_route_exact_1head_cpp(
+    x_sd: Tensor,
+    w_hi: Tensor,
+    w_mid: Tensor,
+    w_lo: Tensor,
+    bias: Tensor,
+    route_scale: float,
+    logits_buf: Tensor,
+    probs_buf: Optional[Tensor] = None,
+    ids_buf: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    lib = get_lib()
+    assert lib is not None
+    pool = get_cublas_pool(x_sd.device)
+    assert pool is not None
+    s_len, d = int(x_sd.shape[0]), int(x_sd.shape[1])
+    e = int(w_hi.shape[0])
+    dev = x_sd.device
+    if probs_buf is not None:
+        probs = probs_buf.view(-1)[: s_len * 8].view(s_len, 8)
+    else:
+        probs = torch.empty((s_len, 8), dtype=torch.float32, device=dev)
+    if ids_buf is not None:
+        ids = ids_buf.view(-1)[: s_len * 8].view(s_len, 8)
+    else:
+        ids = torch.empty((s_len, 8), dtype=torch.int64, device=dev)
+    if s_len > 0:
+        lib.magi2_moe_route_exact_1head(
+            pool,
+            x_sd.data_ptr(),
+            w_hi.data_ptr(),
+            w_mid.data_ptr(),
+            w_lo.data_ptr(),
+            bias.data_ptr(),
+            logits_buf.data_ptr(),
+            probs.data_ptr(),
+            ids.data_ptr(),
+            s_len,
+            e,
+            d,
+            float(route_scale),
+            _stream_ptr(dev),
+        )
+    return probs, ids
+
+
+def mhc_sinkhorn20_n4_cpp(
+    h_fp32: Tensor, eps: float = 1e-6
+) -> tuple[Tensor, Tensor, Tensor]:
+    lib = get_lib()
+    assert lib is not None
+    t_len = int(h_fp32.shape[0])
+    dev = h_fp32.device
+    pre_w = torch.empty((t_len, 4), dtype=torch.bfloat16, device=dev)
+    h_post = torch.empty((t_len, 4), dtype=torch.bfloat16, device=dev)
+    h_res = torch.empty((t_len, 4, 4), dtype=torch.bfloat16, device=dev)
+    if t_len > 0:
+        lib.magi2_mhc_sinkhorn20_n4(
+            h_fp32.data_ptr(),
+            pre_w.data_ptr(),
+            h_post.data_ptr(),
+            h_res.data_ptr(),
+            t_len,
+            float(eps),
+            _stream_ptr(dev),
+        )
+    return pre_w, h_post, h_res
+
+
+def mhc_pre_mix_n4_cpp(
+    s_bf16: Tensor, pre_w: Tensor, out_buf: Optional[Tensor] = None
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    if s_bf16.ndim == 3:
+        t_len, n, c = (int(s_bf16.shape[i]) for i in range(3))
+        assert n == 4
+    elif s_bf16.ndim == 2:
+        t_len = int(s_bf16.shape[0])
+        c = int(s_bf16.shape[1]) // 4
+    else:
+        raise ValueError(f"mhc_pre_mix_n4_cpp expects [T,4,C] or [T,4*C], got {tuple(s_bf16.shape)}")
+    if out_buf is not None:
+        out = out_buf.view(-1)[: t_len * c].view(t_len, c)
+    else:
+        out = torch.empty((t_len, c), dtype=torch.bfloat16, device=s_bf16.device)
+    if t_len > 0:
+        lib.magi2_mhc_pre_mix_n4(
+            s_bf16.data_ptr(), pre_w.data_ptr(), out.data_ptr(), t_len, c, _stream_ptr(s_bf16.device)
+        )
+    return out
+
+
+def mhc_pre_mix_rmsnorm_n4_cpp(
+    s_bf16: Tensor,
+    pre_w: Tensor,
+    rms_w: Tensor,
+    sizes: list[int],
+    eps: float = 1e-6,
+    out_buf: Optional[Tensor] = None,
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    t_len = int(s_bf16.shape[0])
+    c = int(s_bf16.shape[-1])
+    num_mod = int(rms_w.numel()) // c if c > 0 else 0
+    s0 = int(sizes[0]) if len(sizes) >= 1 else t_len
+    s1 = int(sizes[1]) if len(sizes) >= 2 else 0
+    if out_buf is not None:
+        out = out_buf.view(-1)[: t_len * c].view(t_len, c)
+    else:
+        out = torch.empty((t_len, c), dtype=torch.bfloat16, device=s_bf16.device)
+    if t_len > 0:
+        lib.magi2_mhc_pre_mix_rmsnorm_n4(
+            s_bf16.data_ptr(),
+            pre_w.data_ptr(),
+            rms_w.data_ptr(),
+            out.data_ptr(),
+            t_len,
+            c,
+            s0,
+            s1,
+            num_mod,
+            float(eps),
+            _stream_ptr(s_bf16.device),
+        )
+    return out
+
+
+def mhc_post_n4_inplace_cpp(
+    s_inout: Tensor, branch_out: Tensor, h_post: Tensor, h_res: Tensor
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    s_c = s_inout if s_inout.is_contiguous() else s_inout.contiguous()
+    t_len = int(s_c.shape[0])
+    c = int(s_c.shape[-1])
+    if t_len == 0:
+        return s_c
+    bo = branch_out if branch_out.is_contiguous() else branch_out.contiguous()
+    hp = h_post if h_post.is_contiguous() else h_post.contiguous()
+    hr = h_res if h_res.is_contiguous() else h_res.contiguous()
+    lib.magi2_mhc_post_n4_inplace(
+        s_c.data_ptr(),
+        bo.data_ptr(),
+        hp.data_ptr(),
+        hr.data_ptr(),
+        t_len,
+        c,
+        _stream_ptr(s_c.device),
+    )
+    return s_c
+
+
+# --- Track B1: W4A8 INT8 block-256 MoE engine ---
+
+def unpack_w4a8_to_i8_cpp(
+    q_bank: Tensor,
+    sr_bank: Tensor,
+    cb: Tensor,
+    expert_ids: Tensor,
+    out_buf: Optional[Tensor] = None,
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    ensure_lut_init(q_bank.device)
+    b_act = int(expert_ids.numel())
+    n_dim = int(q_bank.shape[1])
+    k_half = int(q_bank.shape[2])
+    n_groups = int(sr_bank.shape[2])
+    k_dim = k_half * 2
+    if out_buf is not None:
+        out = out_buf.view(-1)[: b_act * n_dim * k_dim].view(b_act, n_dim, k_dim)
+    else:
+        out = torch.empty((b_act, n_dim, k_dim), dtype=torch.int8, device=q_bank.device)
+    if b_act > 0:
+        lib.magi2_unpack_w4a8_to_i8(
+            q_bank.data_ptr(),
+            sr_bank.data_ptr(),
+            cb.data_ptr(),
+            expert_ids.data_ptr(),
+            out.data_ptr(),
+            b_act,
+            n_dim,
+            k_half,
+            n_groups,
+            _stream_ptr(q_bank.device),
+        )
+    return out
+
+
+def fwht256_to_i8_blk256_cpp(
+    in_bf16: Tensor,
+    out_i8: Optional[Tensor] = None,
+    out_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    lib = get_lib()
+    assert lib is not None
+    ensure_lut_init(in_bf16.device)
+    m, d = int(in_bf16.shape[0]), int(in_bf16.shape[1])
+    assert d % 256 == 0
+    n_sc = d // 256
+    if out_i8 is not None:
+        o_i8 = out_i8.view(-1)[: m * d].view(m, d)
+    else:
+        o_i8 = torch.empty((m, d), dtype=torch.int8, device=in_bf16.device)
+    if out_scales is not None:
+        o_sc = out_scales.view(-1)[: m * n_sc].view(m, n_sc)
+    else:
+        o_sc = torch.empty((m, n_sc), dtype=torch.float32, device=in_bf16.device)
+    if m > 0:
+        lib.magi2_fwht256_to_i8_blk256(
+            in_bf16.data_ptr(),
+            o_i8.data_ptr(),
+            o_sc.data_ptr(),
+            m,
+            d,
+            int(in_bf16.stride(0)),
+            _stream_ptr(in_bf16.device),
+        )
+    return o_i8, o_sc
+
+
+def gather_rows_i8_blk256_cpp(
+    src_i8: Tensor,
+    src_scales: Tensor,
+    idx_i32: Tensor,
+    dst_i8: Optional[Tensor] = None,
+    dst_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    lib = get_lib()
+    assert lib is not None
+    m = int(idx_i32.numel())
+    d = int(src_i8.shape[1])
+    n_sc = d // 256
+    if dst_i8 is not None:
+        o_i8 = dst_i8.view(-1)[: m * d].view(m, d)
+    else:
+        o_i8 = torch.empty((m, d), dtype=torch.int8, device=src_i8.device)
+    if dst_scales is not None:
+        o_sc = dst_scales.view(-1)[: m * n_sc].view(m, n_sc)
+    else:
+        o_sc = torch.empty((m, n_sc), dtype=torch.float32, device=src_i8.device)
+    if m > 0:
+        lib.magi2_gather_rows_i8_blk256(
+            src_i8.data_ptr(),
+            src_scales.data_ptr(),
+            idx_i32.data_ptr(),
+            o_i8.data_ptr(),
+            o_sc.data_ptr(),
+            m,
+            d,
+            _stream_ptr(src_i8.device),
+        )
+    return o_i8, o_sc
+
+
+def moe_gate_up_swiglu_fwht_i8_cpp(
+    x_i8: Tensor,
+    x_scales: Tensor,
+    w_gu_i8: Tensor,
+    w_gu_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    out_h_i8: Optional[Tensor] = None,
+    out_h_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    lib = get_lib()
+    assert lib is not None
+    m = int(x_i8.shape[0])
+    d_in = int(x_i8.shape[1])
+    d_exp = int(w_gu_i8.shape[1]) // 2
+    n_sc = d_exp // 256
+    if out_h_i8 is not None:
+        h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_i8 = torch.empty((m, d_exp), dtype=torch.int8, device=x_i8.device)
+    if out_h_scales is not None:
+        h_sc = out_h_scales.view(-1)[: m * n_sc].view(m, n_sc)
+    else:
+        h_sc = torch.empty((m, n_sc), dtype=torch.float32, device=x_i8.device)
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        lib.magi2_moe_gate_up_swiglu_fwht_i8(
+            x_i8.data_ptr(),
+            x_scales.data_ptr(),
+            w_gu_i8.data_ptr(),
+            w_gu_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            h_i8.data_ptr(),
+            h_sc.data_ptr(),
+            m,
+            d_in,
+            d_exp,
+            _stream_ptr(x_i8.device),
+        )
+    return h_i8, h_sc
+
+
+def moe_down_i8_blk256_cpp(
+    h_i8: Tensor,
+    h_scales: Tensor,
+    w_dn_i8: Tensor,
+    w_dn_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    out_bf16: Optional[Tensor] = None,
+) -> Tensor:
+    lib = get_lib()
+    assert lib is not None
+    m = int(h_i8.shape[0])
+    d_exp = int(h_i8.shape[1])
+    d_out = int(w_dn_i8.shape[1])
+    if out_bf16 is not None:
+        out = out_bf16.view(-1)[: m * d_out].view(m, d_out)
+    else:
+        out = torch.empty((m, d_out), dtype=torch.bfloat16, device=h_i8.device)
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        lib.magi2_moe_down_i8_blk256(
+            h_i8.data_ptr(),
+            h_scales.data_ptr(),
+            w_dn_i8.data_ptr(),
+            w_dn_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            out.data_ptr(),
+            m,
+            d_out,
+            d_exp,
+            _stream_ptr(h_i8.device),
+        )
+    return out
+
+
+# --- Track B2: SM80 SageAttention ---
+
+def sage_attn_ws_bytes(valid: int, hq: int, hkv: int) -> int:
+    lib = get_lib()
+    if lib is None:
+        return 0
+    return int(lib.magi2_sage_attn_ws_bytes(int(valid), int(hq), int(hkv)))
+
+
+def sage_attn_d128_cpp(
+    q_hnd: Tensor,
+    k_hnd: Tensor,
+    v_hnd: Tensor,
+    sinks: Tensor,
+    out_shd: Tensor,
+    workspace: Tensor,
+    out_h_lo: int = 0,
+    sm_scale: Optional[float] = None,
+) -> None:
+    lib = get_lib()
+    assert lib is not None
+    hq, valid, d = (int(q_hnd.shape[i]) for i in range(3))
+    hkv = int(k_hnd.shape[0])
+    assert d == 128
+    out_h_tot = int(out_shd.shape[1])
+    if valid == 0 or hq == 0 or hkv == 0:
+        return
+    if sm_scale is None:
+        sm_scale = 128.0 ** -0.5
+    ws_bytes = int(workspace.numel()) * int(workspace.element_size())
+    lib.magi2_sage_attn_d128(
+        q_hnd.data_ptr(),
+        k_hnd.data_ptr(),
+        v_hnd.data_ptr(),
+        sinks.data_ptr(),
+        out_shd.data_ptr(),
+        workspace.data_ptr(),
+        ws_bytes,
+        valid,
+        hq,
+        hkv,
+        int(out_h_lo),
+        out_h_tot,
+        float(sm_scale),
+        _stream_ptr(q_hnd.device),
+    )

@@ -238,6 +238,38 @@ def build_tile_table_fast(counts: list[int], device: torch.device) -> tuple[Tens
     return tab, bm
 
 
+def build_tile_table_bm64_fast(counts: list[int], device: torch.device) -> Tensor:
+    """Vectorized NumPy tile table with fixed BM=64: returns [num_tiles, 3] int32 (start, end, local_e)."""
+    arr = np.asarray(counts, dtype=np.int32)
+    if arr.size == 0:
+        return torch.empty((0, 3), dtype=torch.int32, device=device)
+    nz_mask = arr > 0
+    nz_counts = arr[nz_mask]
+    if nz_counts.size == 0:
+        return torch.empty((0, 3), dtype=torch.int32, device=device)
+    nz_experts = np.nonzero(nz_mask)[0].astype(np.int32)
+    bm = 64
+    ends = np.cumsum(nz_counts, dtype=np.int32)
+    starts = ends - nz_counts
+    n_tiles = (nz_counts + bm - 1) // bm
+    total_tiles = int(n_tiles.sum())
+    if total_tiles == 0:
+        return torch.empty((0, 3), dtype=torch.int32, device=device)
+    e_rep = np.repeat(nz_experts, n_tiles)
+    end_rep = np.repeat(ends, n_tiles)
+    start_base = np.repeat(starts, n_tiles)
+    cum_t = np.cumsum(n_tiles, dtype=np.int32)
+    tile_in_e = np.arange(total_tiles, dtype=np.int32) - np.repeat(cum_t - n_tiles, n_tiles)
+    start_rep = start_base + tile_in_e * bm
+    tab_np = np.stack((start_rep, end_rep, e_rep), axis=1).astype(np.int32, copy=False)
+    tab = torch.from_numpy(tab_np)
+    if device.type == "cuda":
+        tab = tab.pin_memory().to(device, non_blocking=True)
+    else:
+        tab = tab.to(device)
+    return tab
+
+
 def grouped_mm_sm80(x: Tensor, w: Tensor, tile_table: Tensor, bm: int, out_buf: Tensor | None = None) -> Tensor:
     """GA100 SM80-tuned grouped GEMM: `x` [rows, K] bf16, `w` [B_act, N, K] bf16 -> [rows, N] bf16."""
     rows, k = int(x.shape[0]), int(x.shape[1])
@@ -745,19 +777,25 @@ def fused_hyper_pre_sm80(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tenso
                 del x_f
             offset += sz
 
-    pre_w = torch.empty((t_len, 4), dtype=torch.bfloat16, device=s.device)
-    h_post = torch.empty((t_len, 4), dtype=torch.bfloat16, device=s.device)
-    h_res = torch.empty((t_len, 4, 4), dtype=torch.bfloat16, device=s.device)
-    _mhc_sinkhorn20_logits_n4_kernel[(triton.cdiv(t_len, 64),)](
-        h_all, pre_w, h_post, h_res, t_len, EPS=self.EPS, BLOCK_T=64, num_warps=4
-    )
-    del h_all
+    lib = sm80_ext.get_lib()
+    if lib is not None:
+        pre_w, h_post, h_res = sm80_ext.mhc_sinkhorn20_n4_cpp(h_all, self.EPS)
+        del h_all
+        mixed = sm80_ext.mhc_pre_mix_n4_cpp(s_c, pre_w)
+    else:
+        pre_w = torch.empty((t_len, 4), dtype=torch.bfloat16, device=s.device)
+        h_post = torch.empty((t_len, 4), dtype=torch.bfloat16, device=s.device)
+        h_res = torch.empty((t_len, 4, 4), dtype=torch.bfloat16, device=s.device)
+        _mhc_sinkhorn20_logits_n4_kernel[(triton.cdiv(t_len, 64),)](
+            h_all, pre_w, h_post, h_res, t_len, EPS=self.EPS, BLOCK_T=64, num_warps=4
+        )
+        del h_all
 
-    mixed = torch.empty((t_len, c), dtype=torch.bfloat16, device=s.device)
-    block_c = 256
-    _mhc_pre_mix_n4_kernel[(t_len, triton.cdiv(c, block_c))](
-        s_c, pre_w, mixed, C=c, BLOCK_C=block_c, num_warps=4
-    )
+        mixed = torch.empty((t_len, c), dtype=torch.bfloat16, device=s.device)
+        block_c = 256
+        _mhc_pre_mix_n4_kernel[(t_len, triton.cdiv(c, block_c))](
+            s_c, pre_w, mixed, C=c, BLOCK_C=block_c, num_warps=4
+        )
     return h_post, h_res, mixed
 
 
@@ -784,6 +822,14 @@ def fused_hyper_post_sm80(s: Tensor, out: Tensor, h_post: Tensor, h_res: Tensor)
         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
     t_len, _, c = s.shape
+    lib = sm80_ext.get_lib()
+    if lib is not None:
+        s_c = s.contiguous()
+        if t_len == 0:
+            return s_c
+        return sm80_ext.mhc_post_n4_inplace_cpp(
+            s_c, out.contiguous(), h_post.contiguous(), h_res.contiguous()
+        )
     out_s = torch.empty_like(s)
     if t_len == 0:
         return out_s

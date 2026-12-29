@@ -460,8 +460,11 @@ def main() -> int:
     ap.add_argument("--experts-per-batch", type=int, default=32, help="32 (default, zero-slice 128 MiB scratch), 64, or 128")
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--linear-mode", default="hybrid", choices=["hybrid", "triton_w4a16"])
-    ap.add_argument("--attention-backend", default="Flash H8", choices=["Default", "Flash H8", "Sol Sparse"])
+    ap.add_argument("--attention-backend", default="Flash H8", choices=["Default", "Flash H8", "Sol Sparse", "Sage H8"])
     ap.add_argument("--sol-dense-steps", type=int, default=3, help="Leading dense Flash H8 steps before Sol Sparse kicks in")
+    ap.add_argument("--sage-dense-steps", type=int, default=2, help="Leading exact Flash H8 steps before Sage H8 kicks in")
+    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine (also MAGI2_MOE_INT8=1)")
+    ap.add_argument("--no-pipe-a2a", action="store_true", help="Disable Track A pipelined A2A (sets MAGI2_PIPE_A2A=0 before DiT load)")
     ap.add_argument("--cache-mode", default="Off", choices=["Off", "Fast", "Turbo"])
     ap.add_argument("--decode-tile-size", type=int, default=0, help="0 = full frame with OOM auto-tiling fallback")
     ap.add_argument("--no-fused-mhc", action="store_true", help="Disable fused SM80 Triton mHC/RoPE kernels")
@@ -474,6 +477,8 @@ def main() -> int:
     ap.add_argument("--save-enhanced-prompt", action="store_true", help="Save enhanced Markdown prompt alongside output mp4")
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
+    if args.no_pipe_a2a:
+        os.environ["MAGI2_PIPE_A2A"] = "0"
 
     setup_import_paths(args.magi2_dir, args.comfy_dir, enable_fused_mhc=not args.no_fused_mhc)
 
@@ -503,10 +508,13 @@ def main() -> int:
             reasoning_effort=args.pe_reasoning_effort,
         )
         pe_desc = "off" if args.no_enhance else f"{pe_mdl}(effort={pe_eff})@{pe_url}"
+        dense_warmup = args.sage_dense_steps if args.attention_backend == "Sage H8" else args.sol_dense_steps
         print(
             f"[magi2-4gpu] world_size={ws} | device={torch.cuda.get_device_name(device)} | jobs={len(jobs)} | "
-            f"attn={args.attention_backend}(dense_warmup={args.sol_dense_steps}) | "
-            f"linear={args.linear_mode} | cache={args.cache_mode} | fused_mhc={not args.no_fused_mhc} | pe={pe_desc}",
+            f"attn={args.attention_backend}(dense_warmup={dense_warmup}) | "
+            f"linear={args.linear_mode} | cache={args.cache_mode} | fused_mhc={not args.no_fused_mhc} | "
+            f"moe_int8={args.moe_int8 or os.environ.get('MAGI2_MOE_INT8', '0') == '1'} | "
+            f"pipe_a2a={os.environ.get('MAGI2_PIPE_A2A', '1') != '0'} | pe={pe_desc}",
             flush=True,
         )
 
@@ -571,12 +579,16 @@ def main() -> int:
         linear_mode=args.linear_mode,
         cache_mode=args.cache_mode,
         total_steps=args.steps,
+        moe_int8=(True if args.moe_int8 else None),
     )
 
     _, attn_mod, _, _ = _import_comfy_backend(args.comfy_dir)
 
-    # Stage 3: Denoise all jobs back-to-back, saving CPU latents for Rank-0 decode
+    # Stage 3: Denoise all jobs back-to-back, saving CPU latents for decode
+    # Multi-clip batches distribute decode across all ranks (latents are replicated after seq.forward).
+    parallel_decode = len(jobs) > 1 and ws > 1
     decoded_inputs: list[tuple[dict, torch.Tensor, torch.Tensor, float]] = []
+    my_decoded_inputs: list[tuple[dict, torch.Tensor, torch.Tensor, float]] = []
     for j_idx, (job, cond, (T, A, grid)) in enumerate(zip(jobs, conds, job_grids)):
         holder.reset_cache(total_steps=job["steps"])
 
@@ -622,12 +634,13 @@ def main() -> int:
         with torch.no_grad():
             for i in range(job["steps"]):
                 ts0 = time.time()
-                # Hybrid Sol Sparse: keep leading dense_steps in exact Flash H8 to protect speech & layout
-                step_attn = (
-                    "Flash H8"
-                    if (args.attention_backend == "Sol Sparse" and i < args.sol_dense_steps)
-                    else args.attention_backend
-                )
+                # Hybrid Sol Sparse / Sage H8: keep leading dense_steps in exact Flash H8 to protect speech & layout
+                if args.attention_backend == "Sol Sparse" and i < args.sol_dense_steps:
+                    step_attn = "Flash H8"
+                elif args.attention_backend == "Sage H8" and i < args.sage_dense_steps:
+                    step_attn = "Flash H8"
+                else:
+                    step_attn = args.attention_backend
                 tok = attn_mod.backend.set(step_attn)
                 try:
                     video = hold(video)
@@ -648,7 +661,10 @@ def main() -> int:
                     )
 
         denoise_s = time.time() - t_denoise
-        if parallel.is_main():
+        if parallel_decode:
+            if j_idx % ws == parallel.rank():
+                my_decoded_inputs.append((job, video.detach().cpu(), audio.detach().cpu(), denoise_s))
+        elif parallel.is_main():
             decoded_inputs.append((job, video.detach().cpu(), audio.detach().cpu(), denoise_s))
         del seq, video, audio, refs, first_frame
         torch.cuda.empty_cache()
@@ -660,13 +676,15 @@ def main() -> int:
     torch.cuda.empty_cache()
     parallel.barrier()
 
-    # Stage 4: Rank 0 decodes all clips once with TurboVAED + EAR_VAE
-    if parallel.is_main():
+    # Stage 4: Decode assigned clips with TurboVAED + EAR_VAE (Rank 0 only for single clip,
+    # all ranks in parallel for multi-clip batches)
+    decode_items = my_decoded_inputs if parallel_decode else decoded_inputs
+    if decode_items:
         t_dec = time.time()
         turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
         frames_list: list[np.ndarray] = []
         try:
-            for job, video_cpu, _, _ in decoded_inputs:
+            for job, video_cpu, _, _ in decode_items:
                 frames_list.append(
                     _decode_video_tiled_or_full(
                         turbo_vae, video_cpu, tail_frames(job["fps"]), device, tile_size=args.decode_tile_size
@@ -680,7 +698,7 @@ def main() -> int:
         audio_vae = AudioVAE(str(models_root / "ear_vae"), str(models_root / "audio_latent_stats.safetensors"), device)
         try:
             sr = audio_vae.sample_rate
-            for (job, _, audio_cpu, denoise_s), frames_u8 in zip(decoded_inputs, frames_list):
+            for (job, _, audio_cpu, denoise_s), frames_u8 in zip(decode_items, frames_list):
                 wav = audio_vae.decode(audio_cpu.to(device)).T.float().cpu().numpy()
                 out_p = Path(job["output"]).expanduser().resolve()
                 _save_mp4(frames_u8, wav, job["fps"], sr, out_p)
@@ -695,8 +713,8 @@ def main() -> int:
             torch.cuda.empty_cache()
 
         print(
-            f"[magi2-4gpu] ALL {len(decoded_inputs)} clip(s) finished | decode={time.time() - t_dec:.1f}s | "
-            f"wall_total={time.time() - t_total:.1f}s",
+            f"[magi2-4gpu] Rank {parallel.rank()} finished {len(decode_items)} clip(s) | "
+            f"decode={time.time() - t_dec:.1f}s | wall_total={time.time() - t_total:.1f}s",
             flush=True,
         )
 

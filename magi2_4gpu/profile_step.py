@@ -36,7 +36,12 @@ def main() -> int:
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--save-out", default="")
     ap.add_argument("--compare-out", default="")
+    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine")
+    ap.add_argument("--sage-attn", action="store_true", help="Enable Track B2 SageAttention H8 backend")
+    ap.add_argument("--no-pipe-a2a", action="store_true", help="Disable Track A pipelined A2A (MAGI2_PIPE_A2A=0)")
     args = ap.parse_args()
+    if args.no_pipe_a2a:
+        os.environ["MAGI2_PIPE_A2A"] = "0"
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -54,10 +59,21 @@ def main() -> int:
     _pin_rank_to_local_numa(local_rank)
     is_main = parallel.is_main()
 
+    def _v02_flag(name: str) -> bool:
+        fn = getattr(sm80_ext, name, None)
+        return bool(fn()) if callable(fn) else False
+
+    pipe_a2a = _v02_flag("sm80_pipe_a2a_enabled")
+    moe_int8 = bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled")
+    sage_attn = bool(args.sage_attn)
+    vram_cache = _v02_flag("sm80_vram_cache_enabled")
+
     if is_main:
         print(
             f"\n=== 4-GPU 540P 1-STEP PROFILER | sm80_cpp={sm80_ext.sm80_cpp_enabled()} "
-            f"a2a={sm80_ext.sm80_a2a_enabled()} epb={args.epb} tchunk={args.token_chunk} ===",
+            f"a2a={sm80_ext.sm80_a2a_enabled()} epb={args.epb} tchunk={args.token_chunk} | "
+            f"v0.2: pipe_a2a={pipe_a2a} moe_int8={moe_int8} sage_attn={sage_attn} "
+            f"vram_cache={vram_cache} ===",
             flush=True,
         )
 
@@ -76,6 +92,7 @@ def main() -> int:
         linear_mode="hybrid",
         cache_mode="Off",
         total_steps=2,
+        moe_int8=(True if args.moe_int8 else None),
     )
 
     prof_on = [False]
@@ -161,6 +178,24 @@ def main() -> int:
         orig_k = getattr(mod, kname)
         setattr(mod, kname, lambda *a, _f=orig_k, _t=tag, **kw: _rec(_t, lambda: _f(*a, **kw)))
 
+    # Instrument v0.2 sm80_ext wrappers (guarded so older .so/wrappers stay resilient)
+    for kname, tag in [
+        ("qkv_norm_rope_pack_s2h_chunk_cpp", "attn_qkv_pack"),
+        ("sage_attn_d128_cpp", "attn_sage_h8"),
+        ("unpack_w4a8_to_i8_cpp", "moe_unpack_i8"),
+        ("moe_gate_up_swiglu_fwht_i8_cpp", "moe_gu_swiglu_i8"),
+        ("moe_down_i8_blk256_cpp", "moe_dn_i8"),
+        ("moe_count_and_perm_e256_cpp", "moe_count_perm"),
+        ("weighted_scatter_add_i32_cpp", "moe_scatter"),
+        ("gather_rows_i32_cpp", "moe_gather"),
+        ("gather_rows_i8_blk256_cpp", "moe_gather"),
+        ("fwht256_to_i8_blk256_cpp", "moe_fwht_in"),
+        ("moe_route_exact_1head_cpp", "moe_route"),
+    ]:
+        if hasattr(sm80_ext, kname):
+            orig_k = getattr(sm80_ext, kname)
+            setattr(sm80_ext, kname, lambda *a, _f=orig_k, _t=tag, **kw: _rec(_t, lambda: _f(*a, **kw)))
+
     # Deterministic 540p 12.5fps 5s sequence (exact 32,344 valid tokens!)
     T, A = latent_lengths(5.0, 12.5, ec.vae_stride[0])
     grid = (T, 512 // ec.vae_stride[1], 896 // ec.vae_stride[2])
@@ -174,7 +209,7 @@ def main() -> int:
     audio_ts = _shift(schedule, ec.audio_shift)
     _, attn_mod, _, _ = _import_comfy_backend(comfy_dir)
 
-    tok = attn_mod.backend.set("Flash H8")
+    tok = attn_mod.backend.set("Sage H8" if args.sage_attn else "Flash H8")
     try:
         torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()

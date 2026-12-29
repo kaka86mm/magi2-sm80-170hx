@@ -8,6 +8,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from magi2_4gpu import sm80_ext
 from magi2_4gpu.kernels_sm80 import (
+    build_tile_table_bm64_fast,
     build_tile_table_fast,
     fused_swiglu7_hadamard_triton,
     get_hadamard,
@@ -238,6 +239,333 @@ def main():
         ms_r_cpp = bench(lambda: sm80_ext.moe_route_exact_cpp(xr_in, wh, wm_, wl, rb_w, 5.16, x_hsd_buf, logits_buf), 3, 15)
         print(f"[9] moe_route_exact E={E_r} : top8_match={exact_rate:.4f}% probs_diff={p_diff:.6f} | orig={ms_r_orig:.3f}ms cpp={ms_r_cpp:.3f}ms ({ms_r_orig/ms_r_cpp:.2f}x)", flush=True)
         assert exact_rate >= 99.99, f"router E={E_r} match too low: {exact_rate}%"
+
+    # 10. Fused strided QKV norm/RoPE/pack S2H chunk + chunked H2S perm sigmoid gate
+    rows_10, hq_10, hkv_10 = 256, 8, 2
+    rope_dim_10, half_10 = 96, 48
+    sizes_10 = [128, 64]  # 3 modalities
+    qkv_10 = torch.randn((rows_10, (4 * hq_10 + 8 * hkv_10) * D_h), dtype=torch.bfloat16, device=dev)
+    qkv3_10 = qkv_10.view(rows_10, 4 * hq_10 + 8 * hkv_10, D_h)
+    qw_10 = torch.randn((3 * D_h,), dtype=torch.float32, device=dev) * 0.2 + 1.0
+    kw_10 = torch.randn((3 * D_h,), dtype=torch.float32, device=dev) * 0.2 + 1.0
+    inv_perm_10 = torch.randperm(rows_10, device=dev, dtype=torch.int64)
+    rope_10 = torch.randn((rows_10, rope_dim_10), dtype=torch.float32, device=dev) * 0.3
+    sn_10, cs_10 = rope_10[:, :half_10], rope_10[:, half_10:]
+    ar_10 = torch.arange(rows_10, device=dev)
+    mod_10 = torch.where(ar_10 < sizes_10[0], 0, torch.where(ar_10 < sizes_10[0] + sizes_10[1], 1, 2))
+    src_rows_10 = inv_perm_10
+    for q_lo, q_cnt, kv_lo, kv_cnt in [(0, 4, 0, 1), (4, 4, 0, 0)]:
+        h_chunk = q_cnt + 2 * kv_cnt
+        send_10 = torch.empty((4, rows_10, h_chunk, D_h), dtype=torch.bfloat16, device=dev)
+        sm80_ext.qkv_norm_rope_pack_s2h_chunk_cpp(
+            qkv_10, qw_10, kw_10, inv_perm_10, rope_10, send_10,
+            hq_10, hkv_10, q_lo, q_cnt, kv_lo, kv_cnt, sizes_10,
+        )
+        ref_10 = torch.empty_like(send_10)
+        for r in range(4):
+            for lh in range(h_chunk):
+                if lh < q_cnt:
+                    head = r * hq_10 + q_lo + lh
+                    x = qkv3_10[src_rows_10, head].float()
+                    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+                    w = qw_10.view(3, D_h)[mod_10[src_rows_10]]
+                    xn = x * w
+                    val = torch.cat([
+                        xn[:, :half_10] * cs_10 - xn[:, half_10:2 * half_10] * sn_10,
+                        xn[:, half_10:2 * half_10] * cs_10 + xn[:, :half_10] * sn_10,
+                        xn[:, 2 * half_10:],
+                    ], dim=-1).bfloat16()
+                elif lh < q_cnt + kv_cnt:
+                    head = 4 * hq_10 + r * hkv_10 + kv_lo + (lh - q_cnt)
+                    x = qkv3_10[src_rows_10, head].float()
+                    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+                    w = kw_10.view(3, D_h)[mod_10[src_rows_10]]
+                    xn = x * w
+                    val = torch.cat([
+                        xn[:, :half_10] * cs_10 - xn[:, half_10:2 * half_10] * sn_10,
+                        xn[:, half_10:2 * half_10] * cs_10 + xn[:, :half_10] * sn_10,
+                        xn[:, 2 * half_10:],
+                    ], dim=-1).bfloat16()
+                else:
+                    vh = lh - q_cnt - kv_cnt
+                    head = 4 * hq_10 + 4 * hkv_10 + r * hkv_10 + kv_lo + vh
+                    val = qkv3_10[src_rows_10, head]
+                ref_10[r, :, lh, :] = val
+        d_qkv = (send_10.float() - ref_10.float()).abs().max().item()
+        print(f"[10a] qkv_norm_rope_pack_s2h_chunk(q={q_cnt},kv={kv_cnt}): max_diff={d_qkv:.6f}", flush=True)
+        assert d_qkv <= 0.0625, f"qkv chunk diff {d_qkv}"
+
+    ws_10, s_10, h_loc_tot_10 = 4, rows_10, 16
+    recv_10 = torch.randn((ws_10, s_10, h_loc_tot_10, D_h), dtype=torch.bfloat16, device=dev)
+    perm_10 = torch.argsort(inv_perm_10)
+    gate_10 = torch.randn((s_10, ws_10 * h_loc_tot_10), dtype=torch.float32, device=dev)
+    out_chunked_10 = torch.zeros((s_10, ws_10 * h_loc_tot_10 * D_h), dtype=torch.bfloat16, device=dev)
+    for h_lo in range(0, h_loc_tot_10, 4):
+        recv_chunk = recv_10[:, :, h_lo:h_lo + 4, :].contiguous()
+        sm80_ext.h2s_perm_sigmoid_gate_chunk_cpp(recv_chunk, perm_10, gate_10, out_chunked_10, h_loc_tot_10, h_lo)
+    out_ref_10 = sm80_ext.h2s_perm_sigmoid_gate_cpp(recv_10, perm_10, gate_10)
+    assert torch.equal(out_chunked_10.view_as(out_ref_10), out_ref_10), "h2s chunk mismatch!"
+    print("[10b] h2s_perm_sigmoid_gate_chunk: bit-exact vs full kernel", flush=True)
+
+    # 11. 2-part BF16-TC exact FP32 linear [8086, 6144] -> [8086, 64]
+    T_l, K_l, N_l = 8086, 6144, 64
+    x_l = torch.randn((T_l, K_l), dtype=torch.bfloat16, device=dev)
+    w_l = torch.randn((N_l, K_l), dtype=torch.float32, device=dev) * 0.02
+    w_hi_l, w_lo_l = sm80_ext.split_fp32_to_bf16_2part(w_l)
+    bias_l = torch.randn((N_l,), dtype=torch.float32, device=dev)
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        ref_l = x_l.float() @ w_l.t()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    out_nb = sm80_ext.linear_2part_bf16_cpp(x_l, w_hi_l, w_lo_l)
+    out_b = sm80_ext.linear_2part_bf16_cpp(x_l, w_hi_l, w_lo_l, bias=bias_l)
+    d_nb = (out_nb - ref_l).abs().max().item()
+    d_b = (out_b - (ref_l + bias_l)).abs().max().item()
+    ms_lin = bench(lambda: sm80_ext.linear_2part_bf16_cpp(x_l, w_hi_l, w_lo_l, bias=bias_l), 3, 10)
+    print(f"[11] linear_2part_bf16      : max_diff={d_nb:.6f}/{d_b:.6f} | cpp={ms_lin:.3f}ms", flush=True)
+    assert d_nb < 5e-3 and d_b < 5e-3, f"linear_2part diff {d_nb}/{d_b}"
+
+    # 12. All-C++ zero-spill mHC (sinkhorn20, pre-mix, pre-mix+rmsnorm, in-place post)
+    T_mhc, C_mhc, eps_mhc = 256, 6144, 1e-6
+    h_mhc = torch.randn((T_mhc, 24), dtype=torch.float32, device=dev)
+    pre_w, post_w, res = sm80_ext.mhc_sinkhorn20_n4_cpp(h_mhc, eps=eps_mhc)
+    p_ref = torch.sigmoid(h_mhc[:, :4])
+    q_ref = 2.0 * torch.sigmoid(h_mhc[:, 4:8])
+    m_ref = torch.exp(h_mhc[:, 8:].view(T_mhc, 4, 4) - h_mhc[:, 8:].view(T_mhc, 4, 4).max(-1, keepdim=True).values)
+    m_ref = m_ref / m_ref.sum(-1, keepdim=True) + eps_mhc
+    for _ in range(20):
+        m_ref = m_ref / (m_ref.sum(-2, keepdim=True) + eps_mhc)
+        m_ref = m_ref / (m_ref.sum(-1, keepdim=True) + eps_mhc)
+    d_pre = (pre_w.float() - p_ref).abs().max().item()
+    d_post = (post_w.float() - q_ref).abs().max().item()
+    d_res = (res.float() - m_ref).abs().max().item()
+    print(f"[12a] mhc_sinkhorn20_n4     : max_diff pre={d_pre:.6f} post={d_post:.6f} res={d_res:.6f}", flush=True)
+    assert max(d_pre, d_post, d_res) <= 0.0625
+
+    s_mhc = torch.randn((T_mhc, 4, C_mhc), dtype=torch.bfloat16, device=dev)
+    mix_mhc = sm80_ext.mhc_pre_mix_n4_cpp(s_mhc, pre_w)
+    mix_ref = (s_mhc.float() * pre_w.float()[:, :, None]).sum(1).bfloat16()
+    d_mix = (mix_mhc.float() - mix_ref.float()).abs().max().item()
+    print(f"[12b] mhc_pre_mix_n4        : max_diff={d_mix:.6f}", flush=True)
+    assert d_mix <= 0.0625
+
+    sizes_mhc = [128, 64]
+    rms_w_mhc = torch.randn((3, C_mhc), dtype=torch.float32, device=dev) * 0.2 + 1.0
+    mix_rms = sm80_ext.mhc_pre_mix_rmsnorm_n4_cpp(s_mhc, pre_w, rms_w_mhc, sizes_mhc, eps=eps_mhc)
+    ar_mhc = torch.arange(T_mhc, device=dev)
+    mod_mhc = torch.where(ar_mhc < sizes_mhc[0], 0,
+                          torch.where(ar_mhc < sizes_mhc[0] + sizes_mhc[1], 1, 2))
+    rstd_ref = torch.rsqrt(mix_ref.float().pow(2).mean(-1, keepdim=True) + eps_mhc)
+    mix_rms_ref = (mix_ref.float() * rstd_ref * rms_w_mhc[mod_mhc]).bfloat16()
+    d_mix_rms = (mix_rms.float() - mix_rms_ref.float()).abs().max().item()
+    print(f"[12c] mhc_pre_mix_rmsnorm_n4: max_diff={d_mix_rms:.6f}", flush=True)
+    assert d_mix_rms <= 0.0625
+
+    s_inout = s_mhc.clone()
+    branch_out = torch.randn((T_mhc, C_mhc), dtype=torch.bfloat16, device=dev)
+    s_post = sm80_ext.mhc_post_n4_inplace_cpp(s_inout, branch_out, post_w, res)
+    s_post_ref = (
+        torch.einsum("tij,tjc->tic", res.float(), s_mhc.float())
+        + post_w.float().unsqueeze(-1) * branch_out.float().unsqueeze(1)
+    ).bfloat16()
+    d_post_mhc = (s_post.float() - s_post_ref.float()).abs().max().item()
+    print(f"[12d] mhc_post_n4_inplace   : max_diff={d_post_mhc:.6f}", flush=True)
+    assert d_post_mhc <= 0.0625
+
+    # 13. E=256 counting-sort perm + i32 gather/scatter + f32->bf16
+    S_13, top_k_13 = 512, 8
+    ids_13 = torch.randint(0, 256, (S_13, top_k_13), dtype=torch.int64, device=dev)
+    probs_13 = torch.rand((S_13, top_k_13), dtype=torch.float32, device=dev)
+    counts_13 = torch.empty((256,), dtype=torch.int32, device=dev)
+    offsets_13 = torch.empty((256,), dtype=torch.int32, device=dev)
+    sorted_toks_13 = torch.empty((S_13 * top_k_13,), dtype=torch.int32, device=dev)
+    sorted_wts_13 = torch.empty((S_13 * top_k_13,), dtype=torch.float32, device=dev)
+    sm80_ext.moe_count_and_perm_e256_cpp(
+        ids_13, probs_13, counts_13, offsets_13, sorted_toks_13, sorted_wts_13
+    )
+    counts_ref_13 = torch.bincount(ids_13.flatten(), minlength=256).to(torch.int32)
+    assert torch.equal(counts_13, counts_ref_13), "counts != bincount"
+    offs_end_13, cnts_13 = offsets_13.cpu().tolist(), counts_13.cpu().tolist()
+    starts_13 = []
+    cur_off_13 = 0
+    for c in cnts_13:
+        starts_13.append(cur_off_13)
+        cur_off_13 += c
+    assert offs_end_13 == [s + c for s, c in zip(starts_13, cnts_13)], "offsets end mismatch"
+    stoks_13, swts_13 = sorted_toks_13.cpu().tolist(), sorted_wts_13.cpu().tolist()
+    ids_cpu_13, probs_cpu_13 = ids_13.cpu().tolist(), probs_13.cpu().tolist()
+    exp_by_e = [[] for _ in range(256)]
+    for tok in range(S_13):
+        for k in range(top_k_13):
+            exp_by_e[ids_cpu_13[tok][k]].append((tok, probs_cpu_13[tok][k]))
+    for e in range(256):
+        got = sorted(zip(stoks_13[starts_13[e]:starts_13[e] + cnts_13[e]],
+                         swts_13[starts_13[e]:starts_13[e] + cnts_13[e]]))
+        assert got == sorted(exp_by_e[e]), f"expert {e} perm/weight mismatch"
+    print("[13a] moe_count_and_perm_e256: exact counts + (tok, weight) bins", flush=True)
+
+    src_13 = torch.randn((1024, 512), dtype=torch.bfloat16, device=dev)
+    idx_13 = torch.randint(0, 1024, (4096,), dtype=torch.int32, device=dev)
+    g_i32 = sm80_ext.gather_rows_i32_cpp(src_13, idx_13)
+    assert torch.equal(g_i32, src_13.index_select(0, idx_13.long())), "gather_rows_i32 mismatch"
+    src_s = torch.randn((4096, 512), dtype=torch.bfloat16, device=dev)
+    toks_i32 = torch.randint(0, 512, (4096,), dtype=torch.int32, device=dev)
+    wts_s = torch.rand((4096,), dtype=torch.float32, device=dev)
+    dst_i32 = torch.zeros((512, 4, 512), dtype=torch.float32, device=dev)
+    dst_i64 = torch.zeros_like(dst_i32)
+    sm80_ext.weighted_scatter_add_i32_cpp(src_s, toks_i32, wts_s, dst_i32[:, 2])
+    sm80_ext.weighted_scatter_add_cpp(src_s, toks_i32.long(), wts_s, dst_i64[:, 2])
+    d_sc_i32 = (dst_i32 - dst_i64).abs().max().item()
+    f32_in = torch.randn((65536,), dtype=torch.float32, device=dev)
+    bf_out = sm80_ext.f32_to_bf16_cpp(f32_in)
+    d_f32 = (bf_out.float() - f32_in.bfloat16().float()).abs().max().item()
+    print(f"[13b] gather_i32/scatter_i32/f32_to_bf16: scatter_diff={d_sc_i32:.6f} bf16_diff={d_f32:.6f}", flush=True)
+    assert d_sc_i32 < 1e-4 and d_f32 == 0.0
+
+    # 14. MoE 4-head S2H/H2S transposes + single-head exact router
+    s_14, ws_14, lH_14, D_14 = 128, 4, 4, 512
+    x_shd_14 = torch.randn((s_14, ws_14 * lH_14, D_14), dtype=torch.bfloat16, device=dev)
+    for head_idx in range(lH_14):
+        send_h = torch.empty((ws_14, s_14, D_14), dtype=torch.bfloat16, device=dev)
+        sm80_ext.moe_extract_head_s2h_cpp(x_shd_14, send_h, head_idx, ws=ws_14)
+        ref_h = torch.stack([x_shd_14[:, r * lH_14 + head_idx, :] for r in range(ws_14)], dim=0)
+        assert torch.equal(send_h, ref_h), f"extract_head {head_idx} mismatch"
+        out_h = torch.zeros_like(x_shd_14)
+        sm80_ext.moe_insert_head_h2s_cpp(send_h, out_h, head_idx, ws=ws_14)
+        ref_out = torch.zeros_like(x_shd_14)
+        ref_out[:, head_idx::lH_14] = ref_h.permute(1, 0, 2)
+        assert torch.equal(out_h, ref_out), f"insert_head {head_idx} mismatch"
+    send_full = torch.empty((ws_14, s_14, lH_14, D_14), dtype=torch.bfloat16, device=dev)
+    sm80_ext.transpose_s2h_u4_cpp(x_shd_14, send_full)
+    assert torch.equal(send_full, x_shd_14.view(s_14, ws_14, lH_14, D_14).permute(1, 0, 2, 3).contiguous())
+    out_full = torch.empty_like(x_shd_14)
+    sm80_ext.transpose_h2s_u4_cpp(send_full, out_full)
+    assert torch.equal(out_full, x_shd_14)
+    print("[14a] moe_head_s2h/h2s + transpose_u4: bit-exact", flush=True)
+
+    S_r, E_r, D_r = 2048, 256, 512
+    x_r = torch.randn((S_r, D_r), dtype=torch.bfloat16, device=dev)
+    w_r = torch.randn((E_r, D_r), dtype=torch.float32, device=dev) * 0.05
+    b_r = torch.randn((E_r,), dtype=torch.float32, device=dev) * 0.1
+    wh_r, wm_r, wl_r = sm80_ext.split_fp32_to_bf16_3part(w_r)
+    logits_buf = torch.empty((S_r, E_r), dtype=torch.float32, device=dev)
+    p_1h, i_1h = sm80_ext.moe_route_exact_1head_cpp(x_r, wh_r, wm_r, wl_r, b_r, 5.16, logits_buf)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        scores_ref = torch.sigmoid(x_r.float() @ w_r.t())
+        i_ref = (scores_ref + b_r).topk(8, dim=-1).indices
+        p_ref = F.normalize(scores_ref.gather(-1, i_ref), p=1, dim=-1, eps=1e-12) * 5.16
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    rate_1h = (i_1h == i_ref).float().mean().item() * 100.0
+    p_diff_1h = (p_1h - p_ref).abs().max().item()
+    print(f"[14b] moe_route_exact_1head E={E_r}: top8_match={rate_1h:.4f}% probs_diff={p_diff_1h:.6f}", flush=True)
+    assert rate_1h >= 99.99, f"1-head router match too low: {rate_1h}%"
+
+    # 15. Track B1 full W4A8 INT8 block-256 MoE pipeline vs exact BF16 W4A16 pipeline
+    # Use non-identity e_ids from a 64-expert bank to exercise local_e vs src_e indexing!
+    lE_15, B_15, D_in_15, D_exp_15 = 64, 32, 512, 2048
+    counts_15 = [int(300 + (i * 197) % 1200) for i in range(B_15)]
+    M_15 = sum(counts_15)
+    cb_15 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    e_ids_15 = torch.randperm(lE_15, dtype=torch.int32, device=dev)[:B_15]
+    gu_q = torch.randint(0, 256, (lE_15, 2 * D_exp_15, D_in_15 // 2), dtype=torch.uint8, device=dev)
+    gu_sr = torch.randn((lE_15, 2 * D_exp_15, D_in_15 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc = torch.randn((lE_15, 2 * D_exp_15), dtype=torch.float32, device=dev) * 0.02
+    dn_q = torch.randint(0, 256, (lE_15, D_in_15, D_exp_15 // 2), dtype=torch.uint8, device=dev)
+    dn_sr = torch.randn((lE_15, D_in_15, D_exp_15 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc = torch.randn((lE_15, D_in_15), dtype=torch.float32, device=dev) * 0.02
+    x_15 = torch.randn((M_15, D_in_15), dtype=torch.bfloat16, device=dev) * 0.3
+    toks_15 = torch.randint(0, M_15, (M_15,), dtype=torch.int32, device=dev)
+    tab_15 = build_tile_table_bm64_fast(counts_15, dev)
+
+    def _bf16_moe_pipeline():
+        x_rot = sm80_ext.fwht256_cpp(x_15)
+        rows_rot = sm80_ext.gather_rows_cpp(x_rot, toks_15.long())
+        w_gu = sm80_ext.unpack_w4a8_indexed_cpp(gu_q, gu_sr, gu_sc, cb_15, e_ids_15)
+        gu_out = sm80_ext.moe_gemm_4stream_cpp(rows_rot, w_gu, counts_15)
+        h_rot = sm80_ext.swiglu7_fwht256_cpp(gu_out)
+        w_dn = sm80_ext.unpack_w4a8_indexed_cpp(dn_q, dn_sr, dn_sc, cb_15, e_ids_15)
+        return sm80_ext.moe_gemm_4stream_cpp(h_rot, w_dn, counts_15)
+
+    def _int8_moe_pipeline():
+        x_i8, x_sc = sm80_ext.fwht256_to_i8_blk256_cpp(x_15)
+        rows_i8, rows_sc = sm80_ext.gather_rows_i8_blk256_cpp(x_i8, x_sc, toks_15)
+        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q, gu_sr, cb_15, e_ids_15)
+        h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
+            rows_i8, rows_sc, w_gu_i8, gu_sc, e_ids_15, tab_15
+        )
+        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q, dn_sr, cb_15, e_ids_15)
+        return sm80_ext.moe_down_i8_blk256_cpp(h_i8, h_sc, w_dn_i8, dn_sc, e_ids_15, tab_15)
+
+    dn_out_bf16 = _bf16_moe_pipeline()
+    dn_out_i8 = _int8_moe_pipeline()
+    cos_15 = F.cosine_similarity(dn_out_i8.float().flatten(), dn_out_bf16.float().flatten(), dim=0).item()
+    rel_15 = ((dn_out_i8.float() - dn_out_bf16.float()).pow(2).sum().sqrt()
+              / dn_out_bf16.float().pow(2).sum().sqrt().clamp(min=1e-12)).item()
+    ms_bf16 = bench(_bf16_moe_pipeline, 3, 10)
+    ms_i8 = bench(_int8_moe_pipeline, 3, 10)
+    tops_15 = (6.0 * M_15 * D_exp_15 * D_in_15) / (ms_i8 * 1e-3) / 1e12
+    print(
+        f"[15] W4A8 INT8 MoE (32e, M={M_15}): cosine={cos_15:.6f} rel_L2={rel_15:.6f} | "
+        f"bf16={ms_bf16:.2f}ms int8={ms_i8:.2f}ms ({ms_bf16 / ms_i8:.2f}x, {tops_15:.1f} TOPS)",
+        flush=True,
+    )
+    assert cos_15 >= 0.992, f"INT8 MoE cosine too low: {cos_15}"
+
+    # 16. Track B2 SageAttention d128 native GQA 8:1 + non-64 valid + non-zero sinks
+    valid_16, hq_16, hkv_16 = 4090, 8, 1
+    sm_scale_16 = 128 ** -0.5
+    q_16 = torch.randn((hq_16, valid_16, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    k_16 = torch.randn((hkv_16, valid_16, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    v_16 = torch.randn((hkv_16, valid_16, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_16 = torch.randn((hq_16,), dtype=torch.float32, device=dev) * 0.5
+    ws_16 = torch.empty((sm80_ext.sage_attn_ws_bytes(valid_16, hq_16, hkv_16),), dtype=torch.uint8, device=dev)
+    out_sage = torch.empty((valid_16, hq_16, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.sage_attn_d128_cpp(q_16, k_16, v_16, sinks_16, out_sage, ws_16, out_h_lo=0, sm_scale=sm_scale_16)
+    y_ref, lse_ref, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+        q_16.unsqueeze(0),
+        k_16.expand(hq_16, -1, -1).unsqueeze(0),
+        v_16.expand(hq_16, -1, -1).unsqueeze(0),
+        0.0, False, False, scale=sm_scale_16,
+    )
+    out_ref_16 = torch.empty((valid_16, hq_16, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.flash_sink_rescale_cpp(y_ref[0].contiguous(), lse_ref[0].contiguous(), sinks_16, out_ref_16, lo=0)
+    cos_16 = F.cosine_similarity(out_sage.float().flatten(), out_ref_16.float().flatten(), dim=0).item()
+    rel_16 = ((out_sage.float() - out_ref_16.float()).pow(2).sum().sqrt()
+              / out_ref_16.float().pow(2).sum().sqrt().clamp(min=1e-12)).item()
+    print(f"[16a] sage_attn_d128 GQA8:1 valid={valid_16}: cosine={cos_16:.6f} rel_L2={rel_16:.6f}", flush=True)
+    assert cos_16 >= 0.995, f"SageAttention cosine too low: {cos_16}"
+
+    valid_b, hq_b, hkv_b = 32344, 4, 1
+    q_b = torch.randn((hq_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    k_b = torch.randn((hkv_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    v_b = torch.randn((hkv_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_b = torch.randn((hq_b,), dtype=torch.float32, device=dev) * 0.5
+    ws_b = torch.empty((sm80_ext.sage_attn_ws_bytes(valid_b, hq_b, hkv_b),), dtype=torch.uint8, device=dev)
+    out_b = torch.empty((valid_b, hq_b, 128), dtype=torch.bfloat16, device=dev)
+
+    def _flash_h8_bench():
+        y, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+            q_b.unsqueeze(0),
+            k_b.expand(hq_b, -1, -1).unsqueeze(0),
+            v_b.expand(hq_b, -1, -1).unsqueeze(0),
+            0.0, False, False, scale=sm_scale_16,
+        )
+        sm80_ext.flash_sink_rescale_cpp(y[0].contiguous(), lse[0].contiguous(), sinks_b, out_b, lo=0)
+
+    def _sage_bench():
+        sm80_ext.sage_attn_d128_cpp(q_b, k_b, v_b, sinks_b, out_b, ws_b, out_h_lo=0, sm_scale=sm_scale_16)
+
+    ms_flash = bench(_flash_h8_bench, 3, 10)
+    ms_sage = bench(_sage_bench, 3, 10)
+    print(
+        f"[16b] valid={valid_b} hq={hq_b}: Flash H8={ms_flash:.2f}ms Sage H8={ms_sage:.2f}ms "
+        f"({ms_flash / ms_sage:.2f}x)",
+        flush=True,
+    )
 
     sm80_ext.shutdown_sm80_ext()
     print("\nALL TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
