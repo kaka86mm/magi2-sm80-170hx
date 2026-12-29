@@ -70,22 +70,19 @@ __device__ __forceinline__ void cp_wait() {
 __device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                : "=r"(r0), "=r"(r1)
-               : "r"(smem_u32(p))
-               : "memory");
+               : "r"(smem_u32(p)));
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p))
-               : "memory");
+               : "r"(smem_u32(p)));
 }
 
 __device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(smem_u32(p))
-               : "memory");
+               : "r"(smem_u32(p)));
 }
 
 // SM80 BF16 Tensor Core MMA: D[16,8] += A[16,16] * B[16,8] (B col-major = B_row[8,16])
@@ -124,6 +121,32 @@ __device__ __forceinline__ uint32_t pack_s8x4(int8_t a, int8_t b, int8_t c, int8
          (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
+// Fast 1-instruction SM80 hardware ex2.approx.ftz.f32 (avoids ~15-instr IEEE software wrapper!)
+__device__ __forceinline__ float ex2_approx_f32(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ float rcp_approx_f32(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+// Fast exact [0.0, 1.0] -> [0, 127] int8x4 pack via 1-instr cvt.rni + prmt.b32
+__device__ __forceinline__ uint32_t pack_u01_s8x4(float a, float b, float c, float d) {
+  uint32_t x0, x1, x2, x3, r01, r23, out;
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x0) : "f"(a * 127.0f));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x1) : "f"(b * 127.0f));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x2) : "f"(c * 127.0f));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x3) : "f"(d * 127.0f));
+  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r01) : "r"(x0), "r"(x1));
+  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r23) : "r"(x2), "r"(x3));
+  asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(r01), "r"(r23));
+  return out;
+}
+
 __device__ __forceinline__ uint64_t ld_acq_sys(const uint64_t* p) {
   uint64_t v;
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
@@ -135,21 +158,22 @@ __device__ __forceinline__ void st_rel_sys(uint64_t* p, uint64_t v) {
 }
 
 // Bank-conflict-free XOR swizzle for 16-byte chunks within 64-byte or 128-byte SMEM rows:
-// For 64-byte row (4 chunks of 16B):  swizzle_c16_4(r, c16) = c16 ^ ((r >> 1) & 3) or c16 ^ (r & 3)
-// For 128-byte row (8 chunks of 16B): swizzle_c16_8(r, c16) = c16 ^ (r & 7)
+// 64-byte row = 16 banks (half cycle): rows 0&1 already differ by 16 banks -> XOR with (row >> 1) & 3!
+// 128-byte row = 32 banks (full cycle): rows 0..7 all start at bank 0 -> XOR with (row & 7)!
 __device__ __forceinline__ int swizzle_c16_4(int row, int c16) {
-  return c16 ^ (row & 3);
+  return c16 ^ ((row >> 1) & 3);
 }
 
 __device__ __forceinline__ int swizzle_c16_8(int row, int c16) {
   return c16 ^ (row & 7);
 }
 
-// MAGI-2 clamped SwiGLU7 scalar helper
+// MAGI-2 clamped SwiGLU7 scalar helper (fast hardware ex2 + rcp: 2 SFU ops vs ~20-instr IEEE div!)
 __device__ __forceinline__ float swiglu7_f32(float g, float u) {
   const float gc = fminf(g, 7.0f);
   const float uc = fminf(fmaxf(u, -7.0f), 7.0f);
-  return (gc / (1.0f + __expf(-1.702f * gc))) * (uc + 1.0f);
+  const float sig = rcp_approx_f32(1.0f + ex2_approx_f32(-2.4554669596f * gc));  // -1.702 * log2(e)
+  return (gc * sig) * (uc + 1.0f);
 }
 
 // Kronecker H4^4 warp-butterfly FWHT-256 (0 SMEM, 0 matrix loads)

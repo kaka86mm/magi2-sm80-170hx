@@ -479,7 +479,7 @@ def main():
     dn_sc = torch.randn((lE_15, D_in_15), dtype=torch.float32, device=dev) * 0.02
     x_15 = torch.randn((M_15, D_in_15), dtype=torch.bfloat16, device=dev) * 0.3
     toks_15 = torch.randint(0, M_15, (M_15,), dtype=torch.int32, device=dev)
-    tab_15 = build_tile_table_bm64_fast(counts_15, dev)
+    tab_15 = build_tile_table_bm64_fast(counts_15, dev, bm=128)
 
     def _bf16_moe_pipeline():
         x_rot = sm80_ext.fwht256_cpp(x_15)
@@ -539,7 +539,7 @@ def main():
     print(f"[16a] sage_attn_d128 GQA8:1 valid={valid_16}: cosine={cos_16:.6f} rel_L2={rel_16:.6f}", flush=True)
     assert cos_16 >= 0.995, f"SageAttention cosine too low: {cos_16}"
 
-    valid_b, hq_b, hkv_b = 32344, 4, 1
+    valid_b, hq_b, hkv_b = 32344, 8, 1
     q_b = torch.randn((hq_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5
     k_b = torch.randn((hkv_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5
     v_b = torch.randn((hkv_b, valid_b, 128), dtype=torch.bfloat16, device=dev) * 0.5

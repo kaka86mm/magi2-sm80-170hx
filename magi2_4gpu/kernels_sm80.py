@@ -206,8 +206,53 @@ def _grouped_gemm_sm80_kernel(
     tl.store(Y + row64[:, None] * N + col[None, :], acc.to(tl.bfloat16), mask=row[:, None] < end)
 
 
+_TILE_RING_SLOTS = 16
+_TILE_PIN_CACHE: dict[str, Tensor] = {}
+_TILE_GPU_CACHE: dict[str, Tensor] = {}
+_TILE_RING_IDX: dict[str, int] = {}
+
+
+def clear_tile_cache() -> None:
+    """Release reusable pinned/GPU tile-table ring buffers."""
+    _TILE_PIN_CACHE.clear()
+    _TILE_GPU_CACHE.clear()
+    _TILE_RING_IDX.clear()
+
+
+def _upload_tile_table_ring(
+    start_rep: np.ndarray,
+    end_rep: np.ndarray,
+    e_rep: np.ndarray,
+    device: torch.device,
+) -> Tensor:
+    total_tiles = int(start_rep.shape[0])
+    if device.type != "cuda":
+        tab_np = np.stack((start_rep, end_rep, e_rep), axis=1).astype(np.int32, copy=False)
+        return torch.from_numpy(tab_np).to(device)
+    key = str(device)
+    cap = max(2048, ((total_tiles + 1023) // 1024) * 1024)
+    pin = _TILE_PIN_CACHE.get(key)
+    if pin is None or pin.shape[1] < total_tiles:
+        pin = torch.empty((_TILE_RING_SLOTS, cap, 3), dtype=torch.int32, pin_memory=True)
+        _TILE_PIN_CACHE[key] = pin
+    gpu = _TILE_GPU_CACHE.get(key)
+    if gpu is None or gpu.shape[1] < total_tiles:
+        gpu = torch.empty((_TILE_RING_SLOTS, cap, 3), dtype=torch.int32, device=device)
+        _TILE_GPU_CACHE[key] = gpu
+    slot = _TILE_RING_IDX.get(key, 0) & (_TILE_RING_SLOTS - 1)
+    _TILE_RING_IDX[key] = slot + 1
+    pin_slot = pin[slot, :total_tiles]
+    pin_np = pin_slot.numpy()
+    pin_np[:, 0] = start_rep
+    pin_np[:, 1] = end_rep
+    pin_np[:, 2] = e_rep
+    out = gpu[slot, :total_tiles]
+    out.copy_(pin_slot, non_blocking=True)
+    return out
+
+
 def build_tile_table_fast(counts: list[int], device: torch.device) -> tuple[Tensor, int]:
-    """Vectorized NumPy tile table construction (10x faster than Python nested loops)."""
+    """Vectorized NumPy tile table construction with reusable pinned+GPU ring buffer."""
     arr = np.asarray(counts, dtype=np.int32)
     total_rows = int(arr.sum())
     nz_mask = arr > 0
@@ -231,15 +276,12 @@ def build_tile_table_fast(counts: list[int], device: torch.device) -> tuple[Tens
     tile_in_e = np.arange(total_tiles, dtype=np.int32) - np.repeat(cum_t - n_tiles_per_e, n_tiles_per_e)
     start_rep = start_base + tile_in_e * bm
 
-    tab_np = np.stack((start_rep, end_rep, e_rep), axis=1)
-    tab = torch.from_numpy(tab_np)
-    if device.type == "cuda":
-        tab = tab.pin_memory().to(device, non_blocking=True)
-    return tab, bm
+    return _upload_tile_table_ring(start_rep, end_rep, e_rep, device), bm
 
 
-def build_tile_table_bm64_fast(counts: list[int], device: torch.device) -> Tensor:
-    """Vectorized NumPy tile table with fixed BM=64: returns [num_tiles, 3] int32 (start, end, local_e)."""
+def build_tile_table_bm64_fast(counts: list[int], device: torch.device, bm: int = 64) -> Tensor:
+    """Vectorized NumPy tile table with fixed BM (64 or 128) using a 16-slot ring of
+    reusable pinned+GPU buffers (zero cudaHostAlloc/cudaFreeHost syncs, 100% async-safe!)."""
     arr = np.asarray(counts, dtype=np.int32)
     if arr.size == 0:
         return torch.empty((0, 3), dtype=torch.int32, device=device)
@@ -248,7 +290,6 @@ def build_tile_table_bm64_fast(counts: list[int], device: torch.device) -> Tenso
     if nz_counts.size == 0:
         return torch.empty((0, 3), dtype=torch.int32, device=device)
     nz_experts = np.nonzero(nz_mask)[0].astype(np.int32)
-    bm = 64
     ends = np.cumsum(nz_counts, dtype=np.int32)
     starts = ends - nz_counts
     n_tiles = (nz_counts + bm - 1) // bm
@@ -261,13 +302,7 @@ def build_tile_table_bm64_fast(counts: list[int], device: torch.device) -> Tenso
     cum_t = np.cumsum(n_tiles, dtype=np.int32)
     tile_in_e = np.arange(total_tiles, dtype=np.int32) - np.repeat(cum_t - n_tiles, n_tiles)
     start_rep = start_base + tile_in_e * bm
-    tab_np = np.stack((start_rep, end_rep, e_rep), axis=1).astype(np.int32, copy=False)
-    tab = torch.from_numpy(tab_np)
-    if device.type == "cuda":
-        tab = tab.pin_memory().to(device, non_blocking=True)
-    else:
-        tab = tab.to(device)
-    return tab
+    return _upload_tile_table_ring(start_rep, end_rep, e_rep, device)
 
 
 def grouped_mm_sm80(x: Tensor, w: Tensor, tile_table: Tensor, bm: int, out_buf: Tensor | None = None) -> Tensor:

@@ -140,15 +140,15 @@ void magi2_fwht256_to_i8_blk256(const void* In_bf16, void* Out_i8, void* Scales_
                                 int M, int D, int64_t in_row_stride, void* stream);
 void magi2_gather_rows_i8_blk256(const void* Src_i8, const void* Src_scales, const void* Idx_i32,
                                  void* Dst_i8, void* Dst_scales, int M, int D, void* stream);
-// Fused W_gate_up (INT8 TC m16n8k32) + SwiGLU7 + FWHT-256 + block-256 INT8 quantize!
-// Tile_table: [num_tiles, 3] int32 = (row_start, row_end, local_e) built with BM=64.
+// Fused W_gate_up (INT8 TC m16n8k32, BM=128, BN=128) + SwiGLU7 -> Tmp_h_bf16 -> FWHT-256 + per-token INT8!
+// Tile_table: [num_tiles, 3] int32 = (row_start, row_end, local_e) built with BM=128.
 // E_ids: [B_act] int32 mapping local_e -> global bank expert index in W_gu_sc [lE, 2*D_exp].
 void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
                                       const void* W_gu_i8, const void* W_gu_sc,
                                       const void* E_ids, const void* Tile_table, int num_tiles,
-                                      void* Out_h_i8, void* Out_h_scales,
+                                      void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
                                       int M, int D_in, int D_exp, void* stream);
-// Grouped W_down (INT8 TC m16n8k32) with block-256 H_scales + per-channel W_dn_sc -> BF16
+// Grouped W_down (INT8 TC m16n8k32, BM=128, BN=128) with per-token H_scales + per-channel W_dn_sc -> BF16
 void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               const void* W_dn_i8, const void* W_dn_sc,
                               const void* E_ids, const void* Tile_table, int num_tiles,

@@ -141,7 +141,7 @@ def get_lib() -> Optional[ctypes.CDLL]:
     lib.magi2_fwht256_to_i8_blk256.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_i64, c_vp]
     lib.magi2_gather_rows_i8_blk256.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp]
     lib.magi2_moe_gate_up_swiglu_fwht_i8.argtypes = (
-        [c_vp] * 6 + [c_i] + [c_vp] * 2 + [c_i] * 3 + [c_vp]
+        [c_vp] * 6 + [c_i] + [c_vp] * 3 + [c_i] * 3 + [c_vp]
     )
     lib.magi2_moe_down_i8_blk256.argtypes = (
         [c_vp] * 6 + [c_i] + [c_vp] + [c_i] * 3 + [c_vp]
@@ -1016,15 +1016,14 @@ def fwht256_to_i8_blk256_cpp(
     ensure_lut_init(in_bf16.device)
     m, d = int(in_bf16.shape[0]), int(in_bf16.shape[1])
     assert d % 256 == 0
-    n_sc = d // 256
     if out_i8 is not None:
         o_i8 = out_i8.view(-1)[: m * d].view(m, d)
     else:
         o_i8 = torch.empty((m, d), dtype=torch.int8, device=in_bf16.device)
     if out_scales is not None:
-        o_sc = out_scales.view(-1)[: m * n_sc].view(m, n_sc)
+        o_sc = out_scales.view(-1)[:m]
     else:
-        o_sc = torch.empty((m, n_sc), dtype=torch.float32, device=in_bf16.device)
+        o_sc = torch.empty((m,), dtype=torch.float32, device=in_bf16.device)
     if m > 0:
         lib.magi2_fwht256_to_i8_blk256(
             in_bf16.data_ptr(),
@@ -1049,15 +1048,14 @@ def gather_rows_i8_blk256_cpp(
     assert lib is not None
     m = int(idx_i32.numel())
     d = int(src_i8.shape[1])
-    n_sc = d // 256
     if dst_i8 is not None:
         o_i8 = dst_i8.view(-1)[: m * d].view(m, d)
     else:
         o_i8 = torch.empty((m, d), dtype=torch.int8, device=src_i8.device)
     if dst_scales is not None:
-        o_sc = dst_scales.view(-1)[: m * n_sc].view(m, n_sc)
+        o_sc = dst_scales.view(-1)[:m]
     else:
-        o_sc = torch.empty((m, n_sc), dtype=torch.float32, device=src_i8.device)
+        o_sc = torch.empty((m,), dtype=torch.float32, device=src_i8.device)
     if m > 0:
         lib.magi2_gather_rows_i8_blk256(
             src_i8.data_ptr(),
@@ -1081,21 +1079,25 @@ def moe_gate_up_swiglu_fwht_i8_cpp(
     tile_table: Tensor,
     out_h_i8: Optional[Tensor] = None,
     out_h_scales: Optional[Tensor] = None,
+    tmp_h_bf16: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor]:
     lib = get_lib()
     assert lib is not None
     m = int(x_i8.shape[0])
     d_in = int(x_i8.shape[1])
     d_exp = int(w_gu_i8.shape[1]) // 2
-    n_sc = d_exp // 256
+    if tmp_h_bf16 is not None:
+        h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_tmp = torch.empty((m, d_exp), dtype=torch.bfloat16, device=x_i8.device)
     if out_h_i8 is not None:
         h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
     else:
         h_i8 = torch.empty((m, d_exp), dtype=torch.int8, device=x_i8.device)
     if out_h_scales is not None:
-        h_sc = out_h_scales.view(-1)[: m * n_sc].view(m, n_sc)
+        h_sc = out_h_scales.view(-1)[:m]
     else:
-        h_sc = torch.empty((m, n_sc), dtype=torch.float32, device=x_i8.device)
+        h_sc = torch.empty((m,), dtype=torch.float32, device=x_i8.device)
     num_tiles = int(tile_table.shape[0])
     if num_tiles > 0 and m > 0:
         lib.magi2_moe_gate_up_swiglu_fwht_i8(
@@ -1106,6 +1108,7 @@ def moe_gate_up_swiglu_fwht_i8_cpp(
             e_ids.data_ptr(),
             tile_table.data_ptr(),
             num_tiles,
+            h_tmp.data_ptr(),
             h_i8.data_ptr(),
             h_sc.data_ptr(),
             m,
