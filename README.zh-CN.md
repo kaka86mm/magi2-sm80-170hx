@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero-banner.svg" alt="magi2-ep4-nvlink-170hx — MAGI-2 W4A8 Dual-NV12 EP=4/SP=4 on 4x CMP 170HX 80GB" width="100%"/>
+  <img src="assets/hero-banner.svg" alt="magi2-sm80-170hx — MAGI-2 W4A8 零溢出 SM80 C++ EP=4/SP=4（4× CMP 170HX 80GB）" width="100%"/>
 </p>
 
 <p align="center">
