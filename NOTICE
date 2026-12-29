@@ -1,0 +1,28 @@
+magi2-ep4-nvlink-170hx
+Copyright 2026 kaka86mm
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It provides an original zero-spill SM80 CUDA C++ operator library, Dual-Island
+NV12 + 4-slot full-duplex Copy-Engine DMA all-to-all collective backend, 4-GPU
+all-VRAM Ulysses SP=4 + MoE EP=4 runner, and verification/profiling suite built
+on top of the following upstream open-source projects:
+
+1. SandAI-org/MAGI-2 (https://github.com/SandAI-org/MAGI-2)
+   Official MAGI-2 482B/27B active multimodal audio-video DiT model code,
+   pipeline, and official T2V/I2V prompt enhancement templates.
+
+2. MAGI-2-ComfyUI & comfy-kitchen
+   Provides the Alisson W4A8 checkpoint format (`w4a8_sharded`), W4A8 INT8
+   linear kernels (`comfy_kitchen.w4a8_int8_linear`), Qwen3.5-27B W4A8 text
+   encoder loader, and grouped Flash H8 / Sol Sparse attention dispatch.
+
+3. kaka86mm/dsv41-tp4-nvlink-170hx & kaka86mm/glm53-tp4-nvlink-170hx
+   (https://github.com/kaka86mm/dsv41-tp4-nvlink-170hx) — Apache License 2.0.
+   Provides the Dual-Island NV12-P2P + NUMA-bound Copy-Engine DMA collective
+   design, zero-spill sm_80 kernel conventions, 2-part/3-part BF16 Tensor Core
+   exact FP32 projection pattern, and CMP 170HX Dual-NV12 topology methodology.
+
+4. Model Weights (not redistributed in this repository; retain original licenses):
+   - SandAI MAGI-2 (https://huggingface.co/sand-ai/MAGI-2)
+   - Alisson W4A8 quantized MAGI-2 weights & VAEs

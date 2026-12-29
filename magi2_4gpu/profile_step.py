@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Per-Operator CUDA-Event Profiler & ABBA Numerical Parity Gate for MAGI-2 4x CMP 170HX."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+import torch
+import torch.distributed as dist
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE.parent) not in sys.path:
+    sys.path.insert(0, str(_HERE.parent))
+
+from magi2_4gpu import sm80_ext
+from magi2_4gpu.run_4gpu import _pin_rank_to_local_numa
+from magi2_4gpu.w4a8_ep4 import DistributedW4A8Magi2, _import_comfy_backend, setup_import_paths
+
+
+@torch.no_grad()
+def main() -> int:
+    root_default = os.environ.get("MAGI2_ROOT", str(_HERE.parent))
+    models_default = os.environ.get("MAGI2_MODELS_DIR", "./models/magi2-w4a8")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--magi2-dir", default=os.environ.get("MAGI2_DIR", f"{root_default}/MAGI-2"))
+    ap.add_argument("--comfy-dir", default=os.environ.get("MAGI2_COMFY_DIR", f"{root_default}/MAGI-2-ComfyUI"))
+    ap.add_argument("--models-root", default=models_default)
+    ap.add_argument("--epb", type=int, default=32)
+    ap.add_argument("--token-chunk", type=int, default=8192)
+    ap.add_argument("--save-out", default="")
+    ap.add_argument("--compare-out", default="")
+    args = ap.parse_args()
+
+    magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
+    comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
+    models_root = Path(args.models_root).expanduser().resolve()
+    setup_import_paths(magi2_dir, comfy_dir, enable_fused_mhc=True)
+
+    from inference.common.magi2_config import load_config
+    from inference.infra import parallel
+    from inference.model import magi2 as magi2_mod
+    from inference.pipeline.data_proxy import References, Sequence
+    from inference.pipeline.pipeline import _shift, latent_lengths, sample_noise
+
+    device = parallel.init_distributed()
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    _pin_rank_to_local_numa(local_rank)
+    is_main = parallel.is_main()
+
+    if is_main:
+        print(
+            f"\n=== 4-GPU 540P 1-STEP PROFILER | sm80_cpp={sm80_ext.sm80_cpp_enabled()} "
+            f"a2a={sm80_ext.sm80_a2a_enabled()} epb={args.epb} tchunk={args.token_chunk} ===",
+            flush=True,
+        )
+
+    os.environ["MAGI2_CKPT_ROOT"] = str(models_root)
+    cfg = load_config(f"{magi2_dir}/configs/magi2.json")
+    ec = cfg.evaluation_config
+
+    holder = DistributedW4A8Magi2.load(
+        cfg.arch_config,
+        sharded_dir=models_root / "w4a8_sharded",
+        comfy_dir=comfy_dir,
+        device=device,
+        resident_moe_layers=36,
+        experts_per_batch=args.epb,
+        token_chunk=args.token_chunk,
+        linear_mode="hybrid",
+        cache_mode="Off",
+        total_steps=2,
+    )
+
+    prof_on = [False]
+    events: dict[str, list[tuple[torch.cuda.Event, torch.cuda.Event]]] = defaultdict(list)
+
+    def _rec(name: str, fn):
+        if not prof_on[0]:
+            return fn()
+        e0 = torch.cuda.Event(enable_timing=True)
+        e1 = torch.cuda.Event(enable_timing=True)
+        e0.record()
+        out = fn()
+        e1.record()
+        events[name].append((e0, e1))
+        return out
+
+    # Wrap parallel collectives & fused attention comm/flash
+    orig_s2h = parallel.seq_to_head
+    orig_h2s = parallel.head_to_seq
+    cur_stage = ["other"]
+
+    parallel.seq_to_head = lambda x: _rec(f"{cur_stage[0]}_comm_s2h", lambda: orig_s2h(x))
+    parallel.head_to_seq = lambda x: _rec(f"{cur_stage[0]}_comm_h2s", lambda: orig_h2s(x))
+
+    orig_attn_a2a = holder._attn_a2a
+    holder._attn_a2a = lambda r, s, is_s2h=True: _rec(
+        "attn_comm_s2h" if is_s2h else "attn_comm_h2s", lambda: orig_attn_a2a(r, s, is_s2h)
+    )
+    orig_flash_hnd = holder._flash_h8_hnd
+    holder._flash_h8_hnd = lambda *a, **kw: _rec("attn_flash_h8", lambda: orig_flash_hnd(*a, **kw))
+
+    orig_attn_fn = magi2_mod.attention_with_sinks
+    magi2_mod.attention_with_sinks = lambda *a, **kw: _rec("attn_flash_h8", lambda: orig_attn_fn(*a, **kw))
+
+    for layer in holder.model.block.layers:
+        orig_mhc_a_pre = layer.mhc_attn.pre
+        layer.mhc_attn.pre = lambda s, ctx, f=orig_mhc_a_pre: _rec("mhc_pre", lambda: f(s, ctx))
+        orig_mhc_m_pre = layer.mhc_mlp.pre
+        layer.mhc_mlp.pre = lambda s, ctx, f=orig_mhc_m_pre: _rec("mhc_pre", lambda: f(s, ctx))
+
+        orig_attn_fwd = layer.attention.forward
+        def _mk_attn(f):
+            def _f(x, rope, ctx):
+                cur_stage[0] = "attn"
+                return _rec("attn_total", lambda: f(x, rope, ctx))
+            return _f
+        layer.attention.forward = _mk_attn(orig_attn_fwd)
+
+        orig_mlp_fwd = layer.mlp.forward
+        is_moe = hasattr(layer.mlp, "moe_mlp")
+        def _mk_mlp(f, moe_flag):
+            def _f(x, ctx):
+                cur_stage[0] = "moe" if moe_flag else "dense"
+                return _rec("moe_mlp_total" if moe_flag else "dense_mlp_total", lambda: f(x, ctx))
+            return _f
+        layer.mlp.forward = _mk_mlp(orig_mlp_fwd, is_moe)
+
+        if is_moe:
+            moe = layer.mlp.moe_mlp
+            orig_route = moe._route
+            moe._route = lambda x, f=orig_route: _rec("moe_route", lambda: f(x))
+            orig_exp = moe._experts
+            moe._experts = lambda x, p, i, f=orig_exp: _rec("moe_experts_total", lambda: f(x, p, i))
+            orig_split = layer.mlp.split_linear.forward
+            layer.mlp.split_linear.forward = lambda x, s=None, f=orig_split: _rec("moe_split_merge", lambda: f(x, s))
+            orig_merge = layer.mlp.merge_linear.forward
+            layer.mlp.merge_linear.forward = lambda x, s=None, f=orig_merge: _rec("moe_split_merge", lambda: f(x, s))
+
+    # Instrument C++ and Triton MoE kernels
+    import magi2_4gpu.w4a8_ep4 as ep4_mod
+    for mod, kname, tag in [
+        (ep4_mod, "unpack_w4a8_indexed_triton", "moe_unpack"),
+        (ep4_mod, "grouped_mm_sm80", "moe_grouped_mm"),
+        (ep4_mod, "fused_swiglu7_hadamard_triton", "moe_swiglu_had"),
+        (ep4_mod, "weighted_scatter_add_triton", "moe_scatter"),
+        (sm80_ext, "unpack_w4a8_indexed_cpp", "moe_unpack"),
+        (sm80_ext, "moe_gemm_4stream_cpp", "moe_grouped_mm"),
+        (sm80_ext, "swiglu7_fwht256_cpp", "moe_swiglu_had"),
+        (sm80_ext, "weighted_scatter_add_cpp", "moe_scatter"),
+        (sm80_ext, "gather_rows_cpp", "moe_gather"),
+        (sm80_ext, "fwht256_cpp", "moe_fwht_in"),
+    ]:
+        orig_k = getattr(mod, kname)
+        setattr(mod, kname, lambda *a, _f=orig_k, _t=tag, **kw: _rec(_t, lambda: _f(*a, **kw)))
+
+    # Deterministic 540p 12.5fps 5s sequence (exact 32,344 valid tokens!)
+    T, A = latent_lengths(5.0, 12.5, ec.vae_stride[0])
+    grid = (T, 512 // ec.vae_stride[1], 896 // ec.vae_stride[2])
+    g_cpu = torch.Generator().manual_seed(12345)
+    text_dummy = torch.randn((1656, 5120), generator=g_cpu, dtype=torch.bfloat16).to(device)
+    seq = Sequence(ec.data_proxy_config, grid=grid, fps=12.5, stride=ec.vae_stride[0], audio_len=A, text=text_dummy, refs=References(), device=device)
+    video = sample_noise((1, ec.z_dim, *grid), seed=42, stream="base_video", device=device)[0]
+    audio = sample_noise((1, A, 64), seed=42, stream="base_audio", device=device)[0]
+    schedule = torch.linspace(1.0, 0.0, 17, dtype=torch.float32)
+    video_ts = _shift(schedule, ec.shift)
+    audio_ts = _shift(schedule, ec.audio_shift)
+    _, attn_mod, _, _ = _import_comfy_backend(comfy_dir)
+
+    tok = attn_mod.backend.set("Flash H8")
+    try:
+        torch.cuda.reset_peak_memory_stats(device)
+        t0 = time.time()
+        vv1, va1 = seq.forward(holder.model, video, video_ts[0].repeat(T), audio, audio_t=float(audio_ts[0]))
+        torch.cuda.synchronize(device)
+        if is_main:
+            pk = torch.cuda.max_memory_allocated(device) / (1024**3)
+            print(f"  Warmup Step 1: {time.time() - t0:.2f}s | peak_vram={pk:.2f} GiB", flush=True)
+
+        prof_on[0] = True
+        parallel.barrier()
+        torch.cuda.synchronize(device)
+        t1 = time.time()
+        vv2, va2 = seq.forward(holder.model, video, video_ts[1].repeat(T), audio, audio_t=float(audio_ts[1]))
+        torch.cuda.synchronize(device)
+        step_ms = (time.time() - t1) * 1000.0
+        prof_on[0] = False
+    finally:
+        attn_mod.backend.reset(tok)
+
+    if is_main:
+        pk = torch.cuda.max_memory_allocated(device) / (1024**3)
+        print(f"\n  Profiled Step 2 Wall Time: {step_ms:.1f} ms (valid={seq.valid} tokens, peak_vram={pk:.2f} GiB)", flush=True)
+        print(f"  {'Category':<24} {'Calls':>6} {'Total ms':>10} {'Avg ms':>9} {'% Step':>8}", flush=True)
+        print("  " + "-" * 62, flush=True)
+        rows = []
+        for k, ev_list in events.items():
+            tot = sum(e0.elapsed_time(e1) for e0, e1 in ev_list)
+            rows.append((tot, k, len(ev_list)))
+        for tot, k, cnt in sorted(rows, reverse=True):
+            print(f"  {k:<24} {cnt:>6d} {tot:>10.1f} {tot/cnt:>9.3f} {100.0*tot/step_ms:>7.1f}%", flush=True)
+
+        if args.save_out:
+            Path(args.save_out).parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"vv": vv2.float().cpu(), "va": va2.float().cpu(), "step_ms": step_ms}, args.save_out)
+            print(f"\n  Saved parity snapshot -> {args.save_out}", flush=True)
+        if args.compare_out:
+            ref = torch.load(args.compare_out, map_location="cpu", weights_only=True)
+            for tag, cur, exp in [("v_video", vv2.float().cpu(), ref["vv"]), ("v_audio", va2.float().cpu(), ref["va"])]:
+                diff = (cur - exp).abs()
+                cos = torch.nn.functional.cosine_similarity(cur.flatten(), exp.flatten(), dim=0).item()
+                rel_l2 = (diff.pow(2).sum().sqrt() / exp.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+                print(
+                    f"  PARITY [{tag}]: cosine={cos:.6f} | rel_L2={rel_l2:.6f} | "
+                    f"mean_abs={diff.mean().item():.6f} | max_abs={diff.max().item():.5f}",
+                    flush=True,
+                )
+            print(
+                f"  SPEEDUP vs baseline ({ref['step_ms']:.1f} ms): {ref['step_ms'] / step_ms:.3f}x "
+                f"(saved {ref['step_ms'] - step_ms:.1f} ms/step!)",
+                flush=True,
+            )
+
+    holder.release()
+    parallel.barrier()
+    dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

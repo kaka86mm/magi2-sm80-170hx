@@ -1,0 +1,15 @@
+# Compiled shared library & Python caches
+magi2_4gpu/libmagi2_sm80.so
+__pycache__/
+*.py[cod]
+*.so
+*.o
+
+# Local secrets & generated outputs
+.pe.env
+magi2_4gpu/.pe.env
+outputs/
+*.mp4
+*.wav
+*.pt
+.DS_Store

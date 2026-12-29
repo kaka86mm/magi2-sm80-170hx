@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410">
+  <rect width="1200" height="410" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="408" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="19" font-weight="700">4× CMP 170HX Dual-Island NV12 + 4-Slot Full-Duplex DMA All-to-All &amp; Overlap Architecture</text>
+  <text x="32" y="58" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="12">CUDA_DEVICE_ORDER=PCI_BUS_ID · Auto-detected NV12 P2P + sysfs NUMA mbind · Zero CPU proxy threads</text>
+
+  <!-- Island 0 -->
+  <g transform="translate(32,80)">
+    <rect width="340" height="298" rx="10" fill="#111c33" stroke="#10b981" stroke-width="1.5"/>
+    <text x="16" y="26" fill="#10b981" font-family="ui-monospace,monospace" font-size="12" font-weight="700">ISLAND 0 · NUMA NODE 0 (PCIe Gen3 ×16)</text>
+    <rect x="16" y="42" width="144" height="86" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="88" y="66" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,sans-serif" font-size="14" font-weight="700">GPU 0 (Rank 0)</text>
+    <text x="88" y="86" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">79.3 GiB HBM2e</text>
+    <text x="88" y="104" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">36/36 MoE · H0..3</text>
+
+    <rect x="180" y="42" width="144" height="86" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="252" y="66" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,sans-serif" font-size="14" font-weight="700">GPU 1 (Rank 1)</text>
+    <text x="252" y="86" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">79.3 GiB HBM2e</text>
+    <text x="252" y="104" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">36/36 MoE · H4..7</text>
+
+    <!-- NV12 Bridge -->
+    <line x1="160" y1="85" x2="180" y2="85" stroke="#10b981" stroke-width="4"/>
+    <rect x="76" y="140" width="188" height="32" rx="6" fill="#064e3b" stroke="#10b981"/>
+    <text x="170" y="160" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,monospace" font-size="11" font-weight="700">NV12 P2P IPC · s_nvlink (~0.2ms)</text>
+
+    <!-- Local SHM -->
+    <rect x="16" y="190" width="308" height="90" rx="8" fill="#1e293b" stroke="#f59e0b"/>
+    <text x="170" y="213" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="12" font-weight="700">/dev/shm Island 0 (mbind NUMA 0)</text>
+    <text x="170" y="233" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">4-Slot Ring × 2 MiB Chunks (cudaHostRegister)</text>
+    <text x="170" y="251" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Local D2H Write (0 QPI) + 1-Warp Flag64</text>
+    <text x="170" y="268" text-anchor="middle" fill="#10b981" font-family="ui-monospace,monospace" font-size="11">s_d2h ∥ s_h2d Full-Duplex Copy Engines</text>
+  </g>
+
+  <!-- Cross-QPI Center -->
+  <g transform="translate(388,80)">
+    <rect width="424" height="298" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="212" y="26" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,sans-serif" font-size="14" font-weight="700">Dual-QPI Cross-Island Exchange &amp; Stream Overlap</text>
+
+    <!-- Arrows -->
+    <rect x="24" y="46" width="376" height="58" rx="8" fill="#0f172a" stroke="#f59e0b"/>
+    <text x="212" y="68" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="12" font-weight="700">⇄ Dual-Socket QPI Full-Duplex DMA (9.53 GB/s/GPU) ⇄</text>
+    <text x="212" y="88" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">4-Slot Ev-Gated Pipeline · 1.41–1.43× vs NCCL (torch.equal)</text>
+
+    <!-- MoE Layer Pipeline -->
+    <text x="24" y="130" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">PER-LAYER STREAM TIMELINE (100% OVERLAPPED SHARED+MOD FFN)</text>
+    <rect x="24" y="142" width="110" height="34" rx="5" fill="#0ea5e9"/>
+    <text x="79" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">QKV+A2A+FlashH8</text>
+    <rect x="140" y="142" width="88" height="34" rx="5" fill="#f59e0b"/>
+    <text x="184" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE s2h DMA</text>
+    <rect x="234" y="142" width="106" height="34" rx="5" fill="#6366f1"/>
+    <text x="287" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">4s LPT MoE+FWHT</text>
+    <rect x="346" y="142" width="54" height="34" rx="5" fill="#f59e0b"/>
+    <text x="373" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">h2s</text>
+
+    <!-- Aux stream -->
+    <rect x="140" y="184" width="118" height="28" rx="5" fill="#a78bfa"/>
+    <text x="199" y="202" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">_aux_stream: Shared+Mod FFN (~0ms exposed!)</text>
+
+    <!-- Zero-spill box -->
+    <rect x="24" y="226" width="376" height="56" rx="8" fill="#0f172a" stroke="#10b981"/>
+    <text x="212" y="248" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">17/17 SM80 CUDA C++ Kernels: 0 B Stack · 0 B Spill</text>
+    <text x="212" y="267" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">FWHT H4⁴ (34r) · Unpack (27r) · mHC MMA (54r) · Route E256 (43r)</text>
+  </g>
+
+  <!-- Island 1 -->
+  <g transform="translate(828,80)">
+    <rect width="340" height="298" rx="10" fill="#111c33" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="16" y="26" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">ISLAND 1 · NUMA NODE 1 (PCIe Gen3 ×16)</text>
+    <rect x="16" y="42" width="144" height="86" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="88" y="66" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,sans-serif" font-size="14" font-weight="700">GPU 2 (Rank 2)</text>
+    <text x="88" y="86" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">79.3 GiB HBM2e</text>
+    <text x="88" y="104" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">36/36 MoE · H8..11</text>
+
+    <rect x="180" y="42" width="144" height="86" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="252" y="66" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,sans-serif" font-size="14" font-weight="700">GPU 3 (Rank 3)</text>
+    <text x="252" y="86" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">79.3 GiB HBM2e</text>
+    <text x="252" y="104" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">36/36 MoE · H12..15</text>
+
+    <line x1="160" y1="85" x2="180" y2="85" stroke="#38bdf8" stroke-width="4"/>
+    <rect x="76" y="140" width="188" height="32" rx="6" fill="#0c4a6e" stroke="#38bdf8"/>
+    <text x="170" y="160" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="11" font-weight="700">NV12 P2P IPC · s_nvlink (~0.2ms)</text>
+
+    <rect x="16" y="190" width="308" height="90" rx="8" fill="#1e293b" stroke="#f59e0b"/>
+    <text x="170" y="213" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="12" font-weight="700">/dev/shm Island 1 (mbind NUMA 1)</text>
+    <text x="170" y="233" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">4-Slot Ring × 2 MiB Chunks (cudaHostRegister)</text>
+    <text x="170" y="251" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Local D2H Write (0 QPI) + 1-Warp Flag64</text>
+    <text x="170" y="268" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">s_d2h ∥ s_h2d Full-Duplex Copy Engines</text>
+  </g>
+</svg>

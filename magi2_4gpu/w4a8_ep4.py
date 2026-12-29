@@ -1,0 +1,1301 @@
+"""4-GPU (Ulysses SP=4 + MoE EP=4) resident W4A8 loader & optimized SM80 execution engine for MAGI-2."""
+
+from __future__ import annotations
+
+import gc
+import importlib
+import json
+import os
+import sys
+import time
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Callable, Optional
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from safetensors import safe_open
+from torch import Tensor
+
+from magi2_4gpu import sm80_ext
+from magi2_4gpu.kernels_sm80 import (
+    apply_rope_triton,
+    build_tile_table_fast,
+    fused_hyper_post_sm80,
+    fused_hyper_pre_sm80,
+    fused_rms_norm_sm80,
+    fused_swiglu7_hadamard_triton,
+    grouped_mm_sm80,
+    unpack_w4a8_indexed_triton,
+    weighted_scatter_add_triton,
+)
+
+_ALL_QUANT_SUFFIXES = (
+    "weight",
+    "weight_b2",
+    "weight_r2",
+    "weight_idx",
+    "weight_signs",
+    "weight_s_rel",
+    "weight_s_channel",
+    "weight_codebook",
+    "weight_codebook_b2",
+    "weight_codebook_e8p",
+    "weight_codebook_qtip",
+    "comfy_quant",
+)
+
+_BITS_BY_FORMAT = {
+    "w3a8_int8": 3,
+    "asym_w4a8_int8": 4,
+    "w5a8_int8": 5,
+    "w6a8_int8": 6,
+}
+
+_CACHE_PRESETS: dict[str, tuple[int, int, int, float]] = {
+    # mode: (warmup_steps, tail_steps, max_consecutive_skips, h2_rel_l1_threshold)
+    "Fast": (4, 3, 1, 0.065),
+    "Turbo": (3, 2, 2, 0.080),
+}
+
+
+def setup_import_paths(magi2_dir: str | Path, comfy_dir: str | Path, *, enable_fused_mhc: bool = True) -> None:
+    """Wire SandAI-org/MAGI-2 and MAGI-2-ComfyUI into sys.path and install SM80 fused patches."""
+    os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
+    magi2_s = str(Path(magi2_dir).expanduser().resolve())
+    comfy_parent = str(Path(comfy_dir).expanduser().resolve().parent)
+    if magi2_s not in sys.path:
+        sys.path.insert(0, magi2_s)
+    if comfy_parent not in sys.path:
+        sys.path.insert(0, comfy_parent)
+
+    comfy_pkg = Path(comfy_dir).expanduser().resolve().name
+    pl_mod = importlib.import_module(f"{comfy_pkg}.backend.pipeline")
+    pl_mod.ensure_magi2_imports(magi2_s)
+
+    import inference.model.magi2 as magi2_mod  # type: ignore
+
+    if enable_fused_mhc and not getattr(magi2_mod, "_magi2_sm80_fused_patched", False):
+        magi2_mod.HyperConnection.pre = fused_hyper_pre_sm80
+        magi2_mod.HyperConnection.post = staticmethod(fused_hyper_post_sm80)
+        magi2_mod.RMSNorm.forward = fused_rms_norm_sm80
+        magi2_mod.apply_rope = apply_rope_triton
+        magi2_mod._magi2_sm80_fused_patched = True
+
+
+def _import_comfy_backend(comfy_dir: str | Path):
+    comfy_pkg = Path(comfy_dir).expanduser().resolve().name
+    w4a8_ops = importlib.import_module(f"{comfy_pkg}.backend.w4a8_ops")
+    attn_mod = importlib.import_module(f"{comfy_pkg}.backend.attention")
+    qwen_mod = importlib.import_module(f"{comfy_pkg}.backend.qwen_w4a8")
+    pfmt_mod = importlib.import_module(f"{comfy_pkg}.backend.prompt_format")
+    return w4a8_ops, attn_mod, qwen_mod, pfmt_mod
+
+
+def _set_module_param(root: torch.nn.Module, dotted: str, tensor: Tensor) -> None:
+    parent_name, _, attr = dotted.rpartition(".")
+    parent = root.get_submodule(parent_name) if parent_name else root
+    if attr in parent._buffers:
+        parent._buffers[attr] = tensor
+    else:
+        setattr(parent, attr, torch.nn.Parameter(tensor, requires_grad=False))
+
+
+def _read_comfy_quant(f, key: str) -> dict:
+    raw = bytes(f.get_tensor(key).cpu().tolist())
+    return json.loads(raw.decode("utf-8"))
+
+
+_IOTA_ZERO_CACHE: dict[str, Tensor] = {}
+
+
+def _triton_w4a16_linear(
+    rows: Tensor,
+    q: Tensor,
+    sr: Tensor,
+    sc: Tensor,
+    cb: Optional[Tensor],
+    gs: int,
+    rot: int,
+    w4a8_ops,
+) -> Tensor:
+    """Bit-exact SM80 W4->BF16 rotated unpack + activation Hadamard + BF16 GEMM."""
+    if cb is not None and q.is_cuda:
+        x_bf16 = rows.to(torch.bfloat16)
+        if (
+            sm80_ext.get_lib() is not None
+            and gs == 16
+            and sr.dtype == torch.float8_e4m3fn
+            and (q.shape[1] % 4 == 0)
+        ):
+            if rot == 256 and (x_bf16.shape[1] % 256 == 0):
+                x_rot = sm80_ext.fwht256_cpp(x_bf16.contiguous())
+            else:
+                x_rot = w4a8_ops.rotate_groups(x_bf16, rot) if rot else x_bf16
+            dev_key = str(q.device)
+            z_id = _IOTA_ZERO_CACHE.get(dev_key)
+            if z_id is None:
+                z_id = torch.zeros((1,), dtype=torch.int32, device=q.device)
+                _IOTA_ZERO_CACHE[dev_key] = z_id
+            w_rot = sm80_ext.unpack_w4a8_indexed_cpp(
+                q.unsqueeze(0).contiguous(),
+                sr.unsqueeze(0).contiguous(),
+                sc.unsqueeze(0).contiguous(),
+                cb.contiguous(),
+                z_id,
+            )[0]
+            out = F.linear(x_rot, w_rot)
+            del w_rot
+            return out.to(rows.dtype)
+        if w4a8_ops._can_use_triton(q.device):
+            x_rot = w4a8_ops.rotate_groups(x_bf16, rot) if rot else x_bf16
+            w_rot = w4a8_ops._unpack_w4a8_rotated_triton(
+                q.unsqueeze(0), sr.unsqueeze(0), sc.unsqueeze(0), cb, group_size=gs
+            )[0]
+            out = F.linear(x_rot, w_rot)
+            del w_rot
+            return out.to(rows.dtype)
+    w_bf16 = w4a8_ops.dequant_w4a8(
+        q, sr, sc, cb, group_size=gs, convrot_groupsize=rot, bits=4, out_dtype=torch.bfloat16
+    )
+    out = F.linear(rows.to(torch.bfloat16), w_bf16).to(rows.dtype)
+    del w_bf16
+    return out
+
+
+class DistributedW4A8Magi2:
+    """4-GPU (EP=world_size / SP=world_size) W4A8 MAGI-2 engine optimized for 4x 128-SM CMP 170HX.
+
+    Key optimizations:
+    - Single reusable BF16 MoE weight scratch buffer shared sequentially between W_gate_up and W_down
+      (cuts scratch VRAM 33% -> supports epb=128 in 512 MiB or epb=256 full-head in 1.0 GiB!).
+    - Zero-copy indexed SM80 W4->BF16 unpack (no `index_select` copies of packed weights).
+    - GA100-tuned L2-swizzled grouped GEMM (BN=128/BK=64/8w/3s for W_gate_up, BN=64/BK=64/4w/4s for W_down).
+    - Fused SwiGLU7 + 256-dim Hadamard kernel (eliminates intermediate `[M, 2048]` HBM round-trip).
+    - Zero-alloc Triton weighted scatter-add (kills 3.7 GiB FP32 spikes at 720p).
+    - Single layer-wide GPU->CPU counts sync (reduces 144 -> 36 syncs/step) + vectorized NumPy tile table.
+    - Fused register-only 20-step Sinkhorn mHC + single-pass RoPE.
+    - Parallel multi-threaded shard loading + NUMA-local pinned RAM async double-buffered prefetch for tail layers.
+    """
+
+    def __init__(
+        self,
+        model,
+        comfy_dir: str | Path,
+        device: torch.device,
+        *,
+        resident_moe_layers: int = 36,
+        experts_per_batch: int = 32,
+        token_chunk: int = 8192,
+        linear_mode: str = "hybrid",
+        cache_mode: str = "Off",
+        total_steps: int = 16,
+    ) -> None:
+        self.model = model
+        self.device = device
+        self.resident_moe_layers = int(resident_moe_layers)
+        self.experts_per_batch = int(experts_per_batch)
+        self.token_chunk = int(token_chunk)
+        self.linear_mode = linear_mode
+        self.cache_mode = cache_mode
+        self.total_steps = int(total_steps)
+        self._use_sm80_cpp = (device.type == "cuda") and (sm80_ext.get_lib() is not None)
+        self._use_dual_island_a2a = False
+        self._orig_parallel_fns: Optional[tuple] = None
+
+        self.w4a8_ops, self.attn_mod, _, _ = _import_comfy_backend(comfy_dir)
+        self._ck = None
+        if self.linear_mode == "hybrid":
+            try:
+                import comfy_kitchen as ck
+
+                self._ck = ck
+            except Exception:
+                self.linear_mode = "triton_w4a16"
+
+        self._moe_indices = [i for i, lyr in enumerate(model.block.layers) if hasattr(lyr.mlp, "moe_mlp")]
+        self._moe_first = self._moe_indices[0] if self._moe_indices else None
+        self._moe_last = self._moe_indices[-1] if self._moe_indices else None
+
+        # Per-layer local EP MoE packs: either on GPU (resident) or NUMA-local pinned CPU RAM (offloaded)
+        self._moe_packs: dict[int, dict] = {}
+        self._moe_is_resident: dict[int, bool] = {}
+
+        # Single reusable BF16 scratch buffers for MoE (allocated lazily on first forward)
+        self._moe_w_scratch: Optional[Tensor] = None
+        self._moe_wdn_scratch: Optional[Tensor] = None
+        self._moe_x_scratch: Optional[Tensor] = None
+        self._moe_head_rot_scratch: Optional[Tensor] = None
+        self._moe_gu_out_scratch: Optional[Tensor] = None
+        self._moe_hrot_scratch: Optional[Tensor] = None
+        self._moe_dn_out_scratch: Optional[Tensor] = None
+        self._iota_e: Optional[Tensor] = (
+            torch.arange(2048, dtype=torch.int32, device=device) if device.type == "cuda" else None
+        )
+
+        # Async copy stream for any offloaded tail MoE layers + aux compute stream for overlapping shared/mod FFN
+        self._copy_stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
+        self._aux_stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
+        self._prefetched_layer: Optional[int] = None
+        self._prefetched_gpu: Optional[dict[str, Tensor]] = None
+
+        # Track modules whose instance `.forward` / `._experts` we override so release() breaks all closure cycles
+        self._patched_modules: list[tuple[torch.nn.Module, str]] = []
+        # Active per-layer modality boundary for audio/text W4A16 outlier protection
+        self._cur_v_len: Optional[int] = None
+        self._cur_total_s: Optional[int] = None
+        self._force_w4a16: bool = False
+
+        # NCCL-synchronized First-Block Residual Cache state (with reusable pinned CPU buffers)
+        self._step_idx = 0
+        self._consec_skips = 0
+        self._total_skips = 0
+        self._skip_moe_this_step = False
+        self._cur_h2_cpu: Optional[Tensor] = None
+        self._prev_h2_cpu: Optional[Tensor] = None
+        self._prev_r_cpu: Optional[Tensor] = None
+        self._pin_h2_slots: list[Optional[Tensor]] = [None, None]
+        self._pin_h2_idx = 0
+        self._pin_r_buf: Optional[Tensor] = None
+
+    def _ensure_moe_scratch(self, max_experts: int, hot_limit: int, d_head: int, d_expert: int) -> None:
+        need_w = max_experts * (2 * d_expert) * d_head
+        if self._moe_w_scratch is None or self._moe_w_scratch.numel() < need_w:
+            self._moe_w_scratch = torch.empty(need_w, dtype=torch.bfloat16, device=self.device)
+        need_x = hot_limit * d_head
+        if self._moe_x_scratch is None or self._moe_x_scratch.numel() < need_x:
+            self._moe_x_scratch = torch.empty(need_x, dtype=torch.bfloat16, device=self.device)
+        need_gu = hot_limit * (2 * d_expert)
+        if self._moe_gu_out_scratch is None or self._moe_gu_out_scratch.numel() < need_gu:
+            self._moe_gu_out_scratch = torch.empty(need_gu, dtype=torch.bfloat16, device=self.device)
+        need_hr = hot_limit * d_expert
+        if self._moe_hrot_scratch is None or self._moe_hrot_scratch.numel() < need_hr:
+            self._moe_hrot_scratch = torch.empty(need_hr, dtype=torch.bfloat16, device=self.device)
+        need_dn = hot_limit * d_head
+        if self._moe_dn_out_scratch is None or self._moe_dn_out_scratch.numel() < need_dn:
+            self._moe_dn_out_scratch = torch.empty(need_dn, dtype=torch.bfloat16, device=self.device)
+
+    def reset_cache(self, total_steps: Optional[int] = None) -> None:
+        if total_steps is not None:
+            self.total_steps = int(total_steps)
+        self._step_idx = 0
+        self._consec_skips = 0
+        self._total_skips = 0
+        self._skip_moe_this_step = False
+        self._cur_h2_cpu = None
+        self._prev_h2_cpu = None
+        self._prev_r_cpu = None
+        self._prefetched_layer = None
+        self._prefetched_gpu = None
+
+    def _enqueue_prefetch(self, next_layer_idx: int) -> None:
+        if next_layer_idx not in self._moe_packs or self._moe_is_resident.get(next_layer_idx, True):
+            return
+        if self._prefetched_layer == next_layer_idx and self._prefetched_gpu is not None:
+            return
+        cpu_pack = self._moe_packs[next_layer_idx]
+        dev = self.device
+        if self._copy_stream is not None:
+            with torch.cuda.stream(self._copy_stream):
+                gpu_pack = {
+                    "gu_q": cpu_pack["gu_q"].to(dev, non_blocking=True),
+                    "gu_sr": cpu_pack["gu_sr"].to(dev, non_blocking=True),
+                    "gu_sc": cpu_pack["gu_sc"].to(dev, non_blocking=True),
+                    "gu_cb": cpu_pack["gu_cb"],
+                    "dn_q": cpu_pack["dn_q"].to(dev, non_blocking=True),
+                    "dn_sr": cpu_pack["dn_sr"].to(dev, non_blocking=True),
+                    "dn_sc": cpu_pack["dn_sc"].to(dev, non_blocking=True),
+                    "dn_cb": cpu_pack["dn_cb"],
+                }
+        else:
+            gpu_pack = {
+                k: (v.to(dev) if isinstance(v, Tensor) and not v.is_cuda else v)
+                for k, v in cpu_pack.items()
+            }
+        self._prefetched_layer = next_layer_idx
+        self._prefetched_gpu = gpu_pack
+
+    def _acquire_moe_gpu_pack(self, layer_idx: int) -> tuple[dict, bool]:
+        if self._moe_is_resident[layer_idx]:
+            self._enqueue_prefetch(layer_idx + 1)
+            return self._moe_packs[layer_idx], False
+
+        if self._prefetched_layer != layer_idx or self._prefetched_gpu is None:
+            self._enqueue_prefetch(layer_idx)
+        gpu_pack = self._prefetched_gpu
+        if self._copy_stream is not None:
+            cur_s = torch.cuda.current_stream(self.device)
+            cur_s.wait_stream(self._copy_stream)
+            # CRITICAL: gpu_pack tensors were allocated on _copy_stream and will be consumed on cur_s.
+            # Recording cur_s prevents PyTorch's caching allocator from recycling their storage into
+            # the next _enqueue_prefetch on _copy_stream while cur_s kernels are still reading them!
+            for t in gpu_pack.values():
+                if isinstance(t, Tensor) and t.is_cuda:
+                    t.record_stream(cur_s)
+        self._prefetched_layer = None
+        self._prefetched_gpu = None
+        self._enqueue_prefetch(layer_idx + 1)
+        return gpu_pack, True
+
+    def _bind_quantized_linear(
+        self,
+        layer,
+        local_prefix: str,
+        q: Tensor,
+        sr: Tensor,
+        sc: Tensor,
+        cb: Optional[Tensor],
+        gs: int,
+        rot: int,
+        bits: int,
+    ) -> None:
+        w4a8_ops = self.w4a8_ops
+        mod = layer.get_submodule(local_prefix)
+        if bits != 4:
+            w = w4a8_ops.dequant_w4a8(
+                q, sr, sc, cb, group_size=gs, convrot_groupsize=rot, bits=bits, out_dtype=torch.bfloat16
+            )
+            _set_module_param(layer, f"{local_prefix}.weight", w)
+            return
+
+        cb_f = cb.float() if cb is not None else None
+        ck = self._ck
+        use_ck = self.linear_mode == "hybrid" and ck is not None and q.is_cuda
+
+        def _linear_video(rows: Tensor, q_: Tensor, sr_: Tensor, sc_: Tensor) -> Tensor:
+            if use_ck and not self._force_w4a16:
+                return ck.w4a8_int8_linear(
+                    rows,
+                    q_,
+                    sr_,
+                    sc_,
+                    codebook=cb_f,
+                    group_size=gs,
+                    convrot_groupsize=rot,
+                    out_dtype=rows.dtype,
+                )
+            return _triton_w4a16_linear(rows, q_, sr_, sc_, cb_f, gs, rot, w4a8_ops)
+
+        def _fwd(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
+            if mod.num_modality == 1:
+                if self._force_w4a16 or not use_ck:
+                    return _triton_w4a16_linear(x, q, sr, sc, cb_f, gs, rot, w4a8_ops)
+                v_len = self._cur_v_len
+                if v_len is not None and self._cur_total_s == x.shape[0]:
+                    if v_len <= 0:
+                        # All local rows on this SP rank are audio/text (~35x outliers) -> full W4A16!
+                        return _triton_w4a16_linear(x, q, sr, sc, cb_f, gs, rot, w4a8_ops)
+                    if v_len < x.shape[0]:
+                        out = x.new_empty(x.shape[0], q.shape[0])
+                        out[:v_len].copy_(_linear_video(x[:v_len], q, sr, sc))
+                        out[v_len:].copy_(_triton_w4a16_linear(x[v_len:], q, sr, sc, cb_f, gs, rot, w4a8_ops))
+                        return out
+                return _linear_video(x, q, sr, sc)
+
+            out = x.new_empty(x.shape[0], mod.out_features)
+            for i, (rows, out_rows) in enumerate(zip(x.split(sizes), out.split(sizes))):
+                if rows.shape[0]:
+                    r0, r1 = i * mod.out_features, (i + 1) * mod.out_features
+                    if i == 0 and use_ck and not self._force_w4a16:
+                        out_rows.copy_(_linear_video(rows, q[r0:r1], sr[r0:r1], sc[r0:r1]))
+                    else:
+                        out_rows.copy_(
+                            _triton_w4a16_linear(rows, q[r0:r1], sr[r0:r1], sc[r0:r1], cb_f, gs, rot, w4a8_ops)
+                        )
+            return out
+
+        mod.forward = _fwd
+        self._patched_modules.append((mod, "forward"))
+
+    def _bind_chunked_ffns(self, layer_idx: int) -> None:
+        layer = self.model.block.layers[layer_idx]
+        w4a8_ops = self.w4a8_ops
+        tchunk = self.token_chunk
+
+        if hasattr(layer.mlp, "moe_mlp"):
+            mlp_mod = layer.mlp
+            moe_mod = mlp_mod.moe_mlp
+
+            def _run_shared_mod_ffn(x_norm: Tensor, sizes: list[int], target: Tensor, accumulate: bool) -> None:
+                n_all = x_norm.shape[0]
+                v_split = max(0, min(int(sizes[0]), n_all)) if sizes else n_all
+                for c0 in range(0, v_split, tchunk):
+                    c1 = min(c0 + tchunk, v_split)
+                    gu = mlp_mod.shared_gate_up_proj(x_norm[c0:c1])
+                    h = w4a8_ops._swiglu7_fast(gu).to(x_norm.dtype)
+                    del gu
+                    dn = mlp_mod.shared_down_proj(h)
+                    del h
+                    if accumulate:
+                        target[c0:c1].add_(dn)
+                    else:
+                        target[c0:c1].copy_(dn)
+                if v_split < n_all:
+                    prev_f = self._force_w4a16
+                    self._force_w4a16 = True
+                    try:
+                        for c0 in range(v_split, n_all, tchunk):
+                            c1 = min(c0 + tchunk, n_all)
+                            gu = mlp_mod.shared_gate_up_proj(x_norm[c0:c1])
+                            h = w4a8_ops._swiglu7_fast(gu).to(x_norm.dtype)
+                            del gu
+                            dn = mlp_mod.shared_down_proj(h)
+                            del h
+                            if accumulate:
+                                target[c0:c1].add_(dn)
+                            else:
+                                target[c0:c1].copy_(dn)
+                    finally:
+                        self._force_w4a16 = prev_f
+
+                num_mod = len(sizes)
+                offset = 0
+                for j, sz in enumerate(sizes):
+                    if sz <= 0:
+                        continue
+                    for c0 in range(0, sz, tchunk):
+                        c1 = min(c0 + tchunk, sz)
+                        n = c1 - c0
+                        sub_sizes = [n if k == j else 0 for k in range(num_mod)]
+                        gu = mlp_mod.modality_gate_up_proj(x_norm[offset + c0 : offset + c1], sub_sizes)
+                        h = w4a8_ops._swiglu7_fast(gu).to(x_norm.dtype)
+                        del gu
+                        target[offset + c0 : offset + c1].add_(mlp_mod.modality_down_proj(h, sub_sizes))
+                        del h
+                    offset += sz
+
+            def _chunked_moe_mlp(x: Tensor, ctx) -> Tensor:
+                from inference.infra import parallel
+
+                sizes = list(ctx.sizes)
+                x_norm = mlp_mod.pre_norm(x, sizes)
+
+                if self._use_sm80_cpp and self._aux_stream is not None and parallel.world_size() > 1:
+                    # Launch split_linear -> seq_to_head DMA on main stream, then immediately overlap
+                    # independent shared + modality FFN on _aux_stream while PCIe Copy Engines run DMA!
+                    main_s = torch.cuda.current_stream(self.device)
+                    aux_s = self._aux_stream
+                    aux_s.wait_stream(main_s)
+
+                    x_sp = mlp_mod.split_linear(x_norm)
+                    s_rows = x_sp.shape[0]
+                    heads = x_sp.view(s_rows, moe_mod.num_heads, moe_mod.d_head)
+                    if moe_mod.padded_heads > moe_mod.num_heads:
+                        heads = torch.cat(
+                            [heads, heads.new_zeros(s_rows, moe_mod.padded_heads - moe_mod.num_heads, moe_mod.d_head)],
+                            dim=1,
+                        )
+                    heads = parallel.seq_to_head(heads)
+                    del x_sp
+
+                    x_norm.record_stream(aux_s)
+                    with torch.cuda.stream(aux_s):
+                        aux_out = torch.empty_like(x_norm)
+                        _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
+                        aux_out.record_stream(main_s)
+
+                    out_e = moe_mod._experts(heads, *moe_mod._route(heads))
+                    del heads
+                    out_e = parallel.head_to_seq(out_e)
+                    routed = mlp_mod.merge_linear(out_e[:, : moe_mod.num_heads].reshape(s_rows, -1))
+                    del out_e
+
+                    main_s.wait_stream(aux_s)
+                    routed.add_(aux_out)
+                    del aux_out
+                    return routed
+
+                routed = mlp_mod.merge_linear(mlp_mod.moe_mlp(mlp_mod.split_linear(x_norm)))
+                _run_shared_mod_ffn(x_norm, sizes, routed, accumulate=True)
+                return routed
+
+            mlp_mod.forward = _chunked_moe_mlp
+            self._patched_modules.append((mlp_mod, "forward"))
+        elif hasattr(layer.mlp, "gate_up_proj") and hasattr(layer.mlp, "down_proj"):
+            mlp_mod = layer.mlp
+
+            def _chunked_dense_mlp(x: Tensor, ctx) -> Tensor:
+                sizes = list(ctx.sizes)
+                num_mod = len(sizes)
+                x_norm = mlp_mod.pre_norm(x, sizes)
+                out = torch.empty_like(x_norm)
+                offset = 0
+                for j, sz in enumerate(sizes):
+                    if sz <= 0:
+                        continue
+                    for c0 in range(0, sz, tchunk):
+                        c1 = min(c0 + tchunk, sz)
+                        n = c1 - c0
+                        sub_sizes = [n if k == j else 0 for k in range(num_mod)]
+                        gu = mlp_mod.gate_up_proj(x_norm[offset + c0 : offset + c1], sub_sizes)
+                        h = w4a8_ops._swiglu7_fast(gu).to(x_norm.dtype)
+                        del gu
+                        out[offset + c0 : offset + c1] = mlp_mod.down_proj(h, sub_sizes)
+                        del h
+                    offset += sz
+                return out
+
+            mlp_mod.forward = _chunked_dense_mlp
+            self._patched_modules.append((mlp_mod, "forward"))
+
+    def _bind_fused_attention(self, layer_idx: int) -> None:
+        if not self._use_sm80_cpp:
+            return
+        from inference.infra import parallel
+        import inference.model.magi2 as magi2_mod  # type: ignore
+
+        layer = self.model.block.layers[layer_idx]
+        attn = layer.attention
+        if attn.head_dim != 128 or parallel.world_size() != 4:
+            return
+        if (attn.num_heads_q % 4 != 0) or (attn.num_heads_kv % 4 != 0):
+            return
+
+        hq = attn.num_heads_q // 4
+        hkv = attn.num_heads_kv // 4
+        rank = parallel.rank()
+        sinks_local = attn.sinks.chunk(4, dim=-1)[rank].contiguous()
+        attn_mod = self.attn_mod
+
+        def _fused_attn_forward(x: Tensor, rope: Tensor, ctx) -> Tensor:
+            rows, H, G, D = x.shape[0], attn.num_heads_q, attn.num_heads_kv, attn.head_dim
+            x_n = attn.pre_norm(x, ctx.sizes)
+            g = attn.linear_g(x_n.float(), ctx.sizes)
+            qkv = attn.linear_qkv(x_n, ctx.sizes)
+            del x_n
+            q_raw, k_raw, v_raw = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=1)
+
+            rope_f = rope.float().contiguous()
+            q = sm80_ext.qk_norm_invperm_rope_cpp(
+                q_raw.reshape(rows, H, D).contiguous(),
+                attn.q_norm.weight.contiguous(),
+                ctx.inv_perm,
+                rope_f,
+                ctx.sizes,
+                attn.q_norm.eps,
+            )
+            k = sm80_ext.qk_norm_invperm_rope_cpp(
+                k_raw.reshape(rows, G, D).contiguous(),
+                attn.k_norm.weight.contiguous(),
+                ctx.inv_perm,
+                rope_f,
+                ctx.sizes,
+                attn.k_norm.eps,
+            )
+            v_mod = v_raw.reshape(rows, G, D).contiguous()
+            del qkv, q_raw, k_raw, v_raw
+
+            # Pack Q+K+V (fusing v[inv_perm]) into ONE all_to_all!
+            send_qkv = torch.empty((4, rows, hq + 2 * hkv, D), dtype=torch.bfloat16, device=x.device)
+            sm80_ext.pack_qkv_s2h_cpp(q, k, v_mod, ctx.inv_perm, send_qkv)
+            del q, k, v_mod
+            recv_qkv = torch.empty_like(send_qkv)
+            self._attn_a2a(recv_qkv, send_qkv, is_s2h=True)
+            del send_qkv
+
+            s_tot = 4 * rows
+            mode = attn_mod.backend.get()
+            if mode == "Flash H8" and ctx.valid > 0 and (hq % hkv == 0):
+                q_hnd, k_hnd, v_hnd = sm80_ext.unpack_qkv_hnd_cpp(recv_qkv, ctx.valid, hq, hkv, D)
+                del recv_qkv
+                out_h = self._flash_h8_hnd(q_hnd, k_hnd, v_hnd, sinks_local, ctx.valid, s_tot)
+                del q_hnd, k_hnd, v_hnd
+            else:
+                q_shd, k_shd, v_shd = sm80_ext.unpack_qkv_shd_cpp(recv_qkv, s_tot, hq, hkv, D)
+                del recv_qkv
+                out_h = magi2_mod.attention_with_sinks(q_shd, k_shd, v_shd, sinks_local, ctx.valid)
+                del q_shd, k_shd, v_shd
+
+            send_o = out_h.view(4, rows, hq, D)
+            recv_o = torch.empty_like(send_o)
+            self._attn_a2a(recv_o, send_o, is_s2h=False)
+            del out_h, send_o
+
+            out = sm80_ext.h2s_perm_sigmoid_gate_cpp(recv_o, ctx.perm, g.contiguous())
+            del recv_o, g
+            return attn.linear_proj(out, ctx.sizes)
+
+        attn.forward = _fused_attn_forward
+        self._patched_modules.append((attn, "forward"))
+
+    def _attn_a2a(self, recv: Tensor, send: Tensor, is_s2h: bool = True) -> None:
+        if not (self._use_dual_island_a2a and sm80_ext.dual_island_all_to_all(recv, send)):
+            dist.all_to_all_single(recv, send)
+
+    def _flash_h8_hnd(
+        self, q_hnd: Tensor, k_hnd: Tensor, v_hnd: Tensor, sinks_local: Tensor, valid: int, s_tot: int
+    ) -> Tensor:
+        hq, _, d = int(q_hnd.shape[0]), int(q_hnd.shape[1]), int(q_hnd.shape[2])
+        hkv = int(k_hnd.shape[0])
+        repeat = hq // hkv
+        out_h = torch.empty((s_tot, hq, d), dtype=torch.bfloat16, device=q_hnd.device)
+        if valid < s_tot:
+            out_h[valid:].zero_()
+        for lo in range(0, hq, 8):
+            hi = min(lo + 8, hq)
+            qx = q_hnd[lo:hi].unsqueeze(0)
+            if repeat == 8:
+                kx = k_hnd[lo // 8 : lo // 8 + 1].expand(hi - lo, -1, -1).unsqueeze(0)
+                vx = v_hnd[lo // 8 : lo // 8 + 1].expand(hi - lo, -1, -1).unsqueeze(0)
+            else:
+                start, stop = lo // repeat, (hi + repeat - 1) // repeat
+                kx = k_hnd[start:stop].repeat_interleave(repeat, 0)[lo - start * repeat : hi - start * repeat].unsqueeze(0)
+                vx = v_hnd[start:stop].repeat_interleave(repeat, 0)[lo - start * repeat : hi - start * repeat].unsqueeze(0)
+            y, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(qx, kx, vx, 0.0, False, False)
+            sm80_ext.flash_sink_rescale_cpp(y[0].contiguous(), lse[0].contiguous(), sinks_local[lo:hi], out_h, lo)
+        return out_h
+
+    def _bind_ep4_moe_router(self, layer_idx: int) -> None:
+        if not self._use_sm80_cpp:
+            return
+        layer = self.model.block.layers[layer_idx]
+        moe = layer.mlp.moe_mlp
+        lH, E, d = moe.local_heads, moe.num_experts, moe.d_head
+        if E not in (128, 256) or moe.top_k != 8 or (d % 8 != 0):
+            return
+        rows = slice(moe.head_start * E, (moe.head_start + lH) * E)
+        gate_fp32 = moe.router.weight[rows].view(lH, E, d).float()
+        w_hi, w_mid, w_lo = sm80_ext.split_fp32_to_bf16_3part(gate_fp32)
+        bias_loc = moe.router.expert_bias[rows].view(lH, E).float().contiguous()
+        r_scale = float(moe.route_scale)
+
+        def _cpp_route(x: Tensor) -> tuple[Tensor, Tensor]:
+            s_len = int(x.shape[0])
+            # Alias temporary router buffers onto idle _moe_gu_out_scratch / _moe_hrot_scratch (0 extra VRAM at 720p!)
+            need_x_bf16 = lH * s_len * d
+            need_l_bf16 = lH * s_len * E * 2  # fp32 = 2x bf16 elements
+            if self._moe_hrot_scratch is not None and self._moe_hrot_scratch.numel() >= need_x_bf16:
+                x_buf = self._moe_hrot_scratch[:need_x_bf16]
+            else:
+                x_buf = torch.empty(need_x_bf16, dtype=torch.bfloat16, device=self.device)
+            if self._moe_gu_out_scratch is not None and self._moe_gu_out_scratch.numel() >= need_l_bf16:
+                l_buf = self._moe_gu_out_scratch[:need_l_bf16].view(torch.float32)
+            else:
+                l_buf = torch.empty(lH * s_len * E, dtype=torch.float32, device=self.device)
+            return sm80_ext.moe_route_exact_cpp(
+                x.contiguous(), w_hi, w_mid, w_lo, bias_loc, r_scale, x_buf, l_buf
+            )
+
+        moe._route = _cpp_route
+        self._patched_modules.append((moe, "_route"))
+
+    def _bind_ep4_moe_experts(
+        self,
+        layer_idx: int,
+        gu_gs: int,
+        dn_gs: int,
+        gu_rot: int,
+        dn_rot: int,
+    ) -> None:
+        layer = self.model.block.layers[layer_idx]
+        moe = layer.mlp.moe_mlp
+        w4a8_ops = self.w4a8_ops
+        epb = self.experts_per_batch
+        hot_limit = max(16_384, min(48_000, self.token_chunk * 6))
+        dev = self.device
+        use_cpp = self._use_sm80_cpp and gu_gs == 16 and dn_gs == 16 and dn_rot == 256
+
+        def _ep4_experts(x: Tensor, probs: Tensor, ids: Tensor) -> Tensor:
+            # x: [S_total, local_heads, d_head] (already EP-sharded by parallel.seq_to_head)
+            S, lH, d = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+            E = moe.num_experts
+            d_exp = moe.d_expert
+            self._ensure_moe_scratch(min(epb, E), hot_limit, d, d_exp)
+            if use_cpp and (self._moe_head_rot_scratch is None or self._moe_head_rot_scratch.numel() < S * d):
+                self._moe_head_rot_scratch = torch.empty(S * d, dtype=torch.bfloat16, device=dev)
+
+            out = torch.zeros((S, lH, d), dtype=torch.float32, device=dev)
+            active_heads = [h for h in range(lH) if moe.head_start + h < moe.num_heads]
+            if not active_heads:
+                return out.to(x.dtype)
+
+            # Compute routing & expert histograms for ALL local heads in ONE GPU->CPU sync!
+            orders: list[Tensor] = []
+            counts_gpu = torch.empty((len(active_heads), E), dtype=torch.int32, device=dev)
+            for idx_h, h in enumerate(active_heads):
+                flat = ids[h].flatten()
+                orders.append(torch.argsort(flat, stable=False))
+                counts_gpu[idx_h] = torch.bincount(flat, minlength=E)
+            counts_all_cpu: list[list[int]] = counts_gpu.cpu().tolist()
+
+            pack, release_after = self._acquire_moe_gpu_pack(layer_idx)
+            try:
+                gu_q, gu_sr, gu_sc, gu_cb = pack["gu_q"], pack["gu_sr"], pack["gu_sc"], pack["gu_cb"]
+                dn_q, dn_sr, dn_sc, dn_cb = pack["dn_q"], pack["dn_sr"], pack["dn_sc"], pack["dn_cb"]
+
+                for idx_h, h in enumerate(active_heads):
+                    base = h * E
+                    order = orders[idx_h]
+                    tokens = order // moe.top_k
+                    weights = probs[h].flatten()[order]
+                    counts = counts_all_cpu[idx_h]
+
+                    # Rotate x[:, h] ONCE per head before routing (top_k=8x less Hadamard work!)
+                    if use_cpp and gu_rot == 256 and (d % 256 == 0):
+                        head_x_rot = sm80_ext.fwht256_cpp(x[:, h], out_buf=self._moe_head_rot_scratch)
+                    else:
+                        head_x_rot = (
+                            w4a8_ops.rotate_groups(x[:, h], gu_rot).contiguous() if gu_rot else x[:, h].contiguous()
+                        )
+                    tok_offset = 0
+                    out_h = out[:, h]
+
+                    for lo in range(0, E, epb):
+                        hi = min(lo + epb, E)
+                        c_slice = counts[lo:hi]
+                        n_tok = sum(c_slice)
+                        if n_tok == 0:
+                            continue
+                        sub_toks = tokens[tok_offset : tok_offset + n_tok]
+                        sub_wts = weights[tok_offset : tok_offset + n_tok]
+                        tok_offset += n_tok
+
+                        active_local = [a for a, cnt in enumerate(c_slice) if cnt > 0]
+                        active_counts = [c_slice[a] for a in active_local]
+                        if (
+                            self._iota_e is not None
+                            and len(active_local) == (hi - lo)
+                            and (base + hi) <= self._iota_e.numel()
+                        ):
+                            e_ids = self._iota_e[base + lo : base + hi]
+                        else:
+                            e_ids = torch.tensor([base + lo + a for a in active_local], dtype=torch.int32, device=dev)
+
+                        if n_tok <= hot_limit:
+                            if use_cpp:
+                                rows_rot = sm80_ext.gather_rows_cpp(head_x_rot, sub_toks, out_buf=self._moe_x_scratch)
+                                w_gu = sm80_ext.unpack_w4a8_indexed_cpp(
+                                    gu_q, gu_sr, gu_sc, gu_cb, e_ids, out_buf=self._moe_w_scratch
+                                )
+                                gu_out = sm80_ext.moe_gemm_4stream_cpp(
+                                    rows_rot, w_gu, active_counts, out_buf=self._moe_gu_out_scratch
+                                )
+                                h_rot = sm80_ext.swiglu7_fwht256_cpp(gu_out, out_buf=self._moe_hrot_scratch)
+                                w_dn = sm80_ext.unpack_w4a8_indexed_cpp(
+                                    dn_q, dn_sr, dn_sc, dn_cb, e_ids, out_buf=self._moe_w_scratch
+                                )
+                                dn_out = sm80_ext.moe_gemm_4stream_cpp(
+                                    h_rot, w_dn, active_counts, out_buf=self._moe_dn_out_scratch
+                                )
+                                sm80_ext.weighted_scatter_add_cpp(dn_out, sub_toks, sub_wts, out_h)
+                            else:
+                                tile_table, bm = build_tile_table_fast(active_counts, dev)
+                                rows_rot = head_x_rot.index_select(0, sub_toks).contiguous()
+                                w_gu = unpack_w4a8_indexed_triton(
+                                    gu_q, gu_sr, gu_sc, gu_cb, e_ids, group_size=gu_gs, out_buf=self._moe_w_scratch
+                                )
+                                gu_out = grouped_mm_sm80(rows_rot, w_gu, tile_table, bm, out_buf=self._moe_gu_out_scratch)
+                                del rows_rot
+                                h_rot = fused_swiglu7_hadamard_triton(
+                                    gu_out, rot_size=dn_rot, out_buf=self._moe_hrot_scratch
+                                )
+                                w_dn = unpack_w4a8_indexed_triton(
+                                    dn_q, dn_sr, dn_sc, dn_cb, e_ids, group_size=dn_gs, out_buf=self._moe_w_scratch
+                                )
+                                dn_out = grouped_mm_sm80(h_rot, w_dn, tile_table, bm, out_buf=self._moe_dn_out_scratch)
+                                weighted_scatter_add_triton(dn_out, sub_toks, sub_wts, out_h)
+                        else:
+                            # Large-token path (720p): reuse persistent _moe_wdn_scratch (only 64 MiB for epb=32!)
+                            need_wdn = len(active_local) * d * d_exp
+                            if self._moe_wdn_scratch is None or self._moe_wdn_scratch.numel() < need_wdn:
+                                self._moe_wdn_scratch = torch.empty(need_wdn, dtype=torch.bfloat16, device=dev)
+                            if use_cpp:
+                                w_gu = sm80_ext.unpack_w4a8_indexed_cpp(
+                                    gu_q, gu_sr, gu_sc, gu_cb, e_ids, out_buf=self._moe_w_scratch
+                                )
+                                w_dn = sm80_ext.unpack_w4a8_indexed_cpp(
+                                    dn_q, dn_sr, dn_sc, dn_cb, e_ids, out_buf=self._moe_wdn_scratch
+                                )
+                            else:
+                                w_gu = unpack_w4a8_indexed_triton(
+                                    gu_q, gu_sr, gu_sc, gu_cb, e_ids, group_size=gu_gs, out_buf=self._moe_w_scratch
+                                )
+                                w_dn = unpack_w4a8_indexed_triton(
+                                    dn_q, dn_sr, dn_sc, dn_cb, e_ids, group_size=dn_gs, out_buf=self._moe_wdn_scratch
+                                )
+                            for s_off in range(0, n_tok, hot_limit):
+                                s_end = min(s_off + hot_limit, n_tok)
+                                s_counts: list[int] = []
+                                cursor = 0
+                                for n in active_counts:
+                                    s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
+                                    cursor += n
+                                sl_toks = sub_toks[s_off:s_end]
+                                sl_wts = sub_wts[s_off:s_end]
+                                if use_cpp:
+                                    rows_rot = sm80_ext.gather_rows_cpp(head_x_rot, sl_toks, out_buf=self._moe_x_scratch)
+                                    gu_out = sm80_ext.moe_gemm_4stream_cpp(
+                                        rows_rot, w_gu, s_counts, out_buf=self._moe_gu_out_scratch
+                                    )
+                                    h_rot = sm80_ext.swiglu7_fwht256_cpp(gu_out, out_buf=self._moe_hrot_scratch)
+                                    dn_out = sm80_ext.moe_gemm_4stream_cpp(
+                                        h_rot, w_dn, s_counts, out_buf=self._moe_dn_out_scratch
+                                    )
+                                    sm80_ext.weighted_scatter_add_cpp(dn_out, sl_toks, sl_wts, out_h)
+                                else:
+                                    tile_table, bm = build_tile_table_fast(s_counts, dev)
+                                    rows_rot = head_x_rot.index_select(0, sl_toks).contiguous()
+                                    gu_out = grouped_mm_sm80(rows_rot, w_gu, tile_table, bm, out_buf=self._moe_gu_out_scratch)
+                                    del rows_rot
+                                    h_rot = fused_swiglu7_hadamard_triton(
+                                        gu_out, rot_size=dn_rot, out_buf=self._moe_hrot_scratch
+                                    )
+                                    dn_out = grouped_mm_sm80(h_rot, w_dn, tile_table, bm, out_buf=self._moe_dn_out_scratch)
+                                    weighted_scatter_add_triton(dn_out, sl_toks, sl_wts, out_h)
+            finally:
+                if release_after:
+                    del pack
+            return out.to(x.dtype)
+
+        moe._experts = _ep4_experts
+        self._patched_modules.append((moe, "_experts"))
+
+    def _global_modality_rel_l1(self, cur: Tensor, prev: Tensor, ctx, chunk: int = 1024) -> tuple[float, float]:
+        """Compute global (video_rel_l1, audio_rel_l1) across SP ranks in bounded GPU chunks (<200 MiB VRAM)."""
+        sizes = getattr(ctx, "sizes", None) if ctx is not None else None
+        dev = cur.device
+        n_rows = int(cur.shape[0])
+
+        def _range_l1(r0: int, r1: int) -> tuple[float, float]:
+            if r1 <= r0:
+                return 0.0, 0.0
+            num = torch.zeros((), dtype=torch.float64, device=dev)
+            den = torch.zeros((), dtype=torch.float64, device=dev)
+            for c0 in range(r0, r1, chunk):
+                c1 = min(c0 + chunk, r1)
+                c_f = cur[c0:c1].float()
+                p_f = prev[c0:c1].to(device=dev, non_blocking=prev.is_pinned()).float()
+                num.add_((c_f - p_f).abs().sum(dtype=torch.float64))
+                den.add_(p_f.abs().sum(dtype=torch.float64))
+            return float(num.item()), float(den.item())
+
+        v_num = v_den = a_num = a_den = 0.0
+        if sizes and len(sizes) >= 1 and 0 <= int(sizes[0]) <= n_rows:
+            v_len = int(sizes[0])
+            if v_len > 0:
+                v_num, v_den = _range_l1(0, v_len)
+            if len(sizes) >= 2 and int(sizes[1]) > 0 and v_len + int(sizes[1]) <= n_rows:
+                a_len = int(sizes[1])
+                a_num, a_den = _range_l1(v_len, v_len + a_len)
+        else:
+            v_num, v_den = _range_l1(0, n_rows)
+
+        stats = torch.tensor([v_num, v_den, a_num, a_den], dtype=torch.float64, device=self.device)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        vn, vd, an, ad = stats.tolist()
+        v_delta = vn / max(vd, 1e-6)
+        a_delta = (an / max(ad, 1e-6)) if ad > 1e-6 else 0.0
+        return v_delta, a_delta
+
+    def _maybe_skip_moe(self, x_in: Tensor, ctx) -> Optional[Tensor]:
+        if self.cache_mode not in _CACHE_PRESETS or self._moe_first is None or self._moe_last is None:
+            return None
+        warmup, tail, max_consec, thr = _CACHE_PRESETS[self.cache_mode]
+        step = self._step_idx
+        can_check = (
+            step >= warmup
+            and step < (self.total_steps - tail)
+            and self._consec_skips < max_consec
+            and self._prev_h2_cpu is not None
+            and self._prev_r_cpu is not None
+        )
+        if not can_check:
+            return None
+
+        v_delta, a_delta = self._global_modality_rel_l1(x_in, self._prev_h2_cpu, ctx)
+        a_thr = thr * 1.15
+        if v_delta > thr or a_delta > a_thr:
+            return None
+
+        self._skip_moe_this_step = True
+        self._consec_skips += 1
+        self._total_skips += 1
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            print(
+                f"[magi2-4gpu]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache HIT "
+                f"(v_delta={v_delta:.4f}<={thr:.3f}, a_delta={a_delta:.4f}<={a_thr:.3f}, skips={self._total_skips})",
+                flush=True,
+            )
+        # In-place chunked FP32 residual add on GPU (<300 MiB peak instead of 4.7 GiB full-tensor FP32 spike at 720p!)
+        r_cpu = self._prev_r_cpu
+        n_rows = int(x_in.shape[0])
+        chunk = 1024
+        for c0 in range(0, n_rows, chunk):
+            c1 = min(c0 + chunk, n_rows)
+            r_c = r_cpu[c0:c1].to(device=x_in.device, non_blocking=r_cpu.is_pinned()).float()
+            x_in[c0:c1] = (x_in[c0:c1].float() + r_c).to(x_in.dtype)
+        return x_in
+
+    def _install_layer_hooks(self) -> None:
+        total_layers = len(self.model.block.layers)
+        cache_on = self.cache_mode in _CACHE_PRESETS and self._moe_first is not None and self._moe_last is not None
+        warmup, tail = _CACHE_PRESETS[self.cache_mode][:2] if cache_on else (0, 0)
+
+        for i, layer in enumerate(self.model.block.layers):
+            orig_fwd = layer.forward
+
+            def _make_wrapped(idx: int, fn: Callable):
+                def _wrapped(*args, **kwargs):
+                    ctx_arg = args[2] if len(args) >= 3 else kwargs.get("ctx")
+
+                    if cache_on and idx == self._moe_first:
+                        self._skip_moe_this_step = False
+                        skipped = self._maybe_skip_moe(args[0], ctx_arg)
+                        if skipped is not None:
+                            return skipped
+                        self._consec_skips = 0
+                        # Only snapshot h2/residual on steps whose cached residual can actually be checked by a later step
+                        need_save = (warmup - 1) <= self._step_idx < (self.total_steps - tail - 1)
+                        if need_save:
+                            slot = self._pin_h2_idx & 1
+                            self._pin_h2_idx += 1
+                            buf = self._pin_h2_slots[slot]
+                            if buf is None or buf.shape != args[0].shape:
+                                buf = torch.empty(
+                                    args[0].shape, dtype=torch.bfloat16, pin_memory=(self.device.type == "cuda")
+                                )
+                                self._pin_h2_slots[slot] = buf
+                            buf.copy_(args[0].detach(), non_blocking=False)
+                            self._cur_h2_cpu = buf
+                        else:
+                            self._cur_h2_cpu = None
+                    elif cache_on and self._skip_moe_this_step and self._moe_first < idx <= self._moe_last:
+                        return args[0]
+
+                    prev_v, prev_s = self._cur_v_len, self._cur_total_s
+                    if ctx_arg is not None and getattr(ctx_arg, "sizes", None):
+                        self._cur_v_len = int(ctx_arg.sizes[0])
+                        self._cur_total_s = int(args[0].shape[0])
+                    try:
+                        res = fn(*args, **kwargs)
+                    finally:
+                        self._cur_v_len, self._cur_total_s = prev_v, prev_s
+
+                    if cache_on and idx == self._moe_last and not self._skip_moe_this_step and self._cur_h2_cpu is not None:
+                        # Compute residual chunked on GPU (fast + <200 MiB peak) into reusable pinned CPU buf
+                        h2_cpu = self._cur_h2_cpu
+                        n_rows = int(res.shape[0])
+                        r_new = self._pin_r_buf
+                        if r_new is None or r_new.shape != res.shape:
+                            r_new = torch.empty(res.shape, dtype=torch.bfloat16, pin_memory=(self.device.type == "cuda"))
+                            self._pin_r_buf = r_new
+                        chunk = 1024
+                        for c0 in range(0, n_rows, chunk):
+                            c1 = min(c0 + chunk, n_rows)
+                            h2_c = h2_cpu[c0:c1].to(device=res.device, non_blocking=h2_cpu.is_pinned()).float()
+                            r_new[c0:c1].copy_((res[c0:c1].float() - h2_c).to(torch.bfloat16), non_blocking=False)
+                        self._prev_h2_cpu = h2_cpu
+                        self._cur_h2_cpu = None
+                        self._prev_r_cpu = r_new
+
+                    if idx == total_layers - 1:
+                        self._skip_moe_this_step = False
+                        self._step_idx += 1
+                    return res
+
+                return _wrapped
+
+            layer.forward = _make_wrapped(i, orig_fwd)
+            self._patched_modules.append((layer, "forward"))
+
+    def release(self) -> None:
+        if self._copy_stream is not None:
+            self._copy_stream.synchronize()
+        if self._aux_stream is not None:
+            self._aux_stream.synchronize()
+        if self._orig_parallel_fns is not None:
+            from inference.infra import parallel
+
+            parallel.seq_to_head, parallel.head_to_seq = self._orig_parallel_fns
+            self._orig_parallel_fns = None
+        if self._use_sm80_cpp:
+            sm80_ext.shutdown_sm80_ext()
+        # Break all closure reference cycles so ~11 GiB of non-MoE GPU tensors free deterministically
+        for mod, attr in self._patched_modules:
+            if attr in mod.__dict__:
+                delattr(mod, attr)
+        self._patched_modules.clear()
+        self._moe_packs.clear()
+        self._moe_w_scratch = None
+        self._moe_wdn_scratch = None
+        self._moe_x_scratch = None
+        self._moe_head_rot_scratch = None
+        self._moe_gu_out_scratch = None
+        self._moe_hrot_scratch = None
+        self._moe_dn_out_scratch = None
+        self._iota_e = None
+        self._prefetched_layer = None
+        self._prefetched_gpu = None
+        self._prev_h2_cpu = None
+        self._prev_r_cpu = None
+        self._cur_h2_cpu = None
+        self._pin_h2_slots = [None, None]
+        self._pin_r_buf = None
+        self.model = None
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    @classmethod
+    @torch.no_grad()
+    def load(
+        cls,
+        arch_config,
+        sharded_dir: str | Path,
+        comfy_dir: str | Path,
+        device: torch.device,
+        *,
+        resident_moe_layers: int = 36,
+        experts_per_batch: int = 32,
+        token_chunk: int = 8192,
+        linear_mode: str = "hybrid",
+        cache_mode: str = "Off",
+        total_steps: int = 16,
+        load_workers: int = 4,
+    ) -> "DistributedW4A8Magi2":
+        from inference.infra import parallel
+        from inference.model.magi2 import Magi2Transformer
+
+        t0 = time.time()
+        sharded_dir = Path(sharded_dir).expanduser().resolve()
+        index_path = sharded_dir / "model.safetensors.index.json"
+        if not index_path.is_file():
+            raise FileNotFoundError(f"Missing {index_path}")
+        weight_map: dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+
+        with torch.device("meta"):
+            model = Magi2Transformer(arch_config)
+
+        holder = cls(
+            model,
+            comfy_dir,
+            device,
+            resident_moe_layers=resident_moe_layers,
+            experts_per_batch=experts_per_batch,
+            token_chunk=token_chunk,
+            linear_mode=linear_mode,
+            cache_mode=cache_mode,
+            total_steps=total_steps,
+        )
+
+        by_shard: dict[str, list[str]] = defaultdict(list)
+        layer_markers: dict[int, dict[str, dict]] = defaultdict(dict)
+        for k, shard_name in weight_map.items():
+            by_shard[shard_name].append(k)
+
+        for shard_name, keys in sorted(by_shard.items()):
+            qkeys = [k for k in keys if k.endswith(".comfy_quant")]
+            if not qkeys:
+                continue
+            with safe_open(str(sharded_dir / shard_name), framework="pt") as f:
+                for k in qkeys:
+                    if k.startswith("block.layers."):
+                        li = int(k.split(".")[2])
+                        prefix = k.removesuffix(".comfy_quant")
+                        layer_markers[li][prefix] = _read_comfy_quant(f, k)
+
+        consumed_keys: set[str] = set()
+        for li, markers in layer_markers.items():
+            for prefix in markers:
+                for sfx in _ALL_QUANT_SUFFIXES:
+                    consumed_keys.add(f"{prefix}.{sfx}")
+
+        moe_layer_rank = {li: idx for idx, li in enumerate(holder._moe_indices)}
+        moe_meta: dict[int, tuple[int, int, int, int, bool]] = {}
+        for li in holder._moe_indices:
+            moe = model.block.layers[li].mlp.moe_mlp
+            E = moe.num_experts
+            e0 = moe.head_start * E
+            e1 = min(moe.head_start + moe.local_heads, moe.num_heads) * E
+            moe_meta[li] = (e0, e1, moe.padded_heads * E, E, moe_layer_rank[li] < holder.resident_moe_layers)
+
+        def _read_one_shard(item: tuple[str, list[str]]):
+            shard_name, keys = item
+            shard_path = str(sharded_dir / shard_name)
+            adapters: list[tuple[str, Tensor]] = []
+            unquant: list[tuple[int, str, Tensor]] = []
+            non_moe_q: list[tuple[int, str, str, Tensor]] = []
+            moe_q: list[tuple[int, str, Tensor, bool]] = []
+            with safe_open(shard_path, framework="pt") as f:
+                for key in keys:
+                    if key.endswith(".comfy_quant"):
+                        continue
+                    if key.startswith(("pre_adapter.", "post_adapter.")):
+                        adapters.append((key, f.get_tensor(key)))
+                        continue
+                    if not key.startswith("block.layers."):
+                        continue
+                    li = int(key.split(".")[2])
+                    local_key = key.split(f"block.layers.{li}.", 1)[1]
+                    if key not in consumed_keys:
+                        t = f.get_tensor(key)
+                        if local_key in ("mlp.moe_mlp.router.weight", "mlp.moe_mlp.router.expert_bias"):
+                            target_rows = moe_meta[li][2]
+                            if t.shape[0] < target_rows:
+                                t = torch.cat([t, t.new_zeros(target_rows - t.shape[0], *t.shape[1:])])
+                        unquant.append((li, local_key, t))
+                        continue
+
+                    prefix, _, sfx = key.rpartition(".")
+                    local_prefix = prefix.split(f"block.layers.{li}.", 1)[1]
+                    if local_prefix in ("mlp.moe_mlp.W_gate_up", "mlp.moe_mlp.W_down"):
+                        e0, e1, _, _, is_res = moe_meta[li]
+                        tag = "gu" if local_prefix.endswith("W_gate_up") else "dn"
+                        if sfx == "weight_codebook":
+                            moe_q.append((li, f"{tag}_cb", f.get_tensor(key).float(), True))
+                        else:
+                            t = f.get_slice(key)[e0:e1].contiguous()
+                            short = {"weight": "q", "weight_s_rel": "sr", "weight_s_channel": "sc"}[sfx]
+                            moe_q.append((li, f"{tag}_{short}", t, is_res))
+                    else:
+                        non_moe_q.append((li, local_prefix, sfx, f.get_tensor(key)))
+            return adapters, unquant, non_moe_q, moe_q
+
+        non_moe_qbuf: dict[tuple[int, str], dict[str, Tensor]] = defaultdict(dict)
+        moe_qbuf: dict[int, dict[str, Tensor]] = defaultdict(dict)
+        vram_moe_bytes = 0
+        ram_moe_bytes = 0
+        non_moe_bytes = 0
+
+        # Bounded-window parallel NVMe shard reading (caps CPU RAM to <= load_workers shards in flight)
+        shard_items = sorted(by_shard.items())
+        n_workers = max(1, int(load_workers))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            inflight: deque = deque()
+            it = iter(shard_items)
+            for _ in range(min(n_workers, len(shard_items))):
+                inflight.append(pool.submit(_read_one_shard, next(it)))
+            while inflight:
+                fut = inflight.popleft()
+                nxt = next(it, None)
+                if nxt is not None:
+                    inflight.append(pool.submit(_read_one_shard, nxt))
+                adapters, unquant, non_moe_q, moe_q = fut.result()
+                for key, t in adapters:
+                    td = t.to(device)
+                    _set_module_param(model, key, td)
+                    non_moe_bytes += td.numel() * td.element_size()
+                for li, local_key, t in unquant:
+                    td = t.to(device)
+                    _set_module_param(model.block.layers[li], local_key, td)
+                    non_moe_bytes += td.numel() * td.element_size()
+                for li, local_prefix, sfx, t in non_moe_q:
+                    td = t.to(device)
+                    non_moe_bytes += td.numel() * td.element_size()
+                    non_moe_qbuf[(li, local_prefix)][sfx] = td
+                for li, mkey, t, to_gpu in moe_q:
+                    nbytes = t.numel() * t.element_size()
+                    if to_gpu:
+                        td = t.to(device)
+                        if not mkey.endswith("_cb"):
+                            vram_moe_bytes += nbytes
+                        moe_qbuf[li][mkey] = td
+                    else:
+                        tp = t.pin_memory() if device.type == "cuda" else t
+                        ram_moe_bytes += nbytes
+                        moe_qbuf[li][mkey] = tp
+
+        model.pre_adapter.rope.to_empty(device=device)
+        model.reset_buffers()
+
+        for (li, local_prefix), qdict in non_moe_qbuf.items():
+            prefix = f"block.layers.{li}.{local_prefix}"
+            marker = layer_markers[li][prefix]
+            bits = _BITS_BY_FORMAT[marker["format"]]
+            gs = int(marker.get("group_size", 16))
+            rot = int(marker.get("convrot_groupsize", 256))
+            holder._bind_quantized_linear(
+                model.block.layers[li],
+                local_prefix,
+                qdict["weight"],
+                qdict["weight_s_rel"],
+                qdict["weight_s_channel"],
+                qdict.get("weight_codebook"),
+                gs,
+                rot,
+                bits,
+            )
+
+        # Initialize Dual-Island NV12+DMA all_to_all (4-GPU) & pre-split mHC proj weights (0 extra VRAM!)
+        if holder._use_sm80_cpp:
+            sm80_ext.ensure_lut_init(device)
+            sm80_ext.get_cublas_pool(device)
+            if parallel.world_size() == 4 and sm80_ext.sm80_a2a_enabled():
+                sess_id = parallel.broadcast_object(f"m2_{os.getpid()}_{int(time.time())}")
+                if sm80_ext.init_dual_island_a2a(parallel.rank(), parallel.world_size(), device, sess_id):
+                    holder._use_dual_island_a2a = True
+                    orig_s2h, orig_h2s = parallel.seq_to_head, parallel.head_to_seq
+                    holder._orig_parallel_fns = (orig_s2h, orig_h2s)
+
+                    def _fast_s2h(x: Tensor) -> Tensor:
+                        s, h = x.shape[0], x.shape[1] // 4
+                        send = x.reshape(s, 4, h, *x.shape[2:]).transpose(0, 1).contiguous()
+                        recv = torch.empty_like(send)
+                        if not sm80_ext.dual_island_all_to_all(recv, send):
+                            dist.all_to_all_single(recv, send)
+                        return recv.reshape(4 * s, h, *x.shape[2:])
+
+                    def _fast_h2s(x: Tensor) -> Tensor:
+                        s = x.shape[0] // 4
+                        send = x.reshape(4, s, *x.shape[1:]).contiguous()
+                        recv = torch.empty_like(send)
+                        if not sm80_ext.dual_island_all_to_all(recv, send):
+                            dist.all_to_all_single(recv, send)
+                        return recv.transpose(0, 1).reshape(s, 4 * x.shape[1], *x.shape[2:])
+
+                    parallel.seq_to_head = _fast_s2h
+                    parallel.head_to_seq = _fast_h2s
+
+            # Replace FP32 HyperConnection.proj.weight with 2-part BF16 (W_hi, W_lo) in-place (0 extra VRAM!)
+            for layer in model.block.layers:
+                for hc in (layer.mhc_attn, layer.mhc_mlp):
+                    if getattr(hc, "n", 0) == 4 and hasattr(hc, "proj") and hc.proj.weight is not None:
+                        w_f = hc.proj.weight.data.float().view(hc.proj.num_modality, hc.proj.out_features, hc.proj.in_features)
+                        w_hi, w_lo = sm80_ext.split_fp32_to_bf16_2part(w_f)
+                        hc._sm80_w_hi = w_hi
+                        hc._sm80_w_lo = w_lo
+                        hc.proj.weight = None  # Frees exact same 4 bytes/param as (w_hi, w_lo)!
+
+        for li in range(len(model.block.layers)):
+            holder._bind_fused_attention(li)
+            holder._bind_chunked_ffns(li)
+            if li in moe_qbuf:
+                is_res = moe_layer_rank[li] < holder.resident_moe_layers
+                holder._moe_packs[li] = moe_qbuf[li]
+                holder._moe_is_resident[li] = is_res
+                gu_m = layer_markers[li][f"block.layers.{li}.mlp.moe_mlp.W_gate_up"]
+                dn_m = layer_markers[li][f"block.layers.{li}.mlp.moe_mlp.W_down"]
+                holder._bind_ep4_moe_router(li)
+                holder._bind_ep4_moe_experts(
+                    li,
+                    gu_gs=int(gu_m.get("group_size", 16)),
+                    dn_gs=int(dn_m.get("group_size", 16)),
+                    gu_rot=int(gu_m.get("convrot_groupsize", 256)),
+                    dn_rot=int(dn_m.get("convrot_groupsize", 256)),
+                )
+
+        holder._install_layer_hooks()
+        model.eval()
+        parallel.barrier()
+
+        if parallel.is_main():
+            res_n = sum(1 for v in holder._moe_is_resident.values() if v)
+            off_n = len(holder._moe_is_resident) - res_n
+            alloc_gib = torch.cuda.memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
+            print(
+                f"[magi2-4gpu] Loaded W4A8 EP={parallel.world_size()} in {time.time() - t0:.1f}s | "
+                f"MoE resident={res_n}/36 ({vram_moe_bytes/1024**3:.2f} GiB/GPU), "
+                f"pinned_ram={off_n}/36 ({ram_moe_bytes/1024**3:.2f} GiB/GPU), "
+                f"non_moe={non_moe_bytes/1024**3:.2f} GiB/GPU | "
+                f"rank0 allocated={alloc_gib:.2f} GiB | epb={holder.experts_per_batch} "
+                f"sm80_cpp={holder._use_sm80_cpp} dual_a2a={holder._use_dual_island_a2a}",
+                flush=True,
+            )
+        return holder
