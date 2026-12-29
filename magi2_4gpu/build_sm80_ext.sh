@@ -9,7 +9,7 @@ echo "[build_sm80_ext] Compiling $SRC -> $OUT (sm_80, zero-spill gate)..."
 LOG="$(nvcc -O3 -std=c++20 -arch=sm_80 -shared -Xcompiler -fPIC -Xptxas=-v "$SRC" -o "$OUT" -lcublas -lrt 2>&1)"
 echo "$LOG"
 
-# Strict zero-spill gate (from llm-inference-architecture-tuning / dsv41-pico-sm80):
+# Strict zero-spill gate (from dsv41-tp4-nvlink-170hx):
 if echo "$LOG" | grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)"; then
   echo "[build_sm80_ext] ERROR: Non-zero stack frame or register spill detected!" >&2
   rm -f "$OUT"
