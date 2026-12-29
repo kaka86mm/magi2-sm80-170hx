@@ -10,12 +10,13 @@
 //     -> 2 CTAs/SM = 16 warps/SM, <=128 regs, 0 bytes spill; fuses Gate + Up +
 //     clamped SwiGLU7 -> Tmp_h_bf16, followed by single-pass FWHT-256 + per-token
 //     INT8 quant (k_sm80_fwht256_to_i8_pertok).
-//   - k_sm80_moe_down_i8_128x128: 48 KiB static SMEM (sA[3] + sB[3]) -> 2 CTAs/SM,
-//     <=128 regs, 0 bytes spill; continuous 32-step K-loop (K=2048).
+//   - k_sm80_moe_down_i8_64x256: 60 KiB dynamic SMEM (sA[3] + sB[3]) -> 2 CTAs/SM,
+//     <=128 regs, 0 bytes spill; halves H_i8 HBM reads; continuous 32-step K-loop (K=2048).
 
 #include "sm80_common.cuh"
 #include "magi2_sm80_abi.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -305,6 +306,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8(
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // 8 for D_in=512
+  if (total_k_tiles <= 0) return;
 
   // pass=0: Gate [n_blk*128..+127] -> sGate; pass=1: Up [D_exp + n_blk*128..+127] -> SwiGLU7 -> Out_h_bf16
 #pragma unroll 1
@@ -322,8 +324,8 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8(
     }
 
     // Preload K-tiles 0 and 1 into stages 0 and 1
-#pragma unroll
-    for (int kt0 = 0; kt0 < 2; ++kt0) {
+    const int pre_n = (total_k_tiles < 2) ? total_k_tiles : 2;
+    for (int kt0 = 0; kt0 < pre_n; ++kt0) {
       int8_t* sa = sA + kt0 * 8192;
       int8_t* sb = sB + kt0 * 8192;
 #pragma unroll
@@ -508,6 +510,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_i8_64x256(
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int n_blk_base = n_blk * 256;
   const int total_k_tiles = D_exp >> 6;  // 32 for D_exp=2048
+  if (total_k_tiles <= 0) return;
 
   int32_t acc[2][8][4];
 #pragma unroll
@@ -520,8 +523,8 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_i8_64x256(
   }
 
   // Preload K-tiles 0 and 1 (sA: 1 chunk/thread; sB: 4 chunks/thread)
-#pragma unroll
-  for (int kt0 = 0; kt0 < 2; ++kt0) {
+  const int pre_n = (total_k_tiles < 2) ? total_k_tiles : 2;
+  for (int kt0 = 0; kt0 < pre_n; ++kt0) {
     int8_t* sa = sA + kt0 * 4096;
     int8_t* sb = sB + kt0 * 16384;
     {
@@ -668,22 +671,31 @@ static inline void launch_fwht256_to_i8_pertok(
 extern "C" {
 
 void magi2_moe_int8_init_lut(int device_id) {
+  int prev_dev = -1;
+  CK_CUDA(cudaGetDevice(&prev_dev));
   CK_CUDA(cudaSetDevice(device_id));
   float h_lut[256];
   fill_e4m3_lut_host(h_lut);
   CK_CUDA(cudaMemcpyToSymbol(c_e4m3_lut_i8, h_lut, sizeof(h_lut)));
+  if (prev_dev >= 0 && prev_dev != device_id) CK_CUDA(cudaSetDevice(prev_dev));
 }
 
 void magi2_unpack_w4a8_to_i8(const void* Q, const void* SR, const void* CB,
                              const void* Ids, void* Out_i8,
                              int B_act, int N, int K_half, int N_groups, void* stream) {
-  if (B_act <= 0) return;
+  if (B_act <= 0 || N <= 0 || N_groups <= 0) return;
+  if (K_half != N_groups * 8) {
+    fprintf(stderr, "[magi2_moe_int8] bad unpack dims: K_half=%d != N_groups*8=%d\n",
+            K_half, N_groups * 8);
+    std::abort();
+  }
   const int total_groups = N * N_groups;
   dim3 grid((total_groups + 255) / 256, B_act);
   k_sm80_unpack_w4a8_to_i8<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(Q), static_cast<const uint8_t*>(SR),
       static_cast<const float*>(CB), static_cast<const int32_t*>(Ids),
       static_cast<int8_t*>(Out_i8), N, K_half, N_groups);
+  CK_CUDA(cudaGetLastError());
 }
 
 void magi2_fwht256_to_i8_blk256(const void* In_bf16, void* Out_i8, void* Scales_f32,
@@ -691,16 +703,22 @@ void magi2_fwht256_to_i8_blk256(const void* In_bf16, void* Out_i8, void* Scales_
   launch_fwht256_to_i8_pertok(
       static_cast<const uint16_t*>(In_bf16), static_cast<int8_t*>(Out_i8),
       static_cast<float*>(Scales_f32), M, D, in_row_stride, static_cast<cudaStream_t>(stream));
+  CK_CUDA(cudaGetLastError());
 }
 
 void magi2_gather_rows_i8_blk256(const void* Src_i8, const void* Src_scales, const void* Idx_i32,
                                  void* Dst_i8, void* Dst_scales, int M, int D, void* stream) {
   if (M <= 0) return;
+  if (D <= 0 || (D & 15) != 0) {
+    fprintf(stderr, "[magi2_moe_int8] bad gather D=%d (must be positive multiple of 16)\n", D);
+    std::abort();
+  }
   const int grid = (M + 7) / 8;
   k_sm80_gather_rows_i8_pertok<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const int8_t*>(Src_i8), static_cast<const float*>(Src_scales),
       static_cast<const int32_t*>(Idx_i32), static_cast<int8_t*>(Dst_i8),
       static_cast<float*>(Dst_scales), M, D);
+  CK_CUDA(cudaGetLastError());
 }
 
 void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
@@ -709,13 +727,19 @@ void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
                                       void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
                                       int M, int D_in, int D_exp, void* stream) {
   if (num_tiles <= 0 || M <= 0) return;
-  static uint32_t attr_set_mask = 0u;
+  if (D_in < 64 || (D_in & 63) != 0 || D_exp < 256 || (D_exp & 255) != 0) {
+    fprintf(stderr, "[magi2_moe_int8] bad gate_up dims: D_in=%d (64-aligned), D_exp=%d (256-aligned)\n",
+            D_in, D_exp);
+    std::abort();
+  }
+  static std::atomic<uint32_t> attr_set_mask{0u};
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 32 && !(attr_set_mask & (1u << dev))) {
+  const bool track = (dev >= 0 && dev < 32);
+  if (!track || !(attr_set_mask.load(std::memory_order_acquire) & (1u << dev))) {
     CK_CUDA(cudaFuncSetAttribute(k_sm80_moe_gate_up_swiglu_i8,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, 81920));
-    attr_set_mask |= (1u << dev);
+    if (track) attr_set_mask.fetch_or(1u << dev, std::memory_order_release);
   }
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   const int num_nblk = D_exp >> 7;
@@ -725,9 +749,11 @@ void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
       static_cast<const int8_t*>(W_gu_i8), static_cast<const float*>(W_gu_sc),
       static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
       static_cast<uint16_t*>(Tmp_h_bf16), D_in, D_exp);
+  CK_CUDA(cudaGetLastError());
   launch_fwht256_to_i8_pertok(
       static_cast<const uint16_t*>(Tmp_h_bf16), static_cast<int8_t*>(Out_h_i8),
       static_cast<float*>(Out_h_scales), M, D_exp, D_exp, st);
+  CK_CUDA(cudaGetLastError());
 }
 
 void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
@@ -736,13 +762,19 @@ void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               void* Out_bf16, int M, int D_out, int D_exp, void* stream) {
   (void)M;
   if (num_tiles <= 0) return;
-  static uint32_t attr_set_mask_dn = 0u;
+  if (D_exp < 64 || (D_exp & 63) != 0 || D_out < 256 || (D_out & 255) != 0) {
+    fprintf(stderr, "[magi2_moe_int8] bad down dims: D_exp=%d (64-aligned), D_out=%d (256-aligned)\n",
+            D_exp, D_out);
+    std::abort();
+  }
+  static std::atomic<uint32_t> attr_set_mask_dn{0u};
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 32 && !(attr_set_mask_dn & (1u << dev))) {
+  const bool track = (dev >= 0 && dev < 32);
+  if (!track || !(attr_set_mask_dn.load(std::memory_order_acquire) & (1u << dev))) {
     CK_CUDA(cudaFuncSetAttribute(k_sm80_moe_down_i8_64x256,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, 61440));
-    attr_set_mask_dn |= (1u << dev);
+    if (track) attr_set_mask_dn.fetch_or(1u << dev, std::memory_order_release);
   }
   const int num_nblk = D_out >> 8;
   const dim3 grid((num_tiles << 1) * num_nblk);
@@ -751,6 +783,7 @@ void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
       static_cast<const int8_t*>(W_dn_i8), static_cast<const float*>(W_dn_sc),
       static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
       static_cast<uint16_t*>(Out_bf16), D_out, D_exp);
+  CK_CUDA(cudaGetLastError());
 }
 
 }  // extern "C"

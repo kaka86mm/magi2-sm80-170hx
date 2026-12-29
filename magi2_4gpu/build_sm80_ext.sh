@@ -48,13 +48,19 @@ if [ "$FAIL" -ne 0 ]; then
 fi
 
 # Strict zero-spill gate across ALL 3 compile logs:
-if grep -EH "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" "${LOGS[@]}"; then
-  echo "[build_sm80_ext] ERROR: Non-zero stack frame or register spill detected!" >&2
+if grep -EH "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads|[1-9][0-9]* bytes lmem)" "${LOGS[@]}"; then
+  echo "[build_sm80_ext] ERROR: Non-zero stack frame, register spill, or local memory detected!" >&2
   rm -f "$OUT"
   exit 1
 fi
 
-echo "[build_sm80_ext] Linking ${#OBJS[@]} objects -> $OUT"
-nvcc -O3 -std=c++20 -arch=sm_80 -shared -Xcompiler -fPIC "${OBJS[@]}" -o "$OUT" -lcublas -lrt
+TMP_OUT="$OUT.tmp.$$"
+echo "[build_sm80_ext] Linking ${#OBJS[@]} objects -> $TMP_OUT"
+if ! nvcc -O3 -std=c++20 -arch=sm_80 -shared -Xcompiler -fPIC "${OBJS[@]}" -o "$TMP_OUT" -lcublas -lrt; then
+  rm -f "$TMP_OUT"
+  echo "[build_sm80_ext] ERROR: Link failed!" >&2
+  exit 1
+fi
+mv -f "$TMP_OUT" "$OUT"
 
 echo "[build_sm80_ext] SUCCESS: All SM80 kernels compiled with 0 bytes stack, 0 bytes spill -> $OUT"

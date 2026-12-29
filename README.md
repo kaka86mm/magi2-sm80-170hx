@@ -9,18 +9,33 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
-  <img alt="CUDA" src="https://img.shields.io/badge/CUDA-sm__80%20%7C%2017%2F17%200--Spill-10b981?style=flat-square&amp;labelColor=0f172a"/>
+  <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-3%20TU%20%2F%2047%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Model" src="https://img.shields.io/badge/model-MAGI--2%20(482B%2F27B%20W4A8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
 </p>
 
 <p align="center">
-  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, <b>17/17 zero-spill <code>sm_80</code> CUDA C++ kernels</b> (<code>0 bytes stack frame, 0 bytes spill stores/loads</code>), and <b>Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
-  Cuts <b>540p pure lossless denoise from 141.7 s → 97.6 s (<code>1.45×</code>, <code>5.86 s/step</code>)</b>, <b>720p I2V (<code>cache=Fast</code>) from 335.0 s → 216.1 s (<code>1.55×</code>, Cache HIT <code>1.22 s</code>)</b>, and <b>4-GPU cross-island <code>all_to_all</code> by <code>1.41–1.43×</code> vs NCCL</b> (<code>9.53 GB/s/GPU</code> full-duplex, bit-exact <code>torch.equal</code>), with verified 40-layer parity (<code>cosine ≥ 0.9994</code>) and zero OOM warnings at <code>76.16 GiB/GPU</code>.
+  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>47 C ABI exports</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  <b>v0.2</b> cuts <b>540p 1-step from <code>5,869.7 ms</code> → <code>5,426.8 ms</code> (Track A lossless, <code>1.08×</code>) → <code>4,798.3 ms</code> (Track A + B1 <code>--moe-int8</code>, <b><code>1.22×</code> vs v0.1</b>, <b><code>1.83×</code> vs PyTorch baseline <code>~8.76 s</code></b>, <code>74.79 GiB</code> peak VRAM)</b> and <b>16-step 540p denoise from <code>97.6 s</code> → <code>79.5 s</code> (<code>-18.1 s</code>, <b><code>1.23×</code></b>, <code>74.77 GiB</code>, <code>SSIM 0.9557 / PSNR 30.62 dB / Audio waveform cos 0.9488</code>)</b>; <b>VRAM First-Block Cache (<code>cache=Fast</code>)</b> drops per-step miss overhead from <code>+1.03 s/step</code> (PCIe pinned RAM) to <code>+0.05 s/step</code> (<code>81.2 s</code> denoise, <code>SSIM 0.9567 / PSNR 31.39 dB</code>).
 </p>
 
 ---
 
 ## Highlights & Key Engineering Wins
+
+### v0.2: 3-TU Zero-Spill SM80 C++ Engine, Track A/B1/B2
+
+- **3-TU Zero-Spill SM80 C++ Engine (`47` C ABI exports, `0 bytes stack / 0 bytes spill / 0 bytes lmem`)**:
+  - `magi2_sm80_ext.cu` (v0.1 fused kernels + Dual-Island A2A), `magi2_moe_int8.cu` (Track B1 INT8 MoE), and `magi2_sage_attn.cu` (Track B2 experimental SageAttention-2) compile into one `libmagi2_sm80.so`; `build_sm80_ext.sh` fails automatically on any nonzero stack/spill/lmem.
+- **Track A — 2-Chunk Attention + 4-Head MoE Async Dual-Island A2A Pipeline (lossless, `1.08×` 1-step)**:
+  - Splits attention into 2 chunks and MoE into 4 heads, overlapping `dual_island_all_to_all_async` / `dual_island_all_to_all_wait` with compute via a zero-sync runtime (`_a2a_pool`, `_sage_ws` reusable scratch).
+  - **VRAM First-Block Cache**: keeps the first-block cache in VRAM instead of PCIe pinned RAM, cutting `cache=Fast` miss overhead from `+1.03 s/step` to `+0.05 s/step` (`81.2 s` 16-step denoise, `SSIM 0.9567 / PSNR 31.39 dB`).
+- **Track B1 — `--moe-int8` Fused W4A8 INT8 MoE (`1.22×` 1-step, `1.23×` 16-step)**:
+  - SM80 PTX `m16n8k32` INT8 MoE (`fwht256_to_i8_blk256`, `moe_gate_up_swiglu_fwht_i8`, `moe_down_i8_blk256`) with per-token INT8 activation & per-channel weight scaling; recommended default on 4-GPU 270 W TDP (`4,798.3 ms` 1-step, `79.5 s` denoise, `74.79 GiB` peak VRAM).
+- **Track B2 — `--attention-backend "Sage H8"` (experimental)**:
+  - SM80 `u8×s8` SageAttention-2 (`sage_attn_d128_cpp`) with `--sage-dense-steps` leading exact Flash H8 steps to protect speech & layout. Experimental only: **Flash H8 + `--moe-int8` remains the recommended default** on 4-GPU 270 W TDP.
+- **Stage 4 Parallel Multi-Clip Decode**: `--samples` distributes TurboVAED + EAR_VAE decode across all 4 ranks after NCCL teardown, avoiding a watchdog barrier across uneven decode durations.
+
+### v0.1 Foundation
 
 - **Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA `all_to_all` (`1.41–1.43×` vs NCCL, bit-exact)**:
   - Dynamically discovers NV12 peer pairs (`cudaDeviceCanAccessPeer`) and GPU NUMA sockets (`/sys/bus/pci/devices/<bdf>/numa_node`).
@@ -53,16 +68,26 @@
 > [!NOTE]
 > **Testbed & Methodology**: Dual-socket Intel Xeon E5-2687W v4 (48 threads, 512 GiB RAM) + **4× NVIDIA CMP 170HX 80GB** (`122/128/128/124` SMs, `79.30 GiB` usable HBM2e @ `1,949 GB/s`, `270 W` power limit, Dual-NV12 islands `{0,1}` on NUMA 0 and `{2,3}` on NUMA 1, `4× PCIe Gen3 x16`). `CUDA_DEVICE_ORDER=PCI_BUS_ID`, PyTorch `2.14.0+cu126`, `nvcc 12.4`, `36/36` MoE layers VRAM-resident. All numbers below are real live 4-GPU measurements with identical prompts and `seed=42`.
 
+### 0. v0.2 Verified Measurements (540p, `Flash H8`, `cache=Off`)
+
+| Configuration | 1-Step (`Step 2`) | vs v0.1 | 16-Step Denoise | Peak VRAM / GPU | Quality |
+|---|---:|---:|---:|---:|---|
+| PyTorch baseline | `~8,760 ms` | `0.67×` | — | — | reference |
+| v0.1 (`SM80_CPP=1`, no pipeline) | `5,869.7 ms` | `1.00×` | `97.6 s` (`5.86–6.08 s/step`) | `75.09 GiB` | `SSIM 0.9557 / PSNR 30.62 dB / Audio cos 0.9488` |
+| v0.2 Track A lossless | `5,426.8 ms` | `1.08×` | — | — | lossless parity |
+| **v0.2 Track A + B1 (`--moe-int8`)** | **`4,798.3 ms`** | **`1.22×`** (**`1.83×` vs PyTorch**) | **`79.5 s`** (`4.74–4.93 s/step`, **`-18.1 s`, `1.23×`**) | **`74.77–74.79 GiB`** | `SSIM 0.9557 / PSNR 30.62 dB / Audio waveform cos 0.9488` |
+| v0.2 + VRAM First-Block Cache (`cache=Fast`) | — | — | **`81.2 s`** (`+0.05 s/step` miss overhead vs `+1.03 s/step` pinned RAM) | — | `SSIM 0.9567 / PSNR 31.39 dB` |
+
 ### 1. End-to-End Video + Audio Generation (16 Denoise Steps, 12.5 fps, 5 s)
 
 | Workload | Baseline (Triton + NCCL) | **Optimized (`v0.1.0`)** | **Speedup** | Peak VRAM / GPU |
 |---|---:|---:|---:|---:|
-| **540p T2V Pure Lossless** (`896×512`, `Flash H8`, `cache=Off`) | `141.7 s` (`8.24–8.54 s/step`) | **`97.6 s`** (**`5.86–6.08 s/step`**) | **`1.45×`** (`-44.1 s`) | `75.09 GiB` |
+| **540p T2V Pure Lossless** (`896×512`, `Flash H8`, `cache=Off`) | `141.7 s` (`8.24–8.54 s/step`) | **`97.6 s`** (**`5.86–6.08 s/step`**) / **v0.2 `--moe-int8`: `79.5 s`** (**`4.74–4.93 s/step`**) | **`1.45×`** (`-44.1 s`) / **v0.2 `1.78×`** (`-62.2 s`) | `75.09 GiB` / **v0.2 `74.77 GiB`** |
 | **540p Warmup Step 1** (Cold JIT / Kernel Load) | `23.64 s` | **`8.27 s`** | **`2.86×`** | `75.09 GiB` |
 | **720p I2V** (`1280×720`, `63,319 tok`, `cache=Fast`) | `335.0 s` (`22.5 s` full / `4.35 s` HIT) | **`216.1 s`** (**`14.7 s` full / `1.22 s` HIT**) | **`1.55×`** (`-118.9 s`) | `76.16 GiB` |
 | **2-Clip Batch Total Wall** (`540p + 720p I2V`, 1 DiT load) | `~545 s` (`9m 05s`) | **`360.3 s`** (`6m 00s`) | **`1.51×`** (`-3m 05s`) | `36/36` VRAM |
 
-### 2. 40-Layer Per-Operator Ledger (`540p`, `valid=32,344`, Same-Boot ABBA via `profile_step.py`)
+### 2. 40-Layer Per-Operator Ledger (`540p`, `valid=32,344`, Same-Boot ABBA via `profile_step.py`; v0.2 = 3 TUs / 47 C ABI exports, 0 B spill)
 
 | Operator Category | Calls | Baseline (`SM80_CPP=0`) | **Optimized (`SM80_CPP=1`)** | **Speedup** | Regs / Spill |
 |---|---:|---:|---:|---:|---:|
@@ -97,8 +122,8 @@
   <img src="assets/architecture.svg" alt="Dual-Island NV12 + 4-Slot Full-Duplex DMA Architecture" width="100%"/>
 </p>
 
-- **Physical Roofline Check**: At `5.86 s/step` (`540p`), the top 3 blocks are now pinned near hardware limits: `Flash H8` (`1.66 s`, ~87% BF16 TC peak), `Dual-Island DMA` (`1.23–1.41 s`, ~94% PCIe Gen3 + QPI wire speed), and 4-stream `cuBLAS` MoE GEMM (`1.39 s`, `174–198 TFLOPS`) — together **75%** of total step latency.
-- **Numerical & Visual Parity**: Layer 0/1/2 parity `cosine = 1.0000`, `rel_L2 = 0.009` (single BF16 ULP); full 40-layer output `v_video cosine = 0.99949`, `v_audio cosine = 0.99954`; 540p & 720p MP4 visual keyframes and stereo 44.1 kHz audio RMS match baseline cleanly.
+- **Physical Roofline Check**: At `5.86 s/step` (`540p`, v0.1), the top 3 blocks are now pinned near hardware limits: `Flash H8` (`1.66 s`, ~87% BF16 TC peak), `Dual-Island DMA` (`1.23–1.41 s`, ~94% PCIe Gen3 + QPI wire speed), and 4-stream `cuBLAS` MoE GEMM (`1.39 s`, `174–198 TFLOPS`) — together **75%** of total step latency. v0.2 Track A overlaps the 2-chunk attention / 4-head MoE async A2A pipeline (`5,426.8 ms`), and Track B1 `--moe-int8` replaces the BF16-TC MoE GEMM with SM80 `m16n8k32` INT8 (`4,798.3 ms`).
+- **Numerical & Visual Parity**: Layer 0/1/2 parity `cosine = 1.0000`, `rel_L2 = 0.009` (single BF16 ULP); full 40-layer output `v_video cosine = 0.99949`, `v_audio cosine = 0.99954`; 540p & 720p MP4 visual keyframes and stereo 44.1 kHz audio RMS match baseline cleanly. v0.2 16-step `--moe-int8` output: `SSIM 0.9557 / PSNR 30.62 dB / Audio waveform cos 0.9488`; `cache=Fast`: `SSIM 0.9567 / PSNR 31.39 dB`.
 
 ---
 
@@ -131,12 +156,19 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
 export MAGI2_ROOT=/path/to/workspace
 export MAGI2_MODELS_DIR=/path/to/magi2-w4a8
 
-# Pure lossless 540p T2V (16 steps, Flash H8, ~97.6s denoise)
+# Recommended v0.2 default: 540p T2V with Track A + B1 INT8 MoE (16 steps, ~79.5s denoise)
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_enhanced_t2v.json" \
   --no-enhance --resolution 540p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
-  --attention-backend "Flash H8" --cache-mode Off \
+  --attention-backend "Flash H8" --moe-int8 --cache-mode Off \
   --output ./outputs/out_540p.mp4
+
+# Optional v0.2 flags:
+#   --no-pipe-a2a                       disable Track A async A2A pipeline (v0.1 lossless path)
+#   --attention-backend "Sage H8"       experimental Track B2 SM80 u8xs8 SageAttention-2
+#   --sage-dense-steps 2                leading exact Flash H8 steps before Sage H8
+#   --samples samples.json              multi-clip batch with Stage 4 parallel multi-GPU decode
+#   --min-cosine 0.998                  profile_step.py parity gate (exit 1 on NaN / below threshold)
 
 # 720p I2V with fast GPU-chunked First-Block Cache (~216.1s denoise)
 bash magi2_4gpu/run_4gpu.sh \
@@ -158,10 +190,10 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SM80_CPP=0 \
   torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
   --epb 128 --token-chunk 2048 --save-out ./parity_off.pt
 
-# Optimized (SM80 C++ + Dual-Island DMA)
-CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SM80_CPP=1 \
+# Optimized (SM80 C++ + Dual-Island DMA + Track A + B1, strict parity gate)
+CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SM80_CPP=1 MAGI2_PIPE_A2A=1 MAGI2_MOE_INT8=1 \
   torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
-  --epb 32 --token-chunk 8192 --compare-out ./parity_off.pt
+  --epb 32 --token-chunk 8192 --moe-int8 --compare-out ./parity_off.pt --min-cosine 0.995
 ```
 
 ---

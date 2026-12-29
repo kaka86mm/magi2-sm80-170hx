@@ -132,31 +132,35 @@ void magi2_moe_route_exact_1head(void* pool_h, const void* X_sd,
 
 // =========================================================================
 // 7. Track B1: Zero-Spill SM80 W4A8 INT8 Block-256 MoE Engine (magi2_moe_int8.cu)
+//    Activation quantization uses per-token [M] FP32 scales (one scale per row).
 // =========================================================================
 void magi2_unpack_w4a8_to_i8(const void* Q, const void* SR, const void* CB,
                              const void* Ids, void* Out_i8,
                              int B_act, int N, int K_half, int N_groups, void* stream);
+// Per-token [M] FP32 scales: Scales_f32 [M], one scale per row.
 void magi2_fwht256_to_i8_blk256(const void* In_bf16, void* Out_i8, void* Scales_f32,
                                 int M, int D, int64_t in_row_stride, void* stream);
+// Per-token [M] FP32 scales: Src_scales [src_rows] -> Dst_scales [M].
 void magi2_gather_rows_i8_blk256(const void* Src_i8, const void* Src_scales, const void* Idx_i32,
                                  void* Dst_i8, void* Dst_scales, int M, int D, void* stream);
-// Fused W_gate_up (INT8 TC m16n8k32, BM=128, BN=128) + SwiGLU7 -> Tmp_h_bf16 -> FWHT-256 + per-token INT8!
+// Fused W_gate_up (INT8 TC m16n8k32, BM=128, BN=128) + SwiGLU7 -> Tmp_h_bf16 -> FWHT-256 + per-token [M] INT8 scales!
 // Tile_table: [num_tiles, 3] int32 = (row_start, row_end, local_e) built with BM=128.
 // E_ids: [B_act] int32 mapping local_e -> global bank expert index in W_gu_sc [lE, 2*D_exp].
+// X_scales [M] and Out_h_scales [M] are per-token FP32 scales.
 void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
                                       const void* W_gu_i8, const void* W_gu_sc,
                                       const void* E_ids, const void* Tile_table, int num_tiles,
                                       void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
                                       int M, int D_in, int D_exp, void* stream);
-// Grouped W_down (INT8 TC m16n8k32, BM=128, BN=128) with per-token H_scales + per-channel W_dn_sc -> BF16
+// Grouped W_down (INT8 TC m16n8k32, BM=64, BN=256) with per-token [M] H_scales + per-channel W_dn_sc -> BF16
 void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               const void* W_dn_i8, const void* W_dn_sc,
                               const void* E_ids, const void* Tile_table, int num_tiles,
                               void* Out_bf16, int M, int D_out, int D_exp, void* stream);
 
 // =========================================================================
-// 8. Track B2: Zero-Spill SM80 SageAttention (magi2_sage_attn.cu)
-//    INT8 QK^T (m16n8k32) + K-smooth + Algebraically Exact Sink + BF16 PV (m16n8k16)
+// 8. Track B2: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
+//    SageAttention-2 SM80: INT8 QK^T + u8*s8 PV (both m16n8k32) + K-smooth + Algebraically Exact Sink
 // =========================================================================
 size_t magi2_sage_attn_ws_bytes(int valid, int hq, int hkv);
 void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hnd,

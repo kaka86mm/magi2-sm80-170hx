@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -39,6 +40,10 @@ def main() -> int:
     ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine")
     ap.add_argument("--sage-attn", action="store_true", help="Enable Track B2 SageAttention H8 backend")
     ap.add_argument("--no-pipe-a2a", action="store_true", help="Disable Track A pipelined A2A (MAGI2_PIPE_A2A=0)")
+    ap.add_argument(
+        "--min-cosine", type=float, default=0.0,
+        help="Fail with exit code 1 if v_video or v_audio cosine is NaN or below this threshold when --compare-out is set",
+    )
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
@@ -65,7 +70,7 @@ def main() -> int:
 
     pipe_a2a = _v02_flag("sm80_pipe_a2a_enabled")
     moe_int8 = bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled")
-    sage_attn = bool(args.sage_attn)
+    sage_attn = bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled")
     vram_cache = _v02_flag("sm80_vram_cache_enabled")
 
     if is_main:
@@ -191,6 +196,12 @@ def main() -> int:
         ("gather_rows_i8_blk256_cpp", "moe_gather"),
         ("fwht256_to_i8_blk256_cpp", "moe_fwht_in"),
         ("moe_route_exact_1head_cpp", "moe_route"),
+        ("dual_island_all_to_all_async", "a2a_async_enq"),
+        ("dual_island_all_to_all_wait", "a2a_wait"),
+        ("h2s_perm_sigmoid_gate_chunk_cpp", "attn_h2s_gate"),
+        ("moe_extract_head_s2h_cpp", "moe_head_pack"),
+        ("moe_insert_head_h2s_cpp", "moe_head_pack"),
+        ("linear_2part_bf16_cpp", "attn_linear_g"),
     ]:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)
@@ -209,7 +220,7 @@ def main() -> int:
     audio_ts = _shift(schedule, ec.audio_shift)
     _, attn_mod, _, _ = _import_comfy_backend(comfy_dir)
 
-    tok = attn_mod.backend.set("Sage H8" if args.sage_attn else "Flash H8")
+    tok = attn_mod.backend.set("Sage H8" if sage_attn else "Flash H8")
     try:
         torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()
@@ -246,6 +257,7 @@ def main() -> int:
             Path(args.save_out).parent.mkdir(parents=True, exist_ok=True)
             torch.save({"vv": vv2.float().cpu(), "va": va2.float().cpu(), "step_ms": step_ms}, args.save_out)
             print(f"\n  Saved parity snapshot -> {args.save_out}", flush=True)
+        parity_ok = True
         if args.compare_out:
             ref = torch.load(args.compare_out, map_location="cpu", weights_only=True)
             for tag, cur, exp in [("v_video", vv2.float().cpu(), ref["vv"]), ("v_audio", va2.float().cpu(), ref["va"])]:
@@ -257,16 +269,26 @@ def main() -> int:
                     f"mean_abs={diff.mean().item():.6f} | max_abs={diff.max().item():.5f}",
                     flush=True,
                 )
+                if math.isnan(cos) or cos < args.min_cosine:
+                    parity_ok = False
+                    print(
+                        f"  PARITY GATE FAILED [{tag}]: cosine={cos:.6f} < min_cosine={args.min_cosine:.6f}",
+                        flush=True,
+                    )
             print(
                 f"  SPEEDUP vs baseline ({ref['step_ms']:.1f} ms): {ref['step_ms'] / step_ms:.3f}x "
                 f"(saved {ref['step_ms'] - step_ms:.1f} ms/step!)",
                 flush=True,
             )
 
+    gate = torch.tensor([1 if parity_ok else 0], dtype=torch.int32, device=device) if is_main else torch.empty((1,), dtype=torch.int32, device=device)
+    dist.broadcast(gate, src=0)
+    failed = int(gate.item()) == 0
+
     holder.release()
     parallel.barrier()
     dist.destroy_process_group()
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

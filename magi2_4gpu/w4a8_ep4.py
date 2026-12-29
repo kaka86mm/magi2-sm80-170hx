@@ -115,6 +115,7 @@ def _read_comfy_quant(f, key: str) -> dict:
 
 
 _IOTA_ZERO_CACHE: dict[str, Tensor] = {}
+_EIDS_RING_SLOTS = 64
 
 
 def _triton_w4a16_linear(
@@ -191,7 +192,7 @@ class DistributedW4A8Magi2:
     - GA100-tuned L2-swizzled grouped GEMM (BN=128/BK=64/8w/3s for W_gate_up, BN=64/BK=64/4w/4s for W_down).
     - Fused SwiGLU7 + 256-dim Hadamard kernel (eliminates intermediate `[M, 2048]` HBM round-trip).
     - Zero-alloc Triton weighted scatter-add (kills 3.7 GiB FP32 spikes at 720p).
-    - Single layer-wide GPU->CPU counts sync (reduces 144 -> 36 syncs/step) + vectorized NumPy tile table.
+    - v0.2 MoE routing: pipelined 4-head mode prefetches per-head counts with zero host sync; non-pipelined mode batches all local heads into a single GPU->CPU counts sync; vectorized NumPy tile table.
     - Fused register-only 20-step Sinkhorn mHC + single-pass RoPE.
     - Parallel multi-threaded shard loading + NUMA-local pinned RAM async double-buffered prefetch for tail layers.
     """
@@ -218,10 +219,11 @@ class DistributedW4A8Magi2:
         self.linear_mode = linear_mode
         self.cache_mode = cache_mode
         self.total_steps = int(total_steps)
-        self.moe_int8 = (
-            sm80_ext.sm80_moe_int8_enabled() if moe_int8 is None else bool(moe_int8)
-        )
         self._use_sm80_cpp = (device.type == "cuda") and (sm80_ext.get_lib() is not None)
+        self.moe_int8 = (
+            (bool(moe_int8) if moe_int8 is not None else sm80_ext.sm80_moe_int8_enabled())
+            and self._use_sm80_cpp
+        )
         self._use_dual_island_a2a = False
         self._orig_parallel_fns: Optional[tuple] = None
         self._moe_hot_limit = max(16_384, min(48_000, self.token_chunk * 6))
@@ -255,6 +257,12 @@ class DistributedW4A8Magi2:
         self._iota_e: Optional[Tensor] = (
             torch.arange(2048, dtype=torch.int32, device=device) if device.type == "cuda" else None
         )
+        if device.type == "cuda":
+            # Allocate on the main stream up front so aux streams never observe a lazily-created zero tensor.
+            z_id = torch.zeros((1,), dtype=torch.int32, device=device)
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+            _IOTA_ZERO_CACHE[str(device)] = z_id
+            _IOTA_ZERO_CACHE[str(torch.device("cuda", dev_idx))] = z_id
 
         # v0.2 Track A2/A3/B1 reusable per-head counting-sort & pipeline scratch buffers
         self._moe_counts_gpu: Optional[Tensor] = None
@@ -282,6 +290,8 @@ class DistributedW4A8Magi2:
         self._eids_pin_ring: Optional[Tensor] = None
         self._eids_gpu_ring: Optional[Tensor] = None
         self._eids_ring_idx: int = 0
+        self._eids_slot_events: Optional[list[torch.cuda.Event]] = None
+        self._eids_slot_used: Optional[list[bool]] = None
         self._ev_counts: Optional[torch.cuda.Event] = (
             torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
         )
@@ -314,6 +324,7 @@ class DistributedW4A8Magi2:
         self._pin_h2_slots: list[Optional[Tensor]] = [None, None]
         self._pin_h2_idx = 0
         self._pin_r_buf: Optional[Tensor] = None
+        self._vram_cache_decision: Optional[bool] = None
 
     def _ensure_moe_scratch(self, max_experts: int, hot_limit: int, d_head: int, d_expert: int) -> None:
         need_w = max_experts * (2 * d_expert) * d_head
@@ -332,6 +343,24 @@ class DistributedW4A8Magi2:
         if self._moe_dn_out_scratch is None or self._moe_dn_out_scratch.numel() < need_dn:
             self._moe_dn_out_scratch = torch.empty(need_dn, dtype=torch.bfloat16, device=self.device)
 
+    def _ensure_eids_ring(self) -> None:
+        if self.device.type != "cuda":
+            return
+        if self._eids_pin_ring is None:
+            self._eids_pin_ring = torch.empty(
+                (_EIDS_RING_SLOTS, 256), dtype=torch.int32, pin_memory=True
+            )
+        if self._eids_gpu_ring is None:
+            self._eids_gpu_ring = torch.empty(
+                (_EIDS_RING_SLOTS, 256), dtype=torch.int32, device=self.device
+            )
+        if self._eids_slot_events is None:
+            self._eids_slot_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(_EIDS_RING_SLOTS)
+            ]
+        if self._eids_slot_used is None:
+            self._eids_slot_used = [False] * _EIDS_RING_SLOTS
+
     def _ensure_pipeline_moe_scratch(
         self, s_len: int, d_head: int, d_expert: int, epb: int, hot_limit: int
     ) -> None:
@@ -342,9 +371,7 @@ class DistributedW4A8Magi2:
             self._moe_counts_pin = torch.empty(
                 (256,), dtype=torch.int32, pin_memory=(dev.type == "cuda")
             )
-        if self._eids_gpu_ring is None and dev.type == "cuda":
-            self._eids_pin_ring = torch.empty((16, 256), dtype=torch.int32, pin_memory=True)
-            self._eids_gpu_ring = torch.empty((16, 256), dtype=torch.int32, device=dev)
+        self._ensure_eids_ring()
         need_s = max(1, s_len * 8)
         if self._moe_sorted_toks is None or self._moe_sorted_toks.numel() < need_s:
             self._moe_sorted_toks = torch.empty((need_s,), dtype=torch.int32, device=dev)
@@ -426,7 +453,9 @@ class DistributedW4A8Magi2:
         """Return (e_ids_gpu, batch_counts) with ZERO cudaStreamSynchronize!
         When >=50% of experts in [lo, hi) are active (99.9% of batches), slice _iota_e
         directly (0 alloc, 0 H2D copy; empty experts produce 0 GEMM tiles). Otherwise
-        upload active indices via a 16-slot pinned->GPU ring with non_blocking=True."""
+        upload active indices via a 64-slot pinned->GPU ring with per-slot CUDA event
+        fencing and non_blocking=True."""
+        self._ensure_eids_ring()
         span = hi - lo
         active_local = [a for a, cnt in enumerate(c_slice) if cnt > 0]
         if (
@@ -437,15 +466,26 @@ class DistributedW4A8Magi2:
             return self._iota_e[base + lo : base + hi], c_slice
         active_counts = [c_slice[a] for a in active_local]
         n_act = len(active_local)
-        if self._eids_pin_ring is not None and self._eids_gpu_ring is not None and n_act <= 256:
-            slot = self._eids_ring_idx & 15
+        if (
+            self._eids_pin_ring is not None
+            and self._eids_gpu_ring is not None
+            and self._eids_slot_events is not None
+            and self._eids_slot_used is not None
+            and n_act <= 256
+        ):
+            slot = self._eids_ring_idx & (_EIDS_RING_SLOTS - 1)
             self._eids_ring_idx = slot + 1
+            if self._eids_slot_used[slot]:
+                self._eids_slot_events[slot].synchronize()
+                self._eids_slot_used[slot] = False
             pin_sl = self._eids_pin_ring[slot, :n_act]
             pin_np = pin_sl.numpy()
             for idx_i, a in enumerate(active_local):
                 pin_np[idx_i] = base + lo + a
             gpu_sl = self._eids_gpu_ring[slot, :n_act]
             gpu_sl.copy_(pin_sl, non_blocking=True)
+            self._eids_slot_events[slot].record(torch.cuda.current_stream(self.device))
+            self._eids_slot_used[slot] = True
             return gpu_sl, active_counts
         e_ids = torch.tensor([base + lo + a for a in active_local], dtype=torch.int32, device=self.device)
         return e_ids, active_counts
@@ -469,6 +509,16 @@ class DistributedW4A8Magi2:
         self._prev_r_cpu = None
         self._prefetched_layer = None
         self._prefetched_gpu = None
+        cleared_cuda = any(
+            isinstance(t, Tensor) and t.is_cuda
+            for t in (self._pin_h2_slots[0], self._pin_h2_slots[1], self._pin_r_buf)
+        )
+        self._pin_h2_slots = [None, None]
+        self._pin_r_buf = None
+        self._pin_h2_idx = 0
+        self._vram_cache_decision = None
+        if cleared_cuda and self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def _enqueue_prefetch(self, next_layer_idx: int) -> None:
         if next_layer_idx not in self._moe_packs or self._moe_is_resident.get(next_layer_idx, True):
@@ -684,6 +734,8 @@ class DistributedW4A8Magi2:
                         and moe_mod.local_heads == 4
                         and moe_mod.padded_heads == moe_mod.num_heads == 16
                         and getattr(moe_mod, "num_experts", 0) == 256
+                        and (d_head % 256 == 0)
+                        and (int(moe_mod.d_expert) % 256 == 0)
                         and hasattr(moe_mod, "_sm80_route_w")
                     )
                     if use_pipe:
@@ -1075,14 +1127,12 @@ class DistributedW4A8Magi2:
         hq = attn.num_heads_q // 4
         hkv = attn.num_heads_kv // 4
         rank = parallel.rank()
-        sinks_local = attn.sinks.chunk(4, dim=-1)[rank].contiguous()
+        sinks_local = attn.sinks.chunk(4, dim=-1)[rank].float().contiguous()
         attn_mod = self.attn_mod
 
         def _fused_attn_forward(x: Tensor, rope: Tensor, ctx) -> Tensor:
             rows, H, G, D = x.shape[0], attn.num_heads_q, attn.num_heads_kv, attn.head_dim
             mode = attn_mod.backend.get()
-            if mode == "Flash H8" and sm80_ext.sm80_sage_attn_enabled():
-                mode = "Sage H8"
             x_n = attn.pre_norm(x, ctx.sizes)
             qkv = attn.linear_qkv(x_n, ctx.sizes)
             # Kick off 2-part BF16-TC linear_g on aux stream, overlapped with S2H + Attention!
@@ -1385,7 +1435,7 @@ class DistributedW4A8Magi2:
                     return torch.zeros((S, lH, d), dtype=x.dtype, device=dev)
                 pack, release_after = self._acquire_moe_gpu_pack(layer_idx)
                 try:
-                    out_bf = torch.empty((S, lH, d), dtype=torch.bfloat16, device=dev)
+                    out_bf = torch.zeros((S, lH, d), dtype=x.dtype, device=dev)
                     for h in active_heads:
                         self._run_moe_single_head(
                             layer_idx,
@@ -1649,20 +1699,33 @@ class DistributedW4A8Magi2:
                         if need_save:
                             slot = self._pin_h2_idx & 1
                             self._pin_h2_idx += 1
-                            use_vram = False
                             buf = self._pin_h2_slots[slot]
-                            if sm80_ext.sm80_vram_cache_enabled() and self.device.type == "cuda":
-                                if buf is not None and buf.is_cuda and buf.shape == args[0].shape:
-                                    use_vram = True
-                                else:
-                                    free_bytes, _ = torch.cuda.mem_get_info(self.device)
+                            if self._vram_cache_decision is None:
+                                local_ok = False
+                                if sm80_ext.sm80_vram_cache_enabled() and self.device.type == "cuda":
+                                    free_b, _ = torch.cuda.mem_get_info(self.device)
                                     cached_free = max(
                                         0,
                                         torch.cuda.memory_reserved(self.device)
                                         - torch.cuda.memory_allocated(self.device),
                                     )
-                                    if free_bytes + cached_free >= 3 * args[0].nbytes + (1 << 30):
-                                        use_vram = True
+                                    local_ok = (free_b + cached_free) >= (
+                                        3 * args[0].nbytes + int(3.5 * (1024 ** 3))
+                                    )
+                                if (
+                                    dist.is_available()
+                                    and dist.is_initialized()
+                                    and dist.get_world_size() > 1
+                                ):
+                                    ok_t = torch.tensor(
+                                        [1 if local_ok else 0],
+                                        dtype=torch.int32,
+                                        device=self.device,
+                                    )
+                                    dist.all_reduce(ok_t, op=dist.ReduceOp.MIN)
+                                    local_ok = bool(ok_t.item())
+                                self._vram_cache_decision = bool(local_ok)
+                            use_vram = self._vram_cache_decision
                             if use_vram:
                                 if buf is None or buf.shape != args[0].shape or not buf.is_cuda:
                                     buf = torch.empty_like(args[0])
@@ -1700,9 +1763,10 @@ class DistributedW4A8Magi2:
                         # Compute residual chunked on GPU (<200 MiB peak) into reusable VRAM (if cache fits) or pinned CPU buf
                         h2_cpu = self._cur_h2_cpu
                         n_rows = int(res.shape[0])
-                        h2_on_vram = h2_cpu.is_cuda and h2_cpu.device == res.device
+                        use_vram_r = self._vram_cache_decision is True
+                        h2_on_vram = use_vram_r and h2_cpu.is_cuda and h2_cpu.device == res.device
                         r_new = self._pin_r_buf
-                        if h2_on_vram:
+                        if use_vram_r:
                             if r_new is None or r_new.shape != res.shape or not r_new.is_cuda:
                                 r_new = torch.empty_like(res)
                                 self._pin_r_buf = r_new
@@ -1793,6 +1857,9 @@ class DistributedW4A8Magi2:
         self._a2a_pool = None
         self._eids_pin_ring = None
         self._eids_gpu_ring = None
+        self._eids_slot_events = None
+        self._eids_slot_used = None
+        self._eids_ring_idx = 0
         self._ev_counts = None
         self._iota_e = None
         self._prefetched_layer = None
@@ -1802,6 +1869,8 @@ class DistributedW4A8Magi2:
         self._cur_h2_cpu = None
         self._pin_h2_slots = [None, None]
         self._pin_r_buf = None
+        self._pin_h2_idx = 0
+        self._vram_cache_decision = None
         clear_tile_cache()
         self.model = None
         gc.collect()
@@ -2051,7 +2120,9 @@ class DistributedW4A8Magi2:
                         hc._sm80_w_lo = w_lo
                         holder._patched_modules.append((hc, "_sm80_w_hi"))
                         holder._patched_modules.append((hc, "_sm80_w_lo"))
-                        hc.proj.weight = None  # Frees exact same 4 bytes/param as (w_hi, w_lo)!
+                        # Only drop FP32 weight when C++ 2-part path can run: (4 * c) % 64 == 0 where c = in_features // 4.
+                        if (int(hc.proj.in_features) % 64) == 0:
+                            hc.proj.weight = None  # Frees exact same 4 bytes/param as (w_hi, w_lo)!
 
             # Pre-split FP32 attn.linear_g.weight into 2-part BF16 (W_hi, W_lo), dropping FP32 weight (0 extra VRAM!)
             for layer in model.block.layers:

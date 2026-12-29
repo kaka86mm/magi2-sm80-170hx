@@ -206,17 +206,21 @@ def _grouped_gemm_sm80_kernel(
     tl.store(Y + row64[:, None] * N + col[None, :], acc.to(tl.bfloat16), mask=row[:, None] < end)
 
 
-_TILE_RING_SLOTS = 16
+_TILE_RING_SLOTS = 64
 _TILE_PIN_CACHE: dict[str, Tensor] = {}
 _TILE_GPU_CACHE: dict[str, Tensor] = {}
 _TILE_RING_IDX: dict[str, int] = {}
+_TILE_SLOT_EVENTS: dict[str, list[torch.cuda.Event]] = {}
+_TILE_SLOT_USED: dict[str, list[bool]] = {}
 
 
 def clear_tile_cache() -> None:
-    """Release reusable pinned/GPU tile-table ring buffers."""
+    """Release reusable pinned/GPU tile-table ring buffers and slot events."""
     _TILE_PIN_CACHE.clear()
     _TILE_GPU_CACHE.clear()
     _TILE_RING_IDX.clear()
+    _TILE_SLOT_EVENTS.clear()
+    _TILE_SLOT_USED.clear()
 
 
 def _upload_tile_table_ring(
@@ -233,14 +237,34 @@ def _upload_tile_table_ring(
     cap = max(2048, ((total_tiles + 1023) // 1024) * 1024)
     pin = _TILE_PIN_CACHE.get(key)
     if pin is None or pin.shape[1] < total_tiles:
+        # Wait for every in-flight H2D copy from the old pinned buffer before dropping it.
+        old_events = _TILE_SLOT_EVENTS.get(key)
+        old_used = _TILE_SLOT_USED.get(key)
+        if old_events is not None and old_used is not None:
+            for i, ev in enumerate(old_events):
+                if old_used[i]:
+                    ev.synchronize()
+                    old_used[i] = False
         pin = torch.empty((_TILE_RING_SLOTS, cap, 3), dtype=torch.int32, pin_memory=True)
         _TILE_PIN_CACHE[key] = pin
+        _TILE_SLOT_EVENTS[key] = [torch.cuda.Event(enable_timing=False) for _ in range(_TILE_RING_SLOTS)]
+        _TILE_SLOT_USED[key] = [False] * _TILE_RING_SLOTS
+    events = _TILE_SLOT_EVENTS.get(key)
+    used = _TILE_SLOT_USED.get(key)
+    if events is None or used is None or len(events) != _TILE_RING_SLOTS:
+        events = [torch.cuda.Event(enable_timing=False) for _ in range(_TILE_RING_SLOTS)]
+        used = [False] * _TILE_RING_SLOTS
+        _TILE_SLOT_EVENTS[key] = events
+        _TILE_SLOT_USED[key] = used
     gpu = _TILE_GPU_CACHE.get(key)
     if gpu is None or gpu.shape[1] < total_tiles:
         gpu = torch.empty((_TILE_RING_SLOTS, cap, 3), dtype=torch.int32, device=device)
         _TILE_GPU_CACHE[key] = gpu
     slot = _TILE_RING_IDX.get(key, 0) & (_TILE_RING_SLOTS - 1)
     _TILE_RING_IDX[key] = slot + 1
+    if used[slot]:
+        events[slot].synchronize()
+        used[slot] = False
     pin_slot = pin[slot, :total_tiles]
     pin_np = pin_slot.numpy()
     pin_np[:, 0] = start_rep
@@ -248,6 +272,8 @@ def _upload_tile_table_ring(
     pin_np[:, 2] = e_rep
     out = gpu[slot, :total_tiles]
     out.copy_(pin_slot, non_blocking=True)
+    events[slot].record(torch.cuda.current_stream(device))
+    used[slot] = True
     return out
 
 
@@ -280,8 +306,8 @@ def build_tile_table_fast(counts: list[int], device: torch.device) -> tuple[Tens
 
 
 def build_tile_table_bm64_fast(counts: list[int], device: torch.device, bm: int = 64) -> Tensor:
-    """Vectorized NumPy tile table with fixed BM (64 or 128) using a 16-slot ring of
-    reusable pinned+GPU buffers (zero cudaHostAlloc/cudaFreeHost syncs, 100% async-safe!)."""
+    """Vectorized NumPy tile table with fixed BM (64 or 128) using a 64-slot ring of
+    reusable pinned+GPU buffers with per-slot CUDA event fencing (zero cudaHostAlloc/cudaFreeHost syncs)."""
     arr = np.asarray(counts, dtype=np.int32)
     if arr.size == 0:
         return torch.empty((0, 3), dtype=torch.int32, device=device)
@@ -774,9 +800,11 @@ def fused_hyper_pre_sm80(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tenso
     num_mod = len(sizes)
 
     h_all = torch.empty((t_len, 24), dtype=torch.float32, device=s.device)
+    c_mod8_ok = (c % 8) == 0
     use_cpp = (
         sm80_ext.get_lib() is not None
         and (4 * c) % 64 == 0
+        and c_mod8_ok
         and hasattr(self, "_sm80_w_hi")
         and self._sm80_w_hi is not None
     )
@@ -813,7 +841,7 @@ def fused_hyper_pre_sm80(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tenso
             offset += sz
 
     lib = sm80_ext.get_lib()
-    if lib is not None:
+    if lib is not None and c_mod8_ok:
         pre_w, h_post, h_res = sm80_ext.mhc_sinkhorn20_n4_cpp(h_all, self.EPS)
         del h_all
         mixed = sm80_ext.mhc_pre_mix_n4_cpp(s_c, pre_w)
@@ -858,7 +886,7 @@ def fused_hyper_post_sm80(s: Tensor, out: Tensor, h_post: Tensor, h_res: Tensor)
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
     t_len, _, c = s.shape
     lib = sm80_ext.get_lib()
-    if lib is not None:
+    if lib is not None and (c % 8 == 0):
         s_c = s.contiguous()
         if t_len == 0:
             return s_c

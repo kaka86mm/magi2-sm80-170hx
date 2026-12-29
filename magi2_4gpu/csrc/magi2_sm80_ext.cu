@@ -29,11 +29,13 @@
 #include <fstream>
 #include <linux/mempolicy.h>
 #include <new>
+#include <sched.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <vector>
 
 #include "magi2_sm80_abi.h"
 #include "sm80_common.cuh"
@@ -89,7 +91,8 @@ __global__ void __launch_bounds__(32) k_a2a_barrier4(
                                      : &f3->seq;
   while (!__all_sync(0xffffffffu, ok)) {
     if (!ok) {
-      ok = ld_acq_sys(fp) == seq;
+      // Monotonic comparison: tolerate a peer that already advanced past `seq`.
+      ok = static_cast<int64_t>(ld_acq_sys(fp) - seq) >= 0;
       if (!ok) __nanosleep(16);
     }
   }
@@ -106,7 +109,8 @@ __global__ void __launch_bounds__(32) k_p2p_barrier2(
   const uint64_t* fp = (lane == 0) ? &my_flag->seq : &peer_flag->seq;
   while (!__all_sync(0xffffffffu, ok)) {
     if (!ok) {
-      ok = ld_acq_sys(fp) == seq;
+      // Monotonic comparison: tolerate a peer that already advanced past `seq`.
+      ok = static_cast<int64_t>(ld_acq_sys(fp) - seq) >= 0;
       if (!ok) __nanosleep(16);
     }
   }
@@ -221,6 +225,8 @@ struct DualIslandA2A {
   cudaEvent_t ev_done[kAsyncSlots]{};
   cudaEvent_t ev_start = nullptr;
   cudaEvent_t ev_nvlink_done = nullptr;
+  cudaEvent_t ev_sync_in = nullptr;
+  cudaEvent_t ev_sync_done = nullptr;
   cudaEvent_t ev_d2h[kDmaSlots]{};
   cudaEvent_t ev_h2d[kDmaSlots]{};
   bool h2d_used[kDmaSlots]{false, false, false, false};
@@ -236,7 +242,11 @@ struct DualIslandA2A {
       ctrl->bar_sense.store(sense, std::memory_order_release);
     } else {
       while (ctrl->bar_sense.load(std::memory_order_acquire) != sense) {
+#if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
+#else
+        sched_yield();
+#endif
       }
     }
   }
@@ -248,9 +258,10 @@ struct DualIslandA2A {
   }
 
   bool init(int r, int device_id, const char* session_id) {
+    if (r < 0 || r >= 4 || session_id == nullptr) return false;
     rank = r;
     dev = device_id;
-    CK_CUDA(cudaSetDevice(dev));
+    DeviceGuard dg(dev);
 
     ctrl_name = std::string("/magi2_a2a_ctrl_") + session_id;
     isl_name[0] = std::string("/magi2_a2a_i0_") + session_id;
@@ -373,6 +384,17 @@ struct DualIslandA2A {
     }
     host_barrier();
 
+    // All 4 ranks have created/opened and mmapped every /dev/shm object: unlink names now so
+    // SIGKILL/OOM never leaks 128 MiB in /dev/shm. Clear names so destroy() does not double-unlink.
+    if (rank == 0) {
+      (void)shm_unlink(ctrl_name.c_str());
+      (void)shm_unlink(isl_name[0].c_str());
+      (void)shm_unlink(isl_name[1].c_str());
+      ctrl_name.clear();
+      isl_name[0].clear();
+      isl_name[1].clear();
+    }
+
     for (int k = 0; k < 4; ++k) {
       if (rank == k) {
         for (int isl = 0; isl < 2; ++isl) {
@@ -402,6 +424,8 @@ struct DualIslandA2A {
     CK_CUDA(cudaStreamCreateWithPriority(&s_nvlink, cudaStreamNonBlocking, greatest_prio));
     CK_CUDA(cudaEventCreateWithFlags(&ev_start, cudaEventDisableTiming));
     CK_CUDA(cudaEventCreateWithFlags(&ev_nvlink_done, cudaEventDisableTiming));
+    CK_CUDA(cudaEventCreateWithFlags(&ev_sync_in, cudaEventDisableTiming));
+    CK_CUDA(cudaEventCreateWithFlags(&ev_sync_done, cudaEventDisableTiming));
     for (int s = 0; s < kDmaSlots; ++s) {
       CK_CUDA(cudaEventCreateWithFlags(&ev_d2h[s], cudaEventDisableTiming));
       CK_CUDA(cudaEventCreateWithFlags(&ev_h2d[s], cudaEventDisableTiming));
@@ -441,9 +465,11 @@ struct DualIslandA2A {
       CK_CUDA(cudaMemcpyAsync(peer_p2p + static_cast<size_t>(sp) * kP2pChunk, send_peer + off, len,
                               cudaMemcpyDeviceToDevice, s_nvlink));
       k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u - 1u);
+      CK_LAUNCH();
       CK_CUDA(cudaMemcpyAsync(recv_peer + off, own_p2p + static_cast<size_t>(sp) * kP2pChunk, len,
                               cudaMemcpyDeviceToDevice, s_nvlink));
       k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u);
+      CK_LAUNCH();
     }
     CK_CUDA(cudaEventRecord(ev_nvlink_done, s_nvlink));
 
@@ -470,6 +496,7 @@ struct DualIslandA2A {
       }
       k_a2a_barrier4<<<1, 32, 0, st>>>(shm_flags[dp][rank], shm_flags[dp][0], shm_flags[dp][1],
                                        shm_flags[dp][2], shm_flags[dp][3], ds);
+      CK_LAUNCH();
       CK_CUDA(cudaEventRecord(ev_d2h[dp], st));
 
       CK_CUDA(cudaStreamWaitEvent(s_h2d, ev_d2h[dp], 0));
@@ -488,9 +515,22 @@ struct DualIslandA2A {
     CK_CUDA(cudaStreamWaitEvent(st, ev_nvlink_done, 0));
   }
 
+  void run_sync(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t caller_st) {
+    if (q_bytes == 0) return;
+    CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
+    run(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_sync_done, s_comm));
+    CK_CUDA(cudaStreamWaitEvent(caller_st, ev_sync_done, 0));
+  }
+
   void run_async(const uint8_t* send, uint8_t* recv, size_t q_bytes,
                  cudaStream_t caller_st, int slot_id) {
     const int slot = slot_id & 7;
+    if (q_bytes == 0) {
+      CK_CUDA(cudaEventRecord(ev_done[slot], caller_st));
+      return;
+    }
     CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
     run(send, recv, q_bytes, s_comm);
@@ -502,7 +542,7 @@ struct DualIslandA2A {
   }
 
   void destroy() {
-    CK_CUDA(cudaSetDevice(dev));
+    DeviceGuard dg(dev);
     CK_CUDA(cudaDeviceSynchronize());
     if (ctrl) host_barrier();
     if (s_comm) { cudaStreamDestroy(s_comm); s_comm = nullptr; }
@@ -514,6 +554,8 @@ struct DualIslandA2A {
     }
     if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
     if (ev_nvlink_done) { cudaEventDestroy(ev_nvlink_done); ev_nvlink_done = nullptr; }
+    if (ev_sync_in) { cudaEventDestroy(ev_sync_in); ev_sync_in = nullptr; }
+    if (ev_sync_done) { cudaEventDestroy(ev_sync_done); ev_sync_done = nullptr; }
     for (int s = 0; s < kDmaSlots; ++s) {
       if (ev_d2h[s]) { cudaEventDestroy(ev_d2h[s]); ev_d2h[s] = nullptr; }
       if (ev_h2d[s]) { cudaEventDestroy(ev_h2d[s]); ev_h2d[s] = nullptr; }
@@ -680,7 +722,7 @@ struct MoeCublasPool {
 
   void init(int device_id) {
     dev = device_id;
-    CK_CUDA(cudaSetDevice(dev));
+    DeviceGuard dg(dev);
     CK_CUDA(cudaMalloc(&workspace, kStreams * kWsPerStream));
     CK_CUDA(cudaMalloc(&aux_ws, kAuxWsBytes));
     CK_CUDA(cudaEventCreateWithFlags(&ev_start, cudaEventDisableTiming));
@@ -699,11 +741,17 @@ struct MoeCublasPool {
   void run_grouped(const uint16_t* X, const uint16_t* W, uint16_t* Y,
                    const int32_t* h_counts, int num_experts, int N, int K,
                    cudaStream_t main_stream) {
-    if (num_experts <= 0) return;
+    if (num_experts <= 0 || N <= 0 || K <= 0) return;
     // Compute exact row offsets, then LPT-sort active experts descending by m_e so largest experts
     // launch first and all 4 streams finish simultaneously (eliminates tail straggler!).
     struct Job { int e; int m; int64_t off; };
-    Job jobs[256];
+    Job jobs_stack[256];
+    std::vector<Job> jobs_vec;
+    Job* jobs = jobs_stack;
+    if (num_experts > 256) {
+      jobs_vec.resize(static_cast<size_t>(num_experts));
+      jobs = jobs_vec.data();
+    }
     int njobs = 0;
     int64_t row_off = 0;
     for (int e = 0; e < num_experts; ++e) {
@@ -755,7 +803,8 @@ struct MoeCublasPool {
   }
 
   void destroy() {
-    CK_CUDA(cudaSetDevice(dev));
+    DeviceGuard dg(dev);
+    CK_CUDA(cudaDeviceSynchronize());
     for (int s = 0; s < kStreams; ++s) {
       if (handle[s]) { cublasDestroy(handle[s]); handle[s] = nullptr; }
       if (ev_done[s]) { cudaEventDestroy(ev_done[s]); ev_done[s] = nullptr; }
@@ -769,11 +818,11 @@ struct MoeCublasPool {
 };
 
 __global__ void __launch_bounds__(256, 4) k_sm80_add_bias_f32(
-    float* __restrict__ Out, const float* __restrict__ Bias, int total, int N) {
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int stride = gridDim.x * blockDim.x;
-  for (int idx = tid; idx < total; idx += stride) {
-    const int c = idx % N;
+    float* __restrict__ Out, const float* __restrict__ Bias, int64_t total, int N) {
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = tid; idx < total; idx += stride) {
+    const int c = static_cast<int>(idx % N);
     Out[idx] += __ldg(Bias + c);
   }
 }
@@ -790,7 +839,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_gather_rows_u4(
   const int packs = D >> 3;
   // Each block of 256 threads processes (256 / packs) rows when D==512 (packs==64 -> 4 rows/block),
   // or 1 row per block for general D!
-  if (packs == 64) {
+  if (D == 512) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 6);
     if (row >= M) return;
     const int pk = threadIdx.x & 63;
@@ -834,7 +883,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_gather_rows_i32(
     uint16_t* __restrict__ Dst,
     int M, int D) {
   const int packs = D >> 3;
-  if (packs == 64) {
+  if (D == 512) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 6);
     if (row >= M) return;
     const int pk = threadIdx.x & 63;
@@ -963,7 +1012,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_transpose_h2s_u4(
 __global__ void __launch_bounds__(256, 4) k_sm80_hist256_i64(
     const int64_t* __restrict__ Ids,
     int32_t* __restrict__ Counts,
-    int N) {
+    int64_t N) {
   __shared__ int32_t s_hist[256];
   const int tid = threadIdx.x;
   s_hist[tid] = 0;
@@ -1001,7 +1050,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_scatter_perm256(
     int32_t* __restrict__ Offsets,
     int32_t* __restrict__ SortedToks,
     float* __restrict__ SortedWts,
-    int N, int top_k) {
+    int64_t N, int top_k) {
   __shared__ int32_t s_cnt[256];
   __shared__ int32_t s_base[256];
   const int tid = threadIdx.x;
@@ -1330,10 +1379,10 @@ __global__ void __launch_bounds__(256, 4) k_sm80_mhc_pre_mix_n4(
     const uint16_t* __restrict__ PreW,
     uint16_t* __restrict__ Out,
     int T, int C) {
-  const int t = blockIdx.y;
+  const int t = blockIdx.x;
   if (t >= T) return;
   const int packs = C >> 3;
-  const int pk = blockIdx.x * 256 + threadIdx.x;
+  const int pk = blockIdx.y * 256 + threadIdx.x;
   if (pk >= packs) return;
   const uint2 pw = reinterpret_cast<const uint2*>(PreW)[t];
   const float p0 = mhc_lo_f32(pw.x);
@@ -1355,7 +1404,8 @@ __global__ void __launch_bounds__(256, 4) k_sm80_mhc_pre_mix_rmsnorm_n4(
   const int t = blockIdx.x;
   if (t >= T) return;
   const int tid = threadIdx.x;
-  const int mod = (num_mod <= 1) ? 0 : ((t < s0) ? 0 : ((t < s0 + s1) ? 1 : 2));
+  int mod = (num_mod <= 1) ? 0 : ((t < s0) ? 0 : ((t < s0 + s1) ? 1 : 2));
+  if (num_mod > 0 && mod >= num_mod) mod = num_mod - 1;
   const uint2 pw = reinterpret_cast<const uint2*>(PreW)[t];
   const float p0 = mhc_lo_f32(pw.x);
   const float p1 = mhc_hi_f32(pw.x);
@@ -1419,10 +1469,10 @@ __global__ void __launch_bounds__(256, 2) k_sm80_mhc_post_n4_inplace(
     const uint16_t* __restrict__ PostW,
     const uint16_t* __restrict__ Res,
     int T, int C) {
-  const int t = blockIdx.y;
+  const int t = blockIdx.x;
   if (t >= T) return;
   const int packs = C >> 3;
-  const int pk = blockIdx.x * 256 + threadIdx.x;
+  const int pk = blockIdx.y * 256 + threadIdx.x;
   if (pk >= packs) return;
 
   uint4* sbase = reinterpret_cast<uint4*>(S_inout + static_cast<int64_t>(t) * (4 * C));
@@ -1500,7 +1550,8 @@ __global__ void __launch_bounds__(256, 4) k_sm80_rms_norm_6144_mod(
   const int row = blockIdx.x;
   if (row >= T) return;
   const int tid = threadIdx.x;
-  const int mod = (num_mod <= 1) ? 0 : ((row < s0) ? 0 : ((row < s0 + s1) ? 1 : 2));
+  int mod = (num_mod <= 1) ? 0 : ((row < s0) ? 0 : ((row < s0 + s1) ? 1 : 2));
+  if (num_mod > 0 && mod >= num_mod) mod = num_mod - 1;
 
   const uint4* x_row = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * D);
   uint4 vx[3];
@@ -1566,7 +1617,8 @@ __global__ void __launch_bounds__(256, 4) k_sm80_rms_norm_generic_mod(
   const int row = blockIdx.x;
   if (row >= T) return;
   const int tid = threadIdx.x;
-  const int mod = (num_mod <= 1) ? 0 : ((row < s0) ? 0 : ((row < s0 + s1) ? 1 : 2));
+  int mod = (num_mod <= 1) ? 0 : ((row < s0) ? 0 : ((row < s0 + s1) ? 1 : 2));
+  if (num_mod > 0 && mod >= num_mod) mod = num_mod - 1;
   const int packs = D >> 3;
   const uint4* x_row = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(row) * D);
 
@@ -1621,7 +1673,6 @@ __global__ void __launch_bounds__(256, 4) k_sm80_rms_norm_generic_mod(
 
 // (7c) Fused Q/K Modality RMSNorm + inv_perm + RoPE (D == 128, 1 warp per (out_row, head)!)
 // Computes: out[out_row, h] = apply_rope(rms_norm(X[inv_perm[out_row], h], W[mod_of(inv_perm[out_row])]), rope[out_row])
-// Also supports fused writing directly into s2h layout if pack_s2h_out != nullptr!
 __global__ void __launch_bounds__(256, 4) k_sm80_qk_norm_invperm_rope_d128(
     const uint16_t* __restrict__ X,       // [rows, H, 128] bf16 (modality order)
     const float* __restrict__ W,          // [num_mod, 128] fp32
@@ -1639,7 +1690,8 @@ __global__ void __launch_bounds__(256, 4) k_sm80_qk_norm_invperm_rope_d128(
   const int out_row = warp_global / H;
   const int h = warp_global - out_row * H;
   const int64_t src_row = __ldg(InvPerm + out_row);
-  const int mod = (num_mod <= 1) ? 0 : ((src_row < s0) ? 0 : ((src_row < s0 + s1) ? 1 : 2));
+  int mod = (num_mod <= 1) ? 0 : ((src_row < s0) ? 0 : ((src_row < s0 + s1) ? 1 : 2));
+  if (num_mod > 0 && mod >= num_mod) mod = num_mod - 1;
 
   // Coalesced load: 32 lanes x 4 bf16 = 128 bf16 (uint2 per lane!)
   const uint2 v = reinterpret_cast<const uint2*>(X + (src_row * H + h) * 128)[lane];
@@ -1738,7 +1790,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_qkv_norm_rope_pack_s2h_chunk(
   const int h_chunk = q_cnt + 2 * kv_cnt;
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int warp_global = blockIdx.x * 8 + warp_in_blk;
+  const int64_t warp_global = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_blk;
   const int64_t total_warps = static_cast<int64_t>(4) * rows * h_chunk;
   if (warp_global >= total_warps) return;
 
@@ -1748,7 +1800,8 @@ __global__ void __launch_bounds__(256, 4) k_sm80_qkv_norm_rope_pack_s2h_chunk(
   const int r = static_cast<int>(rem / rows);
 
   const int64_t src_row = __ldg(InvPerm + out_row);
-  const int mod = (num_mod <= 1) ? 0 : ((src_row < s0) ? 0 : ((src_row < s0 + s1) ? 1 : 2));
+  int mod = (num_mod <= 1) ? 0 : ((src_row < s0) ? 0 : ((src_row < s0 + s1) ? 1 : 2));
+  if (num_mod > 0 && mod >= num_mod) mod = num_mod - 1;
   const int64_t row_stride = static_cast<int64_t>(4 * hq + 8 * hkv) * 128;
   const int64_t base_row = src_row * row_stride;
   const int64_t out_base = ((static_cast<int64_t>(r) * rows + out_row) * h_chunk + lh) * 128;
@@ -1990,7 +2043,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_h2s_perm_sigmoid_gate_chunk(
 }
 
 // =========================================================================
-// 8. Exact FP32 MoE Router: 1-warp zero-spill top-8 epilogue (E == 128)
+// 8. Exact FP32 MoE Router: 1-warp zero-spill top-8 epilogue (E == 128 / E == 256)
 // =========================================================================
 
 // Input: Logits [lH, S, 256] fp32, Bias [lH, 256] fp32, route_scale fp32
@@ -2052,14 +2105,14 @@ __global__ void __launch_bounds__(256, 4) k_sm80_moe_route_topk8_e256(
     const int win_j = w_e >> 5;
     float win_sc = 0.0f;
     if (lane == win_lane) {
-      if (win_j == 0) { win_sc = sc0; bi0 = -1e38f; }
-      else if (win_j == 1) { win_sc = sc1; bi1 = -1e38f; }
-      else if (win_j == 2) { win_sc = sc2; bi2 = -1e38f; }
-      else if (win_j == 3) { win_sc = sc3; bi3 = -1e38f; }
-      else if (win_j == 4) { win_sc = sc4; bi4 = -1e38f; }
-      else if (win_j == 5) { win_sc = sc5; bi5 = -1e38f; }
-      else if (win_j == 6) { win_sc = sc6; bi6 = -1e38f; }
-      else { win_sc = sc7; bi7 = -1e38f; }
+      if (win_j == 0) { win_sc = sc0; bi0 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 1) { win_sc = sc1; bi1 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 2) { win_sc = sc2; bi2 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 3) { win_sc = sc3; bi3 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 4) { win_sc = sc4; bi4 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 5) { win_sc = sc5; bi5 = -__int_as_float(0x7f800000u); }
+      else if (win_j == 6) { win_sc = sc6; bi6 = -__int_as_float(0x7f800000u); }
+      else { win_sc = sc7; bi7 = -__int_as_float(0x7f800000u); }
     }
     win_sc = __shfl_sync(0xffffffffu, win_sc, win_lane);
     if (k == 0) { b_id0 = w_e; b_sc0 = win_sc; }
@@ -2144,10 +2197,10 @@ __global__ void __launch_bounds__(256, 4) k_sm80_moe_route_topk8_e128(
     const int win_j = w_e >> 5;
     float win_sc = 0.0f;
     if (lane == win_lane) {
-      if (win_j == 0) { win_sc = sc[0]; bi[0] = -1e38f; }
-      else if (win_j == 1) { win_sc = sc[1]; bi[1] = -1e38f; }
-      else if (win_j == 2) { win_sc = sc[2]; bi[2] = -1e38f; }
-      else { win_sc = sc[3]; bi[3] = -1e38f; }
+      if (win_j == 0) { win_sc = sc[0]; bi[0] = -__int_as_float(0x7f800000u); }
+      else if (win_j == 1) { win_sc = sc[1]; bi[1] = -__int_as_float(0x7f800000u); }
+      else if (win_j == 2) { win_sc = sc[2]; bi[2] = -__int_as_float(0x7f800000u); }
+      else { win_sc = sc[3]; bi[3] = -__int_as_float(0x7f800000u); }
     }
     win_sc = __shfl_sync(0xffffffffu, win_sc, win_lane);
     best_ids[k] = w_e;
@@ -2201,7 +2254,7 @@ __global__ void __launch_bounds__(256, 4) k_sm80_transpose_shd_hsd(
 extern "C" {
 
 void magi2_sm80_init_lut(int device_id) {
-  CK_CUDA(cudaSetDevice(device_id));
+  DeviceGuard dg(device_id);
   float h_lut[256];
   fill_e4m3_lut_host(h_lut);
   CK_CUDA(cudaMemcpyToSymbol(c_e4m3_lut, h_lut, sizeof(h_lut)));
@@ -2220,9 +2273,10 @@ void* magi2_a2a_create(int rank, int device_id, const char* session_id) {
 }
 
 void magi2_a2a_run(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
+  if (q_bytes == 0) return;
   auto* ctx = static_cast<DualIslandA2A*>(handle);
-  ctx->run(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
-           q_bytes, static_cast<cudaStream_t>(stream));
+  ctx->run_sync(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                q_bytes, static_cast<cudaStream_t>(stream));
 }
 
 void magi2_a2a_run_async(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
@@ -2268,7 +2322,7 @@ void magi2_moe_gemm_4stream(void* pool_h, const void* X, const void* W, void* Y,
 
 void magi2_linear_2part_bf16(void* pool_h, const void* X_bf16, const void* W_hi, const void* W_lo,
                              const void* Bias_opt, void* Out_fp32, int T, int N, int K, void* stream) {
-  if (T <= 0 || N <= 0) return;
+  if (T <= 0 || N <= 0 || K <= 0) return;
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   auto* p = static_cast<MoeCublasPool*>(pool_h);
   CK_CUBLAS(cublasSetStream(p->aux_handle, st));
@@ -2282,10 +2336,11 @@ void magi2_linear_2part_bf16(void* pool_h, const void* X_bf16, const void* W_hi,
                          Out_fp32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F,
                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   if (Bias_opt != nullptr) {
-    const int total = T * N;
-    const int grid = (total + 255) / 256;
+    const int64_t total = static_cast<int64_t>(T) * N;
+    const int grid = static_cast<int>(std::min<int64_t>((total + 255) / 256, 65535));
     k_sm80_add_bias_f32<<<grid, 256, 0, st>>>(
         static_cast<float*>(Out_fp32), static_cast<const float*>(Bias_opt), total, N);
+    CK_LAUNCH();
   }
 }
 
@@ -2293,46 +2348,51 @@ void magi2_linear_2part_bf16(void* pool_h, const void* X_bf16, const void* W_hi,
 void magi2_unpack_w4a8_indexed(const void* Q, const void* SR, const void* SC, const void* CB,
                                const void* Ids, void* Out, int B_act, int N, int K_half,
                                int N_groups, void* stream) {
-  if (B_act <= 0) return;
-  const int packs = N * (K_half >> 2);
-  dim3 grid((packs + 255) / 256, B_act);
+  if (B_act <= 0 || N <= 0 || K_half < 4 || N_groups <= 0) return;
+  const int64_t packs = static_cast<int64_t>(N) * (K_half >> 2);
+  dim3 grid(static_cast<int>((packs + 255) / 256), B_act);
   k_sm80_unpack_w4a8_indexed<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(Q), static_cast<const uint8_t*>(SR),
       static_cast<const float*>(SC), static_cast<const float*>(CB),
       static_cast<const int32_t*>(Ids), static_cast<uint16_t*>(Out),
       N, K_half, N_groups);
+  CK_LAUNCH();
 }
 
 void magi2_swiglu7_fwht256(const void* GU, void* Out, int M, int D, void* stream) {
-  if (M <= 0) return;
-  const int total_warps = M * (D >> 8);
-  const int grid = (total_warps + 7) / 8;
+  if (M <= 0 || D < 256 || (D & 255) != 0) return;
+  const int64_t total_warps = static_cast<int64_t>(M) * (D >> 8);
+  const int grid = static_cast<int>((total_warps + 7) / 8);
   k_sm80_swiglu7_fwht256<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(GU), static_cast<uint16_t*>(Out), M, D);
+  CK_LAUNCH();
 }
 
 void magi2_fwht256_strided(const void* In, void* Out, int M, int D, int64_t in_row_stride, void* stream) {
-  if (M <= 0) return;
-  const int total_warps = M * (D >> 8);
-  const int grid = (total_warps + 7) / 8;
+  if (M <= 0 || D < 256 || (D & 255) != 0) return;
+  const int64_t total_warps = static_cast<int64_t>(M) * (D >> 8);
+  const int grid = static_cast<int>((total_warps + 7) / 8);
   k_sm80_fwht256_strided<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(In), static_cast<uint16_t*>(Out), M, D, in_row_stride);
+  CK_LAUNCH();
 }
 
 void magi2_gather_rows_u4(const void* Src, const void* Idx_i64, void* Dst, int M, int D, void* stream) {
-  if (M <= 0) return;
+  if (M <= 0 || D < 8 || (D & 7) != 0) return;
   const int grid = (D == 512) ? ((M + 3) / 4) : M;
   k_sm80_gather_rows_u4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Src), static_cast<const int64_t*>(Idx_i64),
       static_cast<uint16_t*>(Dst), M, D);
+  CK_LAUNCH();
 }
 
 void magi2_gather_rows_i32(const void* Src, const void* Idx_i32, void* Dst, int M, int D, void* stream) {
-  if (M <= 0) return;
+  if (M <= 0 || D < 8 || (D & 7) != 0) return;
   const int grid = (D == 512) ? ((M + 3) / 4) : M;
   k_sm80_gather_rows_i32<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Src), static_cast<const int32_t*>(Idx_i32),
       static_cast<uint16_t*>(Dst), M, D);
+  CK_LAUNCH();
 }
 
 void magi2_weighted_scatter_add_u4(const void* Src, const void* Toks_i64, const void* Wts, void* Dst,
@@ -2341,6 +2401,7 @@ void magi2_weighted_scatter_add_u4(const void* Src, const void* Toks_i64, const 
   k_sm80_weighted_scatter_add_u4<<<M, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Src), static_cast<const int64_t*>(Toks_i64),
       static_cast<const float*>(Wts), static_cast<float*>(Dst), M, D, dst_row_stride);
+  CK_LAUNCH();
 }
 
 void magi2_weighted_scatter_add_i32(const void* Src, const void* Toks_i32, const void* Wts, void* Dst,
@@ -2349,91 +2410,99 @@ void magi2_weighted_scatter_add_i32(const void* Src, const void* Toks_i32, const
   k_sm80_weighted_scatter_add_i32<<<M, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Src), static_cast<const int32_t*>(Toks_i32),
       static_cast<const float*>(Wts), static_cast<float*>(Dst), M, D, dst_row_stride);
+  CK_LAUNCH();
 }
 
 void magi2_f32_to_bf16_u4(const void* In_f32, void* Out_bf16, int64_t n_elems, void* stream) {
   if (n_elems <= 0) return;
   const int64_t n_vec = n_elems >> 2;
-  int grid = static_cast<int>((n_vec + 255) / 256);
-  if (grid < 1) grid = 1;
-  if (grid > 1024) grid = 1024;
+  const int grid = static_cast<int>(std::max<int64_t>(
+      std::min<int64_t>((n_vec + 255) / 256, 1024), 1));
   k_sm80_f32_to_bf16_u4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(In_f32), static_cast<uint16_t*>(Out_bf16), n_elems);
+  CK_LAUNCH();
 }
 
 void magi2_moe_count_and_perm_e256(const void* Ids_i64, const void* Probs_f32,
                                    void* Counts_i32, void* Offsets_i32,
                                    void* SortedToks_i32, void* SortedWts_f32,
                                    int S, int top_k, void* stream) {
+  if (S < 0 || top_k < 0) return;
   cudaStream_t st = static_cast<cudaStream_t>(stream);
-  const int N = S * top_k;
+  const int64_t N = static_cast<int64_t>(S) * top_k;
   CK_CUDA(cudaMemsetAsync(Counts_i32, 0, 256 * sizeof(int32_t), st));
-  if (N > 0) {
-    int hgrid = (N + 1023) / 1024;
-    if (hgrid > 512) hgrid = 512;
+  CK_CUDA(cudaMemsetAsync(Offsets_i32, 0, 256 * sizeof(int32_t), st));
+  if (N > 0 && top_k > 0) {
+    const int hgrid = static_cast<int>(std::min<int64_t>((N + 1023) / 1024, 512));
     if (hgrid > 0) {
       k_sm80_hist256_i64<<<hgrid, 256, 0, st>>>(
           static_cast<const int64_t*>(Ids_i64), static_cast<int32_t*>(Counts_i32), N);
+      CK_LAUNCH();
     }
-  }
-  k_sm80_prefix256<<<1, 256, 0, st>>>(
-      static_cast<const int32_t*>(Counts_i32), static_cast<int32_t*>(Offsets_i32));
-  if (N > 0) {
-    const int sgrid = (N + 1023) / 1024;
+    k_sm80_prefix256<<<1, 256, 0, st>>>(
+        static_cast<const int32_t*>(Counts_i32), static_cast<int32_t*>(Offsets_i32));
+    CK_LAUNCH();
+    const int sgrid = static_cast<int>((N + 1023) / 1024);
     k_sm80_scatter_perm256<<<sgrid, 256, 0, st>>>(
         static_cast<const int64_t*>(Ids_i64), static_cast<const float*>(Probs_f32),
         static_cast<int32_t*>(Offsets_i32), static_cast<int32_t*>(SortedToks_i32),
         static_cast<float*>(SortedWts_f32), N, top_k);
+    CK_LAUNCH();
   }
 }
 
 void magi2_moe_extract_head_s2h(const void* X_shd, void* Send_head, int s, int ws, int lH,
                                 int head_idx, int D, void* stream) {
-  if (s <= 0 || ws <= 0 || lH <= 0 || D <= 0) return;
+  if (s <= 0 || ws <= 0 || lH <= 0 || D < 8 || (D & 7) != 0 || head_idx < 0 || head_idx >= lH) return;
   const int64_t total = static_cast<int64_t>(ws) * s * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_moe_extract_head_s2h<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(X_shd), static_cast<uint16_t*>(Send_head),
       s, ws, lH, head_idx, D);
+  CK_LAUNCH();
 }
 
 void magi2_moe_insert_head_h2s(const void* Recv_head, void* Out_shd, int s, int ws, int lH,
                                int head_idx, int D, void* stream) {
-  if (s <= 0 || ws <= 0 || lH <= 0 || D <= 0) return;
+  if (s <= 0 || ws <= 0 || lH <= 0 || D < 8 || (D & 7) != 0 || head_idx < 0 || head_idx >= lH) return;
   const int64_t total = static_cast<int64_t>(ws) * s * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_moe_insert_head_h2s<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv_head), static_cast<uint16_t*>(Out_shd),
       s, ws, lH, head_idx, D);
+  CK_LAUNCH();
 }
 
 void magi2_transpose_s2h_u4(const void* X_shd, void* Send_wshd, int s, int ws, int h_loc, int D, void* stream) {
-  if (s <= 0 || ws <= 0 || h_loc <= 0 || D <= 0) return;
+  if (s <= 0 || ws <= 0 || h_loc <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(s) * ws * h_loc * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_transpose_s2h_u4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(X_shd), static_cast<uint16_t*>(Send_wshd),
       s, ws, h_loc, D);
+  CK_LAUNCH();
 }
 
 void magi2_transpose_h2s_u4(const void* Recv_wshd, void* Out_shd, int s, int ws, int h_loc, int D, void* stream) {
-  if (s <= 0 || ws <= 0 || h_loc <= 0 || D <= 0) return;
+  if (s <= 0 || ws <= 0 || h_loc <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(s) * ws * h_loc * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_transpose_h2s_u4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv_wshd), static_cast<uint16_t*>(Out_shd),
       s, ws, h_loc, D);
+  CK_LAUNCH();
 }
 
 // --- mHC RMSNorm + 2-part BF16-TC Proj ---
 void magi2_mhc_rmsnorm_proj(const void* S, const void* W_hi, const void* W_lo, const void* Bias,
                             void* H_out, int T, int K, void* stream) {
-  if (T <= 0) return;
+  if (T <= 0 || K < 64 || (K & 63) != 0) return;
   const int grid = (T + 31) / 32;
   k_sm80_mhc_rmsnorm_proj<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(S), static_cast<const uint16_t*>(W_hi),
       static_cast<const uint16_t*>(W_lo), static_cast<const float*>(Bias),
       static_cast<float*>(H_out), T, K);
+  CK_LAUNCH();
 }
 
 void magi2_mhc_sinkhorn20_n4(const void* H_fp32, void* PreW_bf16, void* PostW_bf16, void* Res_bf16,
@@ -2443,43 +2512,47 @@ void magi2_mhc_sinkhorn20_n4(const void* H_fp32, void* PreW_bf16, void* PostW_bf
   k_sm80_mhc_sinkhorn20_n4<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(H_fp32), static_cast<uint16_t*>(PreW_bf16),
       static_cast<uint16_t*>(PostW_bf16), static_cast<uint16_t*>(Res_bf16), T, eps);
+  CK_LAUNCH();
 }
 
 void magi2_mhc_pre_mix_n4(const void* S_bf16, const void* PreW_bf16, void* Out_bf16,
                           int T, int C, void* stream) {
-  if (T <= 0 || C < 8) return;
+  if (T <= 0 || C < 8 || (C & 7) != 0) return;
   const int packs = C >> 3;
-  dim3 grid((packs + 255) / 256, T);
+  dim3 grid(T, (packs + 255) / 256);
   k_sm80_mhc_pre_mix_n4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(S_bf16), static_cast<const uint16_t*>(PreW_bf16),
       static_cast<uint16_t*>(Out_bf16), T, C);
+  CK_LAUNCH();
 }
 
 void magi2_mhc_pre_mix_rmsnorm_n4(const void* S_bf16, const void* PreW_bf16, const void* RmsW_fp32,
                                   void* Out_bf16, int T, int C, int s0, int s1, int num_mod,
                                   float eps, void* stream) {
-  if (T <= 0 || C <= 0) return;
+  if (T <= 0 || C < 8 || (C & 7) != 0) return;
   k_sm80_mhc_pre_mix_rmsnorm_n4<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(S_bf16), static_cast<const uint16_t*>(PreW_bf16),
       static_cast<const float*>(RmsW_fp32), static_cast<uint16_t*>(Out_bf16),
       T, C, s0, s1, num_mod, eps);
+  CK_LAUNCH();
 }
 
 void magi2_mhc_post_n4_inplace(void* S_inout_bf16, const void* BranchOut_bf16,
                                const void* PostW_bf16, const void* Res_bf16,
                                int T, int C, void* stream) {
-  if (T <= 0 || C < 8) return;
+  if (T <= 0 || C < 8 || (C & 7) != 0) return;
   const int packs = C >> 3;
-  dim3 grid((packs + 255) / 256, T);
+  dim3 grid(T, (packs + 255) / 256);
   k_sm80_mhc_post_n4_inplace<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<uint16_t*>(S_inout_bf16), static_cast<const uint16_t*>(BranchOut_bf16),
       static_cast<const uint16_t*>(PostW_bf16), static_cast<const uint16_t*>(Res_bf16), T, C);
+  CK_LAUNCH();
 }
 
 // --- Attention & Modality RMSNorm ---
 void magi2_rms_norm_modality(const void* X, const void* W, void* Out,
                              int T, int D, int s0, int s1, int num_mod, float eps, void* stream) {
-  if (T <= 0) return;
+  if (T <= 0 || D < 8 || (D & 7) != 0) return;
   if (D == 6144) {
     k_sm80_rms_norm_6144_mod<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint16_t*>(X), static_cast<const float*>(W),
@@ -2489,28 +2562,31 @@ void magi2_rms_norm_modality(const void* X, const void* W, void* Out,
         static_cast<const uint16_t*>(X), static_cast<const float*>(W),
         static_cast<uint16_t*>(Out), T, D, s0, s1, num_mod, eps);
   }
+  CK_LAUNCH();
 }
 
 void magi2_qk_norm_invperm_rope_d128(const void* X, const void* W, const void* InvPerm,
                                      const void* Rope, void* Out, int rows, int H, int rope_dim,
                                      int s0, int s1, int num_mod, float eps, void* stream) {
-  if (rows <= 0) return;
-  const int grid = (rows * H + 7) / 8;
+  if (rows <= 0 || H <= 0 || rope_dim < 0 || rope_dim > 128) return;
+  const int grid = static_cast<int>((static_cast<int64_t>(rows) * H + 7) / 8);
   k_sm80_qk_norm_invperm_rope_d128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(X), static_cast<const float*>(W),
       static_cast<const int64_t*>(InvPerm), static_cast<const float*>(Rope),
       static_cast<uint16_t*>(Out), rows, H, rope_dim, s0, s1, num_mod, eps);
+  CK_LAUNCH();
 }
 
 void magi2_pack_qkv_s2h(const void* Q, const void* K, const void* V_mod, const void* InvPerm,
                         void* Send, int s, int hq, int hkv, int D, void* stream) {
-  if (s <= 0) return;
+  if (s <= 0 || hq < 0 || hkv < 0 || (hq + 2 * hkv) <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(4) * s * (hq + 2 * hkv) * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_pack_qkv_s2h<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Q), static_cast<const uint16_t*>(K),
       static_cast<const uint16_t*>(V_mod), static_cast<const int64_t*>(InvPerm),
       static_cast<uint16_t*>(Send), s, hq, hkv, D);
+  CK_LAUNCH();
 }
 
 void magi2_qkv_norm_rope_pack_s2h_chunk(const void* QKV, const void* Qw, const void* Kw,
@@ -2519,9 +2595,9 @@ void magi2_qkv_norm_rope_pack_s2h_chunk(const void* QKV, const void* Qw, const v
                                         int q_lo, int q_cnt, int kv_lo, int kv_cnt,
                                         int rope_dim, int s0, int s1, int num_mod,
                                         float q_eps, float k_eps, void* stream) {
-  if (rows <= 0) return;
+  if (rows <= 0 || q_cnt < 0 || kv_cnt < 0 || (q_cnt + 2 * kv_cnt) <= 0 ||
+      rope_dim < 0 || rope_dim > 128) return;
   const int h_chunk = q_cnt + 2 * kv_cnt;
-  if (h_chunk <= 0) return;
   const int64_t total_warps = static_cast<int64_t>(4) * rows * h_chunk;
   const int grid = static_cast<int>((total_warps + 7) / 8);
   k_sm80_qkv_norm_rope_pack_s2h_chunk<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -2529,59 +2605,67 @@ void magi2_qkv_norm_rope_pack_s2h_chunk(const void* QKV, const void* Qw, const v
       static_cast<const float*>(Kw), static_cast<const int64_t*>(InvPerm),
       static_cast<const float*>(Rope), static_cast<uint16_t*>(Send),
       rows, hq, hkv, q_lo, q_cnt, kv_lo, kv_cnt, rope_dim, s0, s1, num_mod, q_eps, k_eps);
+  CK_LAUNCH();
 }
 
 void magi2_unpack_qkv_hnd(const void* Recv, void* Q_hnd, void* K_hnd, void* V_hnd,
                           int valid, int hq, int hkv, int D, void* stream) {
-  if (valid <= 0) return;
+  if (valid <= 0 || hq < 0 || hkv < 0 || (hq + 2 * hkv) <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(valid) * (hq + 2 * hkv) * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_unpack_qkv_hnd<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv), static_cast<uint16_t*>(Q_hnd),
       static_cast<uint16_t*>(K_hnd), static_cast<uint16_t*>(V_hnd), valid, hq, hkv, D);
+  CK_LAUNCH();
 }
 
 void magi2_unpack_qkv_shd(const void* Recv, void* Q_shd, void* K_shd, void* V_shd,
                           int S, int hq, int hkv, int D, void* stream) {
-  if (S <= 0) return;
+  if (S <= 0 || hq < 0 || hkv < 0 || (hq + 2 * hkv) <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(S) * (hq + 2 * hkv) * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_unpack_qkv_shd<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv), static_cast<uint16_t*>(Q_shd),
       static_cast<uint16_t*>(K_shd), static_cast<uint16_t*>(V_shd), S, hq, hkv, D);
+  CK_LAUNCH();
 }
 
 void magi2_flash_sink_rescale(const void* Y_hnd, const void* LSE, const void* Sinks, void* Out_shd,
                               int valid, int h_cnt, int lo, int H_tot, int D, void* stream) {
-  if (valid <= 0 || h_cnt <= 0) return;
+  if (valid <= 0 || h_cnt <= 0 || lo < 0 || H_tot <= 0 || lo + h_cnt > H_tot ||
+      D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(h_cnt) * valid * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_flash_sink_rescale<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Y_hnd), static_cast<const float*>(LSE),
       static_cast<const float*>(Sinks), static_cast<uint16_t*>(Out_shd),
       valid, h_cnt, lo, H_tot, D);
+  CK_LAUNCH();
 }
 
 void magi2_h2s_perm_sigmoid_gate(const void* Recv, const void* Perm, const void* Gate, void* Out,
                                  int s, int ws, int h_loc, int D, void* stream) {
-  if (s <= 0) return;
+  if (s <= 0 || ws <= 0 || h_loc <= 0 || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(s) * (ws * h_loc) * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_h2s_perm_sigmoid_gate<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv), static_cast<const int64_t*>(Perm),
       static_cast<const float*>(Gate), static_cast<uint16_t*>(Out), s, ws, h_loc, D);
+  CK_LAUNCH();
 }
 
 void magi2_h2s_perm_sigmoid_gate_chunk(const void* Recv_chunk, const void* Perm, const void* Gate,
                                        void* Out, int s, int ws, int h_loc_tot, int h_lo, int h_cnt,
                                        int D, void* stream) {
-  if (s <= 0 || ws <= 0 || h_cnt <= 0 || D <= 0) return;
+  if (s <= 0 || ws <= 0 || h_loc_tot <= 0 || h_cnt <= 0 || h_lo < 0 ||
+      h_lo + h_cnt > h_loc_tot || D < 8 || (D & 7) != 0) return;
   const int64_t total = static_cast<int64_t>(s) * ws * h_cnt * (D >> 3);
   const int grid = static_cast<int>((total + 255) / 256);
   k_sm80_h2s_perm_sigmoid_gate_chunk<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Recv_chunk), static_cast<const int64_t*>(Perm),
       static_cast<const float*>(Gate), static_cast<uint16_t*>(Out),
       s, ws, h_loc_tot, h_lo, h_cnt, D);
+  CK_LAUNCH();
 }
 
 // --- Exact 3-Part BF16-TC Router + 1-Warp Top-8 Epilogue ---
@@ -2589,7 +2673,11 @@ void magi2_moe_route_exact(void* pool_h, const void* X_shd, void* X_hsd_tmp,
                            const void* W_hi, const void* W_mid, const void* W_lo,
                            const void* Bias, void* Logits_tmp, void* Probs, void* Ids,
                            int S, int lH, int E, int D, float route_scale, void* stream) {
-  if (S <= 0 || lH <= 0) return;
+  if (S <= 0 || D <= 0 || lH <= 0 || D < 8 || (D & 7) != 0) return;
+  if (E != 128 && E != 256) {
+    fprintf(stderr, "[magi2_sm80] magi2_moe_route_exact: invalid E=%d (expected 128 or 256)\n", E);
+    std::abort();
+  }
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   auto* p = static_cast<MoeCublasPool*>(pool_h);
 
@@ -2599,6 +2687,7 @@ void magi2_moe_route_exact(void* pool_h, const void* X_shd, void* X_hsd_tmp,
     const int grid = static_cast<int>((total + 255) / 256);
     k_sm80_transpose_shd_hsd<<<grid, 256, 0, st>>>(
         static_cast<const uint16_t*>(X_shd), static_cast<uint16_t*>(X_hsd_tmp), S, lH, D);
+    CK_LAUNCH();
   }
 
   // 2. 3-part BF16-TC batched GEMM -> FP32 Logits [lH, S, E] (exact 24-bit FP32 mantissa!)
@@ -2629,7 +2718,7 @@ void magi2_moe_route_exact(void* pool_h, const void* X_shd, void* X_hsd_tmp,
   CK_CUBLAS(cublasSetStream(p->handle[0], p->st[0]));
 
   // 3. 1-warp zero-spill sigmoid + bias + top-8 + L1 norm epilogue
-  const int grid = (lH * S + 7) / 8;
+  const int grid = static_cast<int>((static_cast<int64_t>(lH) * S + 7) / 8);
   if (E == 256) {
     k_sm80_moe_route_topk8_e256<<<grid, 256, 0, st>>>(
         static_cast<const float*>(Logits_tmp), static_cast<const float*>(Bias),
@@ -2639,13 +2728,18 @@ void magi2_moe_route_exact(void* pool_h, const void* X_shd, void* X_hsd_tmp,
         static_cast<const float*>(Logits_tmp), static_cast<const float*>(Bias),
         static_cast<float*>(Probs), static_cast<int64_t*>(Ids), lH, S, route_scale);
   }
+  CK_LAUNCH();
 }
 
 void magi2_moe_route_exact_1head(void* pool_h, const void* X_sd,
                                  const void* W_hi, const void* W_mid, const void* W_lo,
                                  const void* Bias, void* Logits_tmp, void* Probs, void* Ids,
                                  int S, int E, int D, float route_scale, void* stream) {
-  if (S <= 0) return;
+  if (S <= 0 || D <= 0) return;
+  if (E != 128 && E != 256) {
+    fprintf(stderr, "[magi2_sm80] magi2_moe_route_exact_1head: invalid E=%d (expected 128 or 256)\n", E);
+    std::abort();
+  }
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   auto* p = static_cast<MoeCublasPool*>(pool_h);
   CK_CUBLAS(cublasSetStream(p->handle[0], st));
@@ -2674,6 +2768,7 @@ void magi2_moe_route_exact_1head(void* pool_h, const void* X_sd,
         static_cast<const float*>(Logits_tmp), static_cast<const float*>(Bias),
         static_cast<float*>(Probs), static_cast<int64_t*>(Ids), 1, S, route_scale);
   }
+  CK_LAUNCH();
 }
 
 }  // extern "C"

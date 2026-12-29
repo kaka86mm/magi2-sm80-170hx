@@ -30,7 +30,26 @@
     }                                                                                       \
   } while (0)
 
+#define CK_LAUNCH() CK_CUDA(cudaGetLastError())
+
 namespace magi2_sm80 {
+
+// RAII device guard: switches to `dev` when needed and restores the caller's device on scope exit.
+struct DeviceGuard {
+  int prev_ = -1;
+  explicit DeviceGuard(int dev) {
+    if (cudaGetDevice(&prev_) != cudaSuccess) {
+      (void)cudaGetLastError();
+      prev_ = -1;
+    }
+    if (dev >= 0 && dev != prev_) CK_CUDA(cudaSetDevice(dev));
+  }
+  ~DeviceGuard() {
+    if (prev_ >= 0) (void)cudaSetDevice(prev_);
+  }
+  DeviceGuard(const DeviceGuard&) = delete;
+  DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
 
 inline void fill_e4m3_lut_host(float h_lut[256]) {
   for (int b = 0; b < 256; ++b) {
@@ -55,7 +74,8 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool pred) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               ::"r"(smem_u32(dst)), "l"(src), "r"(pred ? 16 : 0));
+               ::"r"(smem_u32(dst)), "l"(src), "r"(pred ? 16 : 0)
+               : "memory");
 }
 
 __device__ __forceinline__ void cp_commit() {
@@ -67,6 +87,9 @@ __device__ __forceinline__ void cp_wait() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
+// NOTE: ldsm_x2/x4/x4_trans intentionally omit the "memory" clobber: __syncthreads() already
+// separates SMEM writes from ldsm reads, and omitting the clobber prevents nvcc from serializing
+// LDSM and IMMA instructions in SASS.
 __device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                : "=r"(r0), "=r"(r1)
@@ -110,8 +133,12 @@ __device__ __forceinline__ uint32_t pack_bf16x2_rn(float a, float b) {
 }
 
 __device__ __forceinline__ int8_t float_to_s8_rn(float x) {
-  const float c = fminf(fmaxf(rintf(x), -127.0f), 127.0f);
-  return static_cast<int8_t>(static_cast<int>(c));
+  // PTX cvt.rni.s32.f32 maps NaN -> 0 and saturates +/-Inf, then clamp to symmetric int8 range.
+  int v;
+  asm("cvt.rni.s32.f32 %0, %1;" : "=r"(v) : "f"(x));
+  if (v > 127) v = 127;
+  if (v < -127) v = -127;
+  return static_cast<int8_t>(v);
 }
 
 __device__ __forceinline__ uint32_t pack_s8x4(int8_t a, int8_t b, int8_t c, int8_t d) {
@@ -132,19 +159,6 @@ __device__ __forceinline__ float rcp_approx_f32(float x) {
   float y;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
-}
-
-// Fast exact [0.0, 1.0] -> [0, 127] int8x4 pack via 1-instr cvt.rni + prmt.b32
-__device__ __forceinline__ uint32_t pack_u01_s8x4(float a, float b, float c, float d) {
-  uint32_t x0, x1, x2, x3, r01, r23, out;
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x0) : "f"(a * 127.0f));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x1) : "f"(b * 127.0f));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x2) : "f"(c * 127.0f));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x3) : "f"(d * 127.0f));
-  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r01) : "r"(x0), "r"(x1));
-  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r23) : "r"(x2), "r"(x3));
-  asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(r01), "r"(r23));
-  return out;
 }
 
 __device__ __forceinline__ uint64_t ld_acq_sys(const uint64_t* p) {
@@ -170,7 +184,9 @@ __device__ __forceinline__ int swizzle_c16_8(int row, int c16) {
 
 // MAGI-2 clamped SwiGLU7 scalar helper (fast hardware ex2 + rcp: 2 SFU ops vs ~20-instr IEEE div!)
 __device__ __forceinline__ float swiglu7_f32(float g, float u) {
-  const float gc = fminf(g, 7.0f);
+  if (g != g) return g;
+  if (g <= -60.0f) return 0.0f;
+  const float gc = fmaxf(fminf(g, 7.0f), -60.0f);
   const float uc = fminf(fmaxf(u, -7.0f), 7.0f);
   const float sig = rcp_approx_f32(1.0f + ex2_approx_f32(-2.4554669596f * gc));  // -1.702 * log2(e)
   return (gc * sig) * (uc + 1.0f);

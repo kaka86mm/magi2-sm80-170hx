@@ -27,11 +27,13 @@ os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 import numpy as np
 import soundfile as sf
 import torch
+import torch.distributed as dist
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
+from magi2_4gpu import sm80_ext
 from magi2_4gpu.pe_client import (
     DEFAULT_TIMEOUT_S,
     ResilientPromptEnhancer,
@@ -350,14 +352,22 @@ def _encode_all_conditions_rank0(
     return conds
 
 
-def _auto_resident_layers(max_valid_tokens: int) -> int:
+def _auto_resident_layers(max_valid: int, *, moe_int8: bool = False, cache_mode: str = "Off") -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
     # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
-    if max_valid_tokens <= 90_000:
-        return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom: 480p/540p 5-10s, 720p 12.5fps 5s)
-    if max_valid_tokens <= 150_000:
+    # v0.2 adds _a2a_pool + _sage_ws + BF16/INT8 MoE scratch + VRAM First-Block Cache;
+    # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens.
+    if moe_int8 and cache_mode == "Off":
+        if max_valid <= 78_000:
+            return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom)
+    else:
+        if max_valid <= 68_000:
+            return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom: 480p/540p 5-10s, 720p 12.5fps 5s)
+        if max_valid <= 90_000:
+            return 32  # 32+2=34 in VRAM (~69.1 GiB weights -> ~10.2 GiB headroom)
+    if max_valid <= 150_000:
         return 31  # 31+2=33 in VRAM (~67.3 GiB weights -> ~12.0 GiB headroom: 720p 25fps 5s)
-    if max_valid_tokens <= 260_000:
+    if max_valid <= 260_000:
         return 28  # 28+2=30 in VRAM (~62.2 GiB weights -> ~17.1 GiB headroom: 720p 25fps 10s)
     return 24  # 24+2=26 in VRAM (~55.3 GiB weights -> ~24.0 GiB headroom)
 
@@ -401,6 +411,12 @@ def _resolve_jobs(args) -> list[dict]:
                     "output": str(out_path),
                 }
             )
+        seen_out: set[str] = set()
+        for job in jobs:
+            out_p = job["output"]
+            if out_p in seen_out:
+                raise ValueError(f"Duplicate output path in --samples: {out_p}")
+            seen_out.add(out_p)
         return jobs
 
     prompt = Path(args.prompt_file).read_text(encoding="utf-8").strip() if args.prompt_file else args.prompt
@@ -460,7 +476,7 @@ def main() -> int:
     ap.add_argument("--experts-per-batch", type=int, default=32, help="32 (default, zero-slice 128 MiB scratch), 64, or 128")
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--linear-mode", default="hybrid", choices=["hybrid", "triton_w4a16"])
-    ap.add_argument("--attention-backend", default="Flash H8", choices=["Default", "Flash H8", "Sol Sparse", "Sage H8"])
+    ap.add_argument("--attention-backend", default=None, choices=["Default", "Flash H8", "Sol Sparse", "Sage H8"])
     ap.add_argument("--sol-dense-steps", type=int, default=3, help="Leading dense Flash H8 steps before Sol Sparse kicks in")
     ap.add_argument("--sage-dense-steps", type=int, default=2, help="Leading exact Flash H8 steps before Sage H8 kicks in")
     ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine (also MAGI2_MOE_INT8=1)")
@@ -477,6 +493,8 @@ def main() -> int:
     ap.add_argument("--save-enhanced-prompt", action="store_true", help="Save enhanced Markdown prompt alongside output mp4")
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
+    if args.attention_backend is None:
+        args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
 
@@ -500,6 +518,8 @@ def main() -> int:
             print("[magi2-4gpu] No jobs to run (all skipped).", flush=True)
         return 0
 
+    moe_int8_eff = (bool(args.moe_int8) or sm80_ext.sm80_moe_int8_enabled()) and sm80_ext.sm80_cpp_enabled()
+    pipe_a2a_eff = sm80_ext.sm80_pipe_a2a_enabled() and sm80_ext.sm80_cpp_enabled()
     if parallel.is_main():
         _, pe_url, pe_mdl, pe_eff = resolve_pe_config(
             api_key=args.pe_api_key,
@@ -508,13 +528,18 @@ def main() -> int:
             reasoning_effort=args.pe_reasoning_effort,
         )
         pe_desc = "off" if args.no_enhance else f"{pe_mdl}(effort={pe_eff})@{pe_url}"
-        dense_warmup = args.sage_dense_steps if args.attention_backend == "Sage H8" else args.sol_dense_steps
+        dense_warmup = ""
+        if args.attention_backend in ("Sol Sparse", "Sage H8"):
+            dense_warmup = (
+                f"(dense_warmup={args.sage_dense_steps})"
+                if args.attention_backend == "Sage H8"
+                else f"(dense_warmup={args.sol_dense_steps})"
+            )
         print(
             f"[magi2-4gpu] world_size={ws} | device={torch.cuda.get_device_name(device)} | jobs={len(jobs)} | "
-            f"attn={args.attention_backend}(dense_warmup={dense_warmup}) | "
+            f"attn={args.attention_backend}{dense_warmup} | "
             f"linear={args.linear_mode} | cache={args.cache_mode} | fused_mhc={not args.no_fused_mhc} | "
-            f"moe_int8={args.moe_int8 or os.environ.get('MAGI2_MOE_INT8', '0') == '1'} | "
-            f"pipe_a2a={os.environ.get('MAGI2_PIPE_A2A', '1') != '0'} | pe={pe_desc}",
+            f"moe_int8={moe_int8_eff} | pipe_a2a={pipe_a2a_eff} | pe={pe_desc}",
             flush=True,
         )
 
@@ -563,7 +588,7 @@ def main() -> int:
         job_grids.append((T, A, grid))
 
     if args.resident_moe_layers == "auto":
-        res_layers = _auto_resident_layers(max_valid)
+        res_layers = _auto_resident_layers(max_valid, moe_int8=moe_int8_eff, cache_mode=args.cache_mode)
     else:
         res_layers = max(0, min(36, int(args.resident_moe_layers)))
 
@@ -675,6 +700,9 @@ def main() -> int:
     gc.collect()
     torch.cuda.empty_cache()
     parallel.barrier()
+    # Tear down NCCL BEFORE uneven Stage 4 decode; torchrun cleanly joins all worker exits.
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
     # Stage 4: Decode assigned clips with TurboVAED + EAR_VAE (Rank 0 only for single clip,
     # all ranks in parallel for multi-clip batches)
@@ -718,9 +746,6 @@ def main() -> int:
             flush=True,
         )
 
-    parallel.barrier()
-    if torch.distributed.is_initialized():
-        torch.distributed.destroy_process_group()
     return 0
 
 
