@@ -305,8 +305,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8(
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
-  const int total_k_tiles = D_in >> 6;  // 8 for D_in=512
-  if (total_k_tiles <= 0) return;
+  const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard (8 for D_in=512)
 
   // pass=0: Gate [n_blk*128..+127] -> sGate; pass=1: Up [D_exp + n_blk*128..+127] -> SwiGLU7 -> Out_h_bf16
 #pragma unroll 1
@@ -323,9 +322,9 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8(
       }
     }
 
-    // Preload K-tiles 0 and 1 into stages 0 and 1
-    const int pre_n = (total_k_tiles < 2) ? total_k_tiles : 2;
-    for (int kt0 = 0; kt0 < pre_n; ++kt0) {
+    // Preload K-tiles 0 and 1 into stages 0 and 1 (host enforces D_in >= 128 -> total_k_tiles >= 2)
+#pragma unroll
+    for (int kt0 = 0; kt0 < 2; ++kt0) {
       int8_t* sa = sA + kt0 * 8192;
       int8_t* sb = sB + kt0 * 8192;
 #pragma unroll
@@ -509,8 +508,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_i8_64x256(
 
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int n_blk_base = n_blk * 256;
-  const int total_k_tiles = D_exp >> 6;  // 32 for D_exp=2048
-  if (total_k_tiles <= 0) return;
+  const int total_k_tiles = D_exp >> 6;  // >= 2 guaranteed by host guard (32 for D_exp=2048)
 
   int32_t acc[2][8][4];
 #pragma unroll
@@ -522,9 +520,9 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_i8_64x256(
     }
   }
 
-  // Preload K-tiles 0 and 1 (sA: 1 chunk/thread; sB: 4 chunks/thread)
-  const int pre_n = (total_k_tiles < 2) ? total_k_tiles : 2;
-  for (int kt0 = 0; kt0 < pre_n; ++kt0) {
+  // Preload K-tiles 0 and 1 (sA: 1 chunk/thread; sB: 4 chunks/thread; host enforces D_exp >= 128)
+#pragma unroll
+  for (int kt0 = 0; kt0 < 2; ++kt0) {
     int8_t* sa = sA + kt0 * 4096;
     int8_t* sb = sB + kt0 * 16384;
     {
@@ -727,8 +725,8 @@ void magi2_moe_gate_up_swiglu_fwht_i8(const void* X_i8, const void* X_scales,
                                       void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
                                       int M, int D_in, int D_exp, void* stream) {
   if (num_tiles <= 0 || M <= 0) return;
-  if (D_in < 64 || (D_in & 63) != 0 || D_exp < 256 || (D_exp & 255) != 0) {
-    fprintf(stderr, "[magi2_moe_int8] bad gate_up dims: D_in=%d (64-aligned), D_exp=%d (256-aligned)\n",
+  if (D_in < 128 || (D_in & 63) != 0 || D_exp < 256 || (D_exp & 255) != 0) {
+    fprintf(stderr, "[magi2_moe_int8] bad gate_up dims: D_in=%d (>=128, 64-aligned), D_exp=%d (>=256, 256-aligned)\n",
             D_in, D_exp);
     std::abort();
   }
@@ -762,8 +760,8 @@ void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               void* Out_bf16, int M, int D_out, int D_exp, void* stream) {
   (void)M;
   if (num_tiles <= 0) return;
-  if (D_exp < 64 || (D_exp & 63) != 0 || D_out < 256 || (D_out & 255) != 0) {
-    fprintf(stderr, "[magi2_moe_int8] bad down dims: D_exp=%d (64-aligned), D_out=%d (256-aligned)\n",
+  if (D_exp < 128 || (D_exp & 63) != 0 || D_out < 256 || (D_out & 255) != 0) {
+    fprintf(stderr, "[magi2_moe_int8] bad down dims: D_exp=%d (>=128, 64-aligned), D_out=%d (>=256, 256-aligned)\n",
             D_exp, D_out);
     std::abort();
   }

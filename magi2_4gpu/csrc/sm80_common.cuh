@@ -72,10 +72,11 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
+// NOTE: cp_commit() and cp_wait<N>() carry "memory" clobbers around every cp_async16 batch;
+// omitting "memory" on per-element cp_async16 keeps register pressure <=126 (0 spill) in 2-CTA MoE kernels.
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool pred) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               ::"r"(smem_u32(dst)), "l"(src), "r"(pred ? 16 : 0)
-               : "memory");
+               ::"r"(smem_u32(dst)), "l"(src), "r"(pred ? 16 : 0));
 }
 
 __device__ __forceinline__ void cp_commit() {
@@ -182,10 +183,8 @@ __device__ __forceinline__ int swizzle_c16_8(int row, int c16) {
   return c16 ^ (row & 7);
 }
 
-// MAGI-2 clamped SwiGLU7 scalar helper (fast hardware ex2 + rcp: 2 SFU ops vs ~20-instr IEEE div!)
+// MAGI-2 clamped SwiGLU7 scalar helper (fast hardware ex2 + rcp: branchless & -Inf-safe!)
 __device__ __forceinline__ float swiglu7_f32(float g, float u) {
-  if (g != g) return g;
-  if (g <= -60.0f) return 0.0f;
   const float gc = fmaxf(fminf(g, 7.0f), -60.0f);
   const float uc = fminf(fmaxf(u, -7.0f), 7.0f);
   const float sig = rcp_approx_f32(1.0f + ex2_approx_f32(-2.4554669596f * gc));  // -1.702 * log2(e)

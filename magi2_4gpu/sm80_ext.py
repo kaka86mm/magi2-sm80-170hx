@@ -1162,8 +1162,8 @@ def moe_gate_up_swiglu_fwht_i8_cpp(
     m = int(x_i8.shape[0])
     d_in = int(x_i8.shape[1])
     d_exp = int(w_gu_i8.shape[1]) // 2
-    assert d_in >= 64 and d_in % 64 == 0 and d_exp >= 256 and d_exp % 256 == 0, (
-        f"moe_gate_up_swiglu_fwht_i8_cpp requires d_in>=64,d_in%64==0,d_exp>=256,d_exp%256==0; got d_in={d_in}, d_exp={d_exp}"
+    assert d_in >= 128 and d_in % 64 == 0 and d_exp >= 256 and d_exp % 256 == 0, (
+        f"moe_gate_up_swiglu_fwht_i8_cpp requires d_in>=128,d_in%64==0,d_exp>=256,d_exp%256==0; got d_in={d_in}, d_exp={d_exp}"
     )
     assert tile_table.dtype == torch.int32, f"tile_table must be int32, got {tile_table.dtype}"
     assert e_ids.dtype == torch.int32, f"e_ids must be int32, got {e_ids.dtype}"
@@ -1218,8 +1218,8 @@ def moe_down_i8_blk256_cpp(
     m = int(h_i8.shape[0])
     d_exp = int(h_i8.shape[1])
     d_out = int(w_dn_i8.shape[1])
-    assert d_exp >= 64 and d_exp % 64 == 0 and d_out >= 256 and d_out % 256 == 0, (
-        f"moe_down_i8_blk256_cpp requires d_exp>=64,d_exp%64==0,d_out>=256,d_out%256==0; got d_exp={d_exp}, d_out={d_out}"
+    assert d_exp >= 128 and d_exp % 64 == 0 and d_out >= 256 and d_out % 256 == 0, (
+        f"moe_down_i8_blk256_cpp requires d_exp>=128,d_exp%64==0,d_out>=256,d_out%256==0; got d_exp={d_exp}, d_out={d_out}"
     )
     assert tile_table.dtype == torch.int32, f"tile_table must be int32, got {tile_table.dtype}"
     assert e_ids.dtype == torch.int32, f"e_ids must be int32, got {e_ids.dtype}"
