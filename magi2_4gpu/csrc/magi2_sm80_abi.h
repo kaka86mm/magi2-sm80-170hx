@@ -183,14 +183,14 @@ void magi2_moe_build_batch_plan_gpu(const void* Counts_gpu, int base, int lo, in
                                     int s_off, int s_end, void* E_ids_out,
                                     void* Tile_table_out, void* Num_tiles_out, void* stream);
 // Fused Gate+Up+SwiGLU7+FWHT256 -> Out_h_i8 [M, D_exp] int8 + Out_h_scales_grp256 [M, D_exp/256] fp32.
-// Tile_table built with BM=64; if Num_tiles_gpu_opt != NULL, reads actual tile count from GPU (upper bound max_tiles).
+// Tile_table built with BM=128; if Num_tiles_gpu_opt != NULL, reads actual tile count from GPU (upper bound max_tiles).
 void magi2_moe_gate_up_swiglu_fwht_i8_v2(const void* X_i8, const void* X_scales,
                                          const void* W_gu_i8, const void* W_gu_sc,
                                          const void* E_ids, const void* Tile_table,
                                          int max_tiles, const void* Num_tiles_gpu_opt,
                                          void* Out_h_i8, void* Out_h_scales_grp256,
                                          int M, int D_in, int D_exp, void* stream);
-// Grouped W_down (BM=64, BN=128, 2 CTAs/SM) consuming per-256-block H_scales_grp256 [M, D_exp/256] fp32 -> BF16.
+// Grouped W_down (BM=64, BN=256, 3-stage; splits BM=128 tiles via sub_m=0..1) consuming per-256-block H_scales_grp256 -> BF16.
 void magi2_moe_down_i8_grp256(const void* H_i8, const void* H_scales_grp256,
                               const void* W_dn_i8, const void* W_dn_sc,
                               const void* E_ids, const void* Tile_table,

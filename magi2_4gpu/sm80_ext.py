@@ -100,9 +100,21 @@ def sm80_attn_4chunk_enabled() -> bool:
     return _env_flag("MAGI2_ATTN_4CHUNK", "1")
 
 
+def sm80_a2a_fp8_mode() -> str:
+    """v0.3 cross-island FP8 E4M3 DualIslandA2A mode: 'off' (default), 'h2s' (linear outputs only), or 'all'."""
+    val = os.environ.get("MAGI2_A2A_FP8", "0").strip().lower()
+    if val in ("0", "", "false", "no", "off"):
+        return "off"
+    if val in ("all", "both", "full"):
+        return "all"
+    # Default when MAGI2_A2A_FP8=1 or 'h2s': compress H2S linear outputs only so Top-8 MoE routing
+    # and QK softmax inputs remain exact BF16.
+    return "h2s"
+
+
 def sm80_a2a_fp8_enabled() -> bool:
-    """Runtime switch: v0.3 cross-island FP8 E4M3 compressed DualIslandA2A."""
-    return _env_flag("MAGI2_A2A_FP8", "0")
+    """Runtime switch: True when MAGI2_A2A_FP8 is 'h2s'/'1' or 'all'."""
+    return sm80_a2a_fp8_mode() != "off"
 
 
 def sm80_cache_i8_vram_enabled() -> bool:

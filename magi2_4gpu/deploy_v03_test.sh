@@ -55,16 +55,16 @@ _remote "MAGI2_SAGE_V4=0 MAGI2_MOE_V2=0 MAGI2_ATTN_4CHUNK=0 MAGI2_A2A_FP8=0 MAGI
 echo "[deploy_v03_test] Step 5B: +2-CTA Sage-2 v4"
 _remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=0 MAGI2_ATTN_4CHUNK=0 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out '$PARITY_REF' --min-cosine 0.995"
 
-echo "[deploy_v03_test] Step 5C: +Fused MoE v2 + L2 epb=16"
-_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=0 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 16 --compare-out '$PARITY_REF' --min-cosine 0.995"
+echo "[deploy_v03_test] Step 5C: +Fused MoE v2.1 (BM=128xBN=256, epb=32)"
+_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=0 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out '$PARITY_REF' --min-cosine 0.995"
 
 echo "[deploy_v03_test] Step 5D: +4-Chunk Attn + Fast W4A16 (full lossless v0.3 Tier 1)"
-_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 16 --compare-out '$PARITY_REF' --min-cosine 0.995"
+_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out '$PARITY_REF' --min-cosine 0.995"
 
-echo "[deploy_v03_test] Step 5E: +Cross-Island FP8 A2A"
-_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=1 MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 16 --compare-out '$PARITY_REF' --min-cosine 0.995"
+echo "[deploy_v03_test] Step 5E: +Cross-Island FP8 H2S A2A"
+_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=h2s MAGI2_SAGE_SPARSE=0 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out '$PARITY_REF' --min-cosine 0.995"
 
 echo "[deploy_v03_test] Step 5F: +Native Block-Sparse Sage-2 (top_p=0.92)"
-_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=1 MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 16 --compare-out '$PARITY_REF' --min-cosine 0.985"
+_remote "MAGI2_SAGE_V4=1 MAGI2_MOE_V2=1 MAGI2_ATTN_4CHUNK=1 MAGI2_A2A_FP8=0 MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_W4A16_CPP=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out '$PARITY_REF' --min-cosine 0.985"
 
 echo "[deploy_v03_test] ALL v0.3 GATES PASSED!"

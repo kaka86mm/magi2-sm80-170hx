@@ -860,7 +860,7 @@ def main() -> int:
     cache_i8_eff = _v03_flag("sm80_cache_i8_vram_enabled", False)
     w4a16_cpp_eff = _v03_flag("sm80_w4a16_cpp_enabled", False)
     if args.experts_per_batch <= 0:
-        epb = 16 if moe_v2_eff else 32
+        epb = 32
     else:
         epb = int(args.experts_per_batch)
 

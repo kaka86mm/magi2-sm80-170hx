@@ -740,8 +740,8 @@ def main():
     dn_sc_21 = torch.randn((lE_21, D_out_21), dtype=torch.float32, device=dev) * 0.02
     x_21 = torch.randn((M_21, D_in_21), dtype=torch.bfloat16, device=dev) * 0.3
     toks_21 = torch.randint(0, M_21, (M_21,), dtype=torch.int32, device=dev)
-    tab_v2_21 = build_tile_table_bm64_fast(counts_21, dev, bm=64)
-    tab_v1_21 = build_tile_table_bm64_fast(counts_21, dev, bm=128)
+    tab_v2_21 = build_tile_table_bm64_fast(counts_21, dev, bm=128)
+    tab_v1_21 = tab_v2_21
 
     def _moe_v2_pipeline():
         x_i8, x_sc = sm80_ext.fwht256_to_i8_blk256_cpp(x_21)

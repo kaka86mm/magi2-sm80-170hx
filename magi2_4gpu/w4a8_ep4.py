@@ -401,23 +401,19 @@ class DistributedW4A8Magi2:
         self._r_hist_i8: list[tuple[int, Tensor, Tensor]] = []
         self._num_den_buf: Optional[Tensor] = None
 
-    def _a2a_async(self, recv: Tensor, send: Tensor, slot_id: int) -> bool:
-        """Cross-island A2A enqueue: FP8 E4M3 when enabled and q_bytes%256==0, else BF16."""
-        if (
-            sm80_ext.sm80_a2a_fp8_enabled()
-            and (recv.nbytes % 4 == 0)
-            and (recv.nbytes // 4) % 256 == 0
-        ):
+    def _a2a_async(self, recv: Tensor, send: Tensor, slot_id: int, *, is_h2s: bool = False) -> bool:
+        """Cross-island A2A enqueue: FP8 E4M3 per MAGI2_A2A_FP8 ('h2s' or 'all'), else exact BF16."""
+        fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
+        use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
+        if use_fp8 and (recv.nbytes % 4 == 0) and (recv.nbytes // 4) % 256 == 0:
             return sm80_ext.dual_island_all_to_all_async_fp8(recv, send, slot_id)
         return sm80_ext.dual_island_all_to_all_async(recv, send, slot_id)
 
-    def _a2a_sync(self, recv: Tensor, send: Tensor) -> bool:
-        """Cross-island A2A sync: FP8 E4M3 when enabled and q_bytes%256==0, else BF16."""
-        if (
-            sm80_ext.sm80_a2a_fp8_enabled()
-            and (recv.nbytes % 4 == 0)
-            and (recv.nbytes // 4) % 256 == 0
-        ):
+    def _a2a_sync(self, recv: Tensor, send: Tensor, *, is_h2s: bool = False) -> bool:
+        """Cross-island A2A sync: FP8 E4M3 per MAGI2_A2A_FP8 ('h2s' or 'all'), else exact BF16."""
+        fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
+        use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
+        if use_fp8 and (recv.nbytes % 4 == 0) and (recv.nbytes // 4) % 256 == 0:
             return sm80_ext.dual_island_all_to_all_fp8(recv, send)
         return sm80_ext.dual_island_all_to_all(recv, send)
 
@@ -952,7 +948,7 @@ class DistributedW4A8Magi2:
                                     s_out.view(4 * s_rows, d_head),
                                 )
                                 r_out = r_out_pool[h & 1]
-                                if not self._a2a_async(r_out, s_out, 4 + h):
+                                if not self._a2a_async(r_out, s_out, 4 + h, is_h2s=True):
                                     raise RuntimeError("Dual-Island async A2A unavailable (MoE H2S)")
                             if out_shd is None:
                                 out_shd = torch.empty(
@@ -1115,23 +1111,13 @@ class DistributedW4A8Magi2:
                 sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
                 tok_offset += n_tok
                 if self._use_moe_v2:
+                    # v0.3 Track C2: exact BM=128 tile table (0 GPU plan launch overhead, 0 dummy CTAs)
+                    # + L2-friendly sequential unpack when n_tok <= hot_limit.
+                    e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
                     if n_tok <= hot_limit:
-                        # 99.9% of batches: GPU batch plan + L2-friendly sequential unpack
-                        # (w_gu_i8 then w_dn_i8 reuse _moe_w_i8_scratch; both stay hot in L2).
-                        sm80_ext.moe_build_batch_plan_gpu_cpp(
-                            self._moe_counts_gpu,
-                            base,
-                            lo,
-                            hi,
-                            64,
-                            0,
-                            n_tok,
-                            self._moe_plan_eids,
-                            self._moe_plan_tiles,
-                            self._moe_plan_ntiles,
-                        )
-                        e_ids = self._moe_plan_eids[: hi - lo]
-                        max_tiles = (n_tok + 63) // 64 + (hi - lo)
+                        tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
+                        if int(tile_table.shape[0]) == 0:
+                            continue
                         w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                             gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                         )
@@ -1148,9 +1134,7 @@ class DistributedW4A8Magi2:
                             w_gu_i8,
                             gu_sc,
                             e_ids,
-                            self._moe_plan_tiles,
-                            max_tiles=max_tiles,
-                            num_tiles_gpu=self._moe_plan_ntiles,
+                            tile_table,
                             out_h_i8=self._moe_h_i8_scratch,
                             out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
                         )
@@ -1163,15 +1147,12 @@ class DistributedW4A8Magi2:
                             w_dn_i8,
                             dn_sc,
                             e_ids,
-                            self._moe_plan_tiles,
-                            max_tiles=max_tiles,
-                            num_tiles_gpu=self._moe_plan_ntiles,
+                            tile_table,
                             out_bf16=self._moe_x_scratch,
                         )
                         sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sub_toks, sub_wts, out_h_f32)
                     else:
                         # Large-token slicing: both unpacked weight matrices stay resident.
-                        e_ids = self._iota_e[base + lo : base + hi]
                         w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                             gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                         )
@@ -1188,18 +1169,14 @@ class DistributedW4A8Magi2:
                         )
                         for s_off in range(0, n_tok, hot_limit):
                             s_end = min(s_off + hot_limit, n_tok)
-                            sm80_ext.moe_build_batch_plan_gpu_cpp(
-                                self._moe_counts_gpu,
-                                base,
-                                lo,
-                                hi,
-                                64,
-                                s_off,
-                                s_end,
-                                self._moe_plan_eids,
-                                self._moe_plan_tiles,
-                                self._moe_plan_ntiles,
-                            )
+                            s_counts = []
+                            cursor = 0
+                            for n in batch_counts:
+                                s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
+                                cursor += n
+                            tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
                             sl_toks = sub_toks[s_off:s_end]
                             sl_wts = sub_wts[s_off:s_end]
                             x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
@@ -1209,16 +1186,13 @@ class DistributedW4A8Magi2:
                                 dst_i8=self._moe_x_i8_scratch,
                                 dst_scales=self._moe_x_sc_scratch,
                             )
-                            max_tiles = (s_end - s_off + 63) // 64 + (hi - lo)
                             h_i8, h_sc_grp = sm80_ext.moe_gate_up_swiglu_fwht_i8_v2_cpp(
                                 x_i8,
                                 x_sc,
                                 w_gu_i8,
                                 gu_sc,
                                 e_ids,
-                                self._moe_plan_tiles,
-                                max_tiles=max_tiles,
-                                num_tiles_gpu=self._moe_plan_ntiles,
+                                tile_table,
                                 out_h_i8=self._moe_h_i8_scratch,
                                 out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
                             )
@@ -1228,9 +1202,7 @@ class DistributedW4A8Magi2:
                                 w_dn_i8,
                                 dn_sc,
                                 e_ids,
-                                self._moe_plan_tiles,
-                                max_tiles=max_tiles,
-                                num_tiles_gpu=self._moe_plan_ntiles,
+                                tile_table,
                                 out_bf16=self._moe_x_scratch,
                             )
                             sm80_ext.weighted_scatter_add_i32_cpp(
@@ -1539,7 +1511,7 @@ class DistributedW4A8Magi2:
                     )
                     if ctx.valid < s_tot:
                         out_c[ctx.valid:].zero_()
-                    if not self._a2a_async(r_o_pool[ci & 1], s_o_pool[ci & 1], 4 + ci):
+                    if not self._a2a_async(r_o_pool[ci & 1], s_o_pool[ci & 1], 4 + ci, is_h2s=True):
                         raise RuntimeError(
                             f"Dual-Island async A2A unavailable (attn H2S slot {4 + ci})"
                         )
@@ -1655,7 +1627,7 @@ class DistributedW4A8Magi2:
                                 q_hnd, k_hnd, v_hnd, sinks_c, ctx.valid, s_tot, out_buf=out_c
                             )
                         del q_hnd, k_hnd, v_hnd
-                    if not self._a2a_async(r_o_pool[ci], s_o_pool[ci], 4 + ci):
+                    if not self._a2a_async(r_o_pool[ci], s_o_pool[ci], 4 + ci, is_h2s=True):
                         raise RuntimeError(
                             f"Dual-Island async A2A unavailable (attn H2S slot {4 + ci})"
                         )
@@ -1755,7 +1727,7 @@ class DistributedW4A8Magi2:
         self._patched_modules.append((attn, "forward"))
 
     def _attn_a2a(self, recv: Tensor, send: Tensor, is_s2h: bool = True) -> None:
-        if not (self._use_dual_island_a2a and self._a2a_sync(recv, send)):
+        if not (self._use_dual_island_a2a and self._a2a_sync(recv, send, is_h2s=(not is_s2h))):
             dist.all_to_all_single(recv, send)
 
     def _flash_h8_hnd(
@@ -2674,7 +2646,7 @@ class DistributedW4A8Magi2:
                         if x.ndim == 3 and x.is_contiguous() and (int(x.shape[2]) % 8 == 0):
                             send = x.view(4, s, int(x.shape[1]), int(x.shape[2]))
                             recv = torch.empty_like(send)
-                            if not holder._a2a_sync(recv, send):
+                            if not holder._a2a_sync(recv, send, is_h2s=True):
                                 dist.all_to_all_single(recv, send)
                             out = torch.empty(
                                 (s, 4 * int(x.shape[1]), int(x.shape[2])),
@@ -2685,7 +2657,7 @@ class DistributedW4A8Magi2:
                             return out
                         send = x.reshape(4, s, *tail).contiguous()
                         recv = torch.empty_like(send)
-                        if not holder._a2a_sync(recv, send):
+                        if not holder._a2a_sync(recv, send, is_h2s=True):
                             dist.all_to_all_single(recv, send)
                         return recv.transpose(0, 1).reshape(s, 4 * x.shape[1], *x.shape[2:])
 
