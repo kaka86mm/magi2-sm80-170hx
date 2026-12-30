@@ -199,8 +199,8 @@ def sm80_split_out_enabled() -> bool:
 
 
 def sm80_moe_v32_enabled() -> bool:
-    """Runtime switch: v0.5 INT8-staged MoE v3.2 gate/up+FWHT (default ON)."""
-    return _env_flag("MAGI2_MOE_V32", "1")
+    """Runtime switch: v0.5 INT8-staged MoE v3.2 gate/up+FWHT (default OFF: opt-in -96 MiB VRAM)."""
+    return _env_flag("MAGI2_MOE_V32", "0")
 
 
 def sm80_moe_gu_sim64_enabled() -> bool:

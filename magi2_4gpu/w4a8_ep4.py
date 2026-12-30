@@ -1035,7 +1035,7 @@ class DistributedW4A8Magi2:
                 idx_q3 = (t_h3 * (d_h // 2) + offs_q).reshape(-1).contiguous()
                 idx_sr3 = (t_h3 * (d_h // 16) + offs_sr).reshape(-1).contiguous()
                 idx_x3 = (t_h3 * d_h + offs_x).reshape(-1).contiguous()
-                assert int(idx_x012.numel()) + int(idx_x3.numel()) == int(q.shape[0])
+                assert int(idx_x012.numel()) + int(idx_x3.numel()) == int(q.shape[1]) * 2
                 q_012 = q.index_select(1, idx_q012).contiguous()
                 sr_012 = sr.index_select(1, idx_sr012).contiguous()
                 q_3 = q.index_select(1, idx_q3).contiguous()
