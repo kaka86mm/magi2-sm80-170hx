@@ -43,12 +43,12 @@ Every item below was hit and measured live on 4× NVIDIA CMP 170HX 80GB (`Dual-N
 - Only `mm_layers = [0, 1, 38, 39]` have 3-modality mHC weights; the 36 inner MoE layers have `num_modality == 1` and run `k_sm80_mhc_rmsnorm_proj` in a single call across all `T` tokens.
 
 ## 9. `Flash H8` vs `Sol Sparse` at 32K–63K Tokens on SM80
-- At `540p` (`32,344` tokens) and `720p 12.5fps` (`63,319` tokens), PyTorch's bundled SM80 FlashAttention-2 (`Flash H8`, ~`213 TFLOPS`) is both **faster** and **100% dense/exact** compared to `Sol Sparse`. In v0.3.0, native SM80 `u8×s8` Sage-2 v4 (`234.4 TOPS` dense) and `--sage-sparse` (`3.78×` block-sparse) surpass both `Flash H8` and `Sol Sparse`.
+- At `540p` (`32,344` tokens) and `720p 12.5fps` (`63,319` tokens), PyTorch's bundled SM80 FlashAttention-2 (`Flash H8`, ~`213 TFLOPS`) is both **faster** and **100% dense/exact** compared to `Sol Sparse`. In v0.3.0, native SM80 `u8×s8` Sage-2 v4 (`234.4 TOPS` dense) and `--sage-sparse` (`6.25×` block-sparse in the 16K `[24c]` microbench) surpass both `Flash H8` and `Sol Sparse`.
 
 ## 10. GA100's 4-Wide XU/SFU Pipe Bottlenecked v0.2 Sage-2 at `176 TOPS`
 - **Symptom**: Even with `mma.sync.m16n8k32.u8.s8` running at 2× BF16 rate, v0.2 Sage-2 (`BM=128×BN=128, 1 CTA/SM`) stalled at `194.6 TOPS` (`22.01 ms` at 540p) and `176 TOPS` at 720p-class (`60K tok`).
 - **Root Cause**: On GA100 (`sm_80`), `MUFU.EX2`, `I2F`, and `F2I` (`cvt.rni.u32.f32`) all share the single 4-wide XU pipe per sub-partition. Quantizing `P` via 64 `F2I` instructions per K-tile saturated XU right behind `EX2`.
-- **Fix**: Replaced all 64 `F2I` instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe, extracting low 8 bits directly), moved `Q` permanently into registers (`q_reg[4][4]`) in a `BM=64×BN=128` 2-CTA/SM kernel (`64 KiB` SMEM, `255` regs, `0 B` spill), and software-pipelined `EX2`/`PV`/`I2F` → **`234.4 TOPS` at 720p-class (`60K tok`, `62.9 ms`, `1.33×`), `228.6 TOPS` at 540p (`18.74 ms`, `1.17×` faster)** with even higher end-to-end SSIM (`0.9540 / 0.9671`).
+- **Fix**: Replaced all 64 `F2I` instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe, extracting low 8 bits directly), moved `Q` permanently into registers (`q_reg[4][4]`) in a `BM=64×BN=128` 2-CTA/SM kernel (`64 KiB` SMEM, `255` regs, `0 B` spill), and software-pipelined `EX2`/`PV`/`I2F` → **`234.4 TOPS` at 720p-class (`60K tok`, `62.9 ms`, `1.33×`), `228.6 TOPS` at 540p (`18.74 ms`, `1.17×` faster)** with end-to-end SSIM `0.9450` (540p) / `0.9468` (720p) vs `Flash H8`.
 
 ## 11. Why Single-Pass `grp256` INT8 MoE Lost to 2-CTA/SM Per-Token `64×256` `W_down` (`334 TOPS`)
 - **Attempt**: Eliminating the `Tmp_h_bf16` HBM round-trip (`~150 ms/step`) by fusing `W_gate_up + SwiGLU7 + FWHT-256 -> per-256-block INT8` and consuming `H_scales_grp256` in `W_down`.
@@ -59,13 +59,22 @@ Every item below was hit and measured live on 4× NVIDIA CMP 170HX 80GB (`Dual-N
 ## 12. Cross-Island FP8 A2A on S2H Flips 36-Layer Top-8 MoE Routing
 - **Symptom**: Compressing both S2H and H2S cross-island A2A payloads to FP8 E4M3 (`MAGI2_A2A_FP8=all`) dropped 40-layer `v_video` cosine from `0.999` down to **`0.9708`** (failing the `0.995` parity gate).
 - **Root Cause**: Quantizing MoE S2H inputs (fed into Top-8 routers across 36 layers) and Attention S2H Q/K inputs (before softmax) introduces discrete Top-8 expert routing flips that compound exponentially across 36 MoE layers.
-- **Fix**: Restrict FP8 A2A to linear H2S outputs only (`MAGI2_A2A_FP8=h2s`), restoring 40-layer `v_video cos = 0.998931` (`v_audio cos = 0.999257`) while cutting `a2a_wait` from `591 → 548 ms`. Kept opt-in (`--a2a-fp8`) because 4-chunk pipelining already overlaps most BF16 A2A.
+- **Fix**: Restrict FP8 A2A to linear H2S outputs only (`MAGI2_A2A_FP8=h2s`), restoring 40-layer `v_video cos = 0.998931` (`v_audio cos = 0.999257`) while cutting `a2a_wait` from `576 → 548 ms`. Kept opt-in (`--a2a-fp8`) because 4-chunk pipelining already overlaps most BF16 A2A.
 
 ## 13. Keeping Layers 0–1 Dense Unlocks TaylorSeer First-Block Cache Hits Under `--sage-sparse`
 - **Symptom**: When `--sage-sparse` ran across all 40 layers including the two leading dense input layers (`0, 1`), `--cache-mode Taylor` recorded **0 cache hits** at 720p because step-to-step sparse block-mask jitter inflated `h2` relative L1 above threshold.
-- **Fix**: Force `layer_idx < _moe_first` (Layers 0 and 1, only 5% of attention) to stay dense Sage-2 v4. Immediately unlocked **4 TaylorSeer Cache HITs** (`0.78–0.92 s/step`) at 720p (`160.4 s → 126.6 s`) AND raised 720p SSIM from `0.9051 → 0.9179` (`0.9213` vs v0.2 Sage) while removing stray lens-flare artifacts.
+- **Fix**: Force `layer_idx < _moe_first` (Layers 0 and 1, only 5% of attention) to stay dense Sage-2 v4. Immediately unlocked **4 TaylorSeer Cache HITs** (`0.87–0.89 s/step`) at 720p (`126.4 s` denoise, `2.65×` vs baseline) AND raised 720p SSIM from `0.9051 → 0.9356` (`0.9348` vs v0.2 Sage) while removing stray lens-flare artifacts.
 
 ## 14. `parallel.is_main()` Returns `True` on All Ranks After `dist.destroy_process_group()`
 - **Symptom**: After tearing down NCCL prior to 4-GPU spatial-strip blending, all 4 ranks entered `if parallel.is_main():` and simultaneously blended/overwrote the same `.mp4` file!
 - **Root Cause**: `parallel.rank()` falls back to `0` once `torch.distributed.is_initialized()` becomes `False`.
 - **Fix**: Always capture `is_main_rank = parallel.is_main()` and `my_rank = parallel.rank()` **before** calling `dist.destroy_process_group()`.
+
+## 15. `build_block_mask` SMEM WAR Races & Missing `-126.0f` Bisection Clamp
+- **Symptom (pre-fix)**: The 16K block-sparse microbench `[24c]` measured `4.46 → 1.18 ms` (`3.78×`), 40-layer 540p `5F-92` `v_video` cosine sat at `0.9921`, and 720p Tier-2 SSIM/PSNR sat at `0.9179 / 23.94 dB`.
+- **Root Cause**: Three write-after-read races on shared `s_wred` across consecutive block reductions in `k_sm80_sage_v4_build_block_mask` plus an unclamped bisection lower bound (`-1e30` from padded key blocks) skewed top-p threshold convergence and admitted excess/wrong blocks.
+- **Fix**: Double-buffer `s_wred0[8]` / `s_wred1[8]` with barrier separation and clamp `lo = fmaxf(min_sc, -126.0f)` → 16K `[24c]` jumps to **`4.42 → 0.71 ms` (`6.25×`, 4K cos `0.9999`)**, 40-layer `5F-92` (with dense Layers 0–1) rises to **`v_video cos = 0.995710`** (`4,076.4 ms`, `1.192×` vs v0.2), and 720p Tier-2 jumps to **`SSIM 0.9356 / PSNR 27.94 dB` (`+0.0177 SSIM / +4.00 dB PSNR`, `Audio 0.9966`)**!
+
+## 16. 720p Hybrid Pinned-CPU History Spill & 4-GPU Strip VAE Decode
+- **Symptom (pre-fix)**: Keeping all 4 INT8 TaylorSeer buffers (`h2 + r0 + r1 + r2`) in VRAM at 720p peaked at `77.40 GiB` (against `79.30 GiB` usable HBM2e), triggered `310` PyTorch `expandable_segments` allocator retries, and inflated full E2E wall time to `236.4 s`.
+- **Fix**: Require `3.2 GiB` VRAM headroom for full 4-buffer residency (`i8_full_need`), otherwise keep `h2 + r0` on GPU (`743 MiB`) and spill `r1/r2` (`743 MiB`) to reusable pinned CPU slots staged in 4096-row chunks on HITs → 720p peak drops to **`76.68 GiB`**, allocator retries drop **8× (`310 → 39`, `0` retries on HIT steps)**, and full E2E wall drops **`236.4 s → 169.3 s`** (`126.4 s` denoise, `0.87–0.89 s` Taylor HIT, `8.3 s` 4-GPU strip VAE decode). In `--serve-queue`, `finally: holder.reset_cache()` keeps `peak_vram = 66.91 GiB` steady across back-to-back jobs (zero VRAM leak).

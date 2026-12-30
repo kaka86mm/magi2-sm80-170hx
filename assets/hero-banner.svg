@@ -23,14 +23,14 @@
   <g transform="translate(48,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
     <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">540p T2V (16 STEPS · TIER 1 / 2)</text>
-    <text x="16" y="57" fill="#10b981" font-family="-apple-system,sans-serif" font-size="25" font-weight="800">74.1s <tspan font-size="14" fill="#34d399">/ 69.1s (2.05×)</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10.5">4.39s / 4.07s · SSIM 0.954 · Aud 0.998</text>
+    <text x="16" y="57" fill="#10b981" font-family="-apple-system,sans-serif" font-size="25" font-weight="800">73.6s <tspan font-size="14" fill="#34d399">/ 69.4s (2.04×)</tspan></text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10.5">4.37s / 4.10s · SSIM 0.945 · Aud 0.992</text>
   </g>
   <g transform="translate(328,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
     <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">720p I2V (SPARSE + TAYLOR INT8)</text>
-    <text x="16" y="57" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="25" font-weight="800">126.6s <tspan font-size="15" fill="#7dd3fc">2.65×</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10.5">9.4s full · 0.78s HIT · 11.6s VAE</text>
+    <text x="16" y="57" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="25" font-weight="800">126.4s <tspan font-size="15" fill="#7dd3fc">2.65×</tspan></text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10.5">9.5s full · 0.87s HIT · 8.3s VAE</text>
   </g>
   <g transform="translate(608,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
