@@ -15,6 +15,7 @@
 //   8. sm80_moe_route_exact: 3-part BF16-TC exact FP32 router + 1-warp top-8 epilogue
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -49,6 +50,16 @@ namespace {
 // =========================================================================
 
 __constant__ float c_e4m3_lut[256];
+
+// v0.3 Track C3a: FP8 E4M3 per-128-elem group pack/unpack (defined below, used by DualIslandA2A::run_fp8)
+__global__ void k_sm80_bf16_to_fp8_grp128(const uint16_t* __restrict__ In_bf16,
+                                          uint8_t* __restrict__ Out_fp8,
+                                          __half* __restrict__ Scales_f16,
+                                          int64_t n_groups);
+__global__ void k_sm80_fp8_to_bf16_grp128(const uint8_t* __restrict__ In_fp8,
+                                          const __half* __restrict__ Scales_f16,
+                                          uint16_t* __restrict__ Out_bf16,
+                                          int64_t n_groups);
 
 // =========================================================================
 // 1. Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA all_to_all
@@ -232,6 +243,28 @@ struct DualIslandA2A {
   bool h2d_used[kDmaSlots]{false, false, false, false};
   uint64_t dma_seq = 0;
   uint64_t p2p_seq = 0;
+
+  // v0.3 Track C3a: cross-island FP8 E4M3 compressed staging buffers (2 send + 2 recv).
+  uint8_t* comp_tx[2]{nullptr, nullptr};
+  uint8_t* comp_rx[2]{nullptr, nullptr};
+  size_t comp_cap = 0;
+
+  void ensure_comp_bufs(size_t need_bytes) {
+    if (need_bytes <= comp_cap) return;
+    DeviceGuard dg(dev);
+    CK_CUDA(cudaStreamSynchronize(s_comm));
+    CK_CUDA(cudaStreamSynchronize(s_h2d));
+    for (int i = 0; i < 2; ++i) {
+      if (comp_tx[i]) { CK_CUDA(cudaFree(comp_tx[i])); comp_tx[i] = nullptr; }
+      if (comp_rx[i]) { CK_CUDA(cudaFree(comp_rx[i])); comp_rx[i] = nullptr; }
+    }
+    const size_t cap = round_up_4k(need_bytes);
+    for (int i = 0; i < 2; ++i) {
+      CK_CUDA(cudaMalloc(&comp_tx[i], cap));
+      CK_CUDA(cudaMalloc(&comp_rx[i], cap));
+    }
+    comp_cap = cap;
+  }
 
   void host_barrier() {
     bar_sense_local ^= 1u;
@@ -537,6 +570,140 @@ struct DualIslandA2A {
     CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
   }
 
+  // v0.3 Track C3a: cross-island FP8 E4M3 compressed A2A.
+  // Intra-island NV12 P2P stays exact BF16; cross-island 2 quarters are packed per-128-elem
+  // group to FP8 E4M3 + fp16 scale (~1.97x fewer PCIe bytes) before the 4-slot DMA loop.
+  void run_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
+    if (q_bytes == 0) return;
+    if ((q_bytes & 255u) != 0) {
+      run(send, recv, q_bytes, st);
+      return;
+    }
+    const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
+    const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+    const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+    const size_t comp_bytes = fp8_bytes + sc_bytes;
+    ensure_comp_bufs(comp_bytes);
+    const int pack_grid = static_cast<int>(std::min<int64_t>((n_grp + 7) / 8, 65535));
+    const size_t chunk_bytes = (comp_bytes >= (8u << 20)) ? (2u << 20) : (1u << 20);
+
+    CK_CUDA(cudaEventRecord(ev_start, st));
+    CK_CUDA(cudaStreamWaitEvent(s_nvlink, ev_start, 0));
+
+    // (1) Self quarter: local HBM D2D
+    const uint8_t* send_self = send + static_cast<size_t>(rank) * q_bytes;
+    uint8_t* recv_self = recv + static_cast<size_t>(rank) * q_bytes;
+    if (send_self != recv_self) {
+      CK_CUDA(cudaMemcpyAsync(recv_self, send_self, q_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+
+    // (2) Intra-island NV12 P2P on dedicated s_nvlink stream (exact BF16, identical to run())
+    const uint8_t* send_peer = send + static_cast<size_t>(peer) * q_bytes;
+    uint8_t* recv_peer = recv + static_cast<size_t>(peer) * q_bytes;
+    for (size_t off = 0; off < q_bytes; off += kP2pChunk) {
+      const size_t len = (q_bytes - off < kP2pChunk) ? (q_bytes - off) : kP2pChunk;
+      const uint64_t ps = ++p2p_seq;
+      const int sp = static_cast<int>(ps % kP2pSlots);
+      CK_CUDA(cudaMemcpyAsync(peer_p2p + static_cast<size_t>(sp) * kP2pChunk, send_peer + off, len,
+                              cudaMemcpyDeviceToDevice, s_nvlink));
+      k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u - 1u);
+      CK_LAUNCH();
+      CK_CUDA(cudaMemcpyAsync(recv_peer + off, own_p2p + static_cast<size_t>(sp) * kP2pChunk, len,
+                              cudaMemcpyDeviceToDevice, s_nvlink));
+      k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u);
+      CK_LAUNCH();
+    }
+    CK_CUDA(cudaEventRecord(ev_nvlink_done, s_nvlink));
+
+    // (3) Pack cross-island send quarters into FP8 + fp16 scales on st
+    const uint8_t* send_r0 = send + static_cast<size_t>(rem0) * q_bytes;
+    const uint8_t* send_r1 = send + static_cast<size_t>(rem1) * q_bytes;
+    uint8_t* recv_r0 = recv + static_cast<size_t>(rem0) * q_bytes;
+    uint8_t* recv_r1 = recv + static_cast<size_t>(rem1) * q_bytes;
+    k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
+        send_r0, comp_tx[0], comp_tx[0] + fp8_bytes, n_grp);
+    CK_LAUNCH();
+    k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
+        send_r1, comp_tx[1], comp_tx[1] + fp8_bytes, n_grp);
+    CK_LAUNCH();
+
+    // (4) Exact same 4-slot full-duplex Copy-Engine DMA loop over comp_bytes
+    int last_dp = -1;
+    for (size_t off = 0; off < comp_bytes; off += chunk_bytes) {
+      const size_t len = (comp_bytes - off < chunk_bytes) ? (comp_bytes - off) : chunk_bytes;
+      const uint64_t ds = ++dma_seq;
+      const int dp = static_cast<int>(ds % kDmaSlots);
+      const int next_dp = static_cast<int>((ds + 1u) % kDmaSlots);
+
+      CK_CUDA(cudaMemcpyAsync(shm_buf(my_isl, dp, my_pos, 0), comp_tx[0] + off, len,
+                              cudaMemcpyDeviceToHost, st));
+      CK_CUDA(cudaMemcpyAsync(shm_buf(my_isl, dp, my_pos, 1), comp_tx[1] + off, len,
+                              cudaMemcpyDeviceToHost, st));
+
+      if (h2d_used[next_dp]) {
+        CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[next_dp], 0));
+      }
+      k_a2a_barrier4<<<1, 32, 0, st>>>(shm_flags[dp][rank], shm_flags[dp][0], shm_flags[dp][1],
+                                       shm_flags[dp][2], shm_flags[dp][3], ds);
+      CK_LAUNCH();
+      CK_CUDA(cudaEventRecord(ev_d2h[dp], st));
+
+      CK_CUDA(cudaStreamWaitEvent(s_h2d, ev_d2h[dp], 0));
+      CK_CUDA(cudaMemcpyAsync(comp_rx[0] + off, shm_buf(other_isl, dp, 0, my_pos), len,
+                              cudaMemcpyHostToDevice, s_h2d));
+      CK_CUDA(cudaMemcpyAsync(comp_rx[1] + off, shm_buf(other_isl, dp, 1, my_pos), len,
+                              cudaMemcpyHostToDevice, s_h2d));
+      CK_CUDA(cudaEventRecord(ev_h2d[dp], s_h2d));
+      h2d_used[dp] = true;
+      last_dp = dp;
+    }
+
+    // (5) Unpack received FP8 quarters back to exact BF16 on st
+    if (last_dp >= 0) {
+      CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[last_dp], 0));
+    }
+    k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+        comp_rx[0], comp_rx[0] + fp8_bytes, recv_r0, n_grp);
+    CK_LAUNCH();
+    k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+        comp_rx[1], comp_rx[1] + fp8_bytes, recv_r1, n_grp);
+    CK_LAUNCH();
+
+    // (6) Join intra-island NV12 P2P
+    CK_CUDA(cudaStreamWaitEvent(st, ev_nvlink_done, 0));
+  }
+
+  void run_sync_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t caller_st) {
+    if (!ready_ok) {
+      fprintf(stderr, "[magi2_sm80] run_sync_fp8 called on unready A2A handle\n");
+      std::abort();
+    }
+    if (q_bytes == 0) return;
+    CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
+    run_fp8(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_sync_done, s_comm));
+    CK_CUDA(cudaStreamWaitEvent(caller_st, ev_sync_done, 0));
+  }
+
+  void run_async_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes,
+                     cudaStream_t caller_st, int slot_id) {
+    if (!ready_ok || slot_id < 0 || slot_id >= kAsyncSlots) {
+      fprintf(stderr, "[magi2_sm80] run_async_fp8 invalid slot=%d ready=%d\n", slot_id,
+              static_cast<int>(ready_ok));
+      std::abort();
+    }
+    const int slot = slot_id & 7;
+    if (q_bytes == 0) {
+      CK_CUDA(cudaEventRecord(ev_done[slot], caller_st));
+      return;
+    }
+    CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
+    run_fp8(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
+  }
+
   void wait_async(cudaStream_t caller_st, int slot_id) {
     CK_CUDA(cudaStreamWaitEvent(caller_st, ev_done[slot_id & 7], 0));
   }
@@ -544,6 +711,11 @@ struct DualIslandA2A {
   void destroy() {
     DeviceGuard dg(dev);
     CK_CUDA(cudaDeviceSynchronize());
+    for (int i = 0; i < 2; ++i) {
+      if (comp_tx[i]) { CK_CUDA(cudaFree(comp_tx[i])); comp_tx[i] = nullptr; }
+      if (comp_rx[i]) { CK_CUDA(cudaFree(comp_rx[i])); comp_rx[i] = nullptr; }
+    }
+    comp_cap = 0;
     if (ctrl) host_barrier();
     if (s_comm) { cudaStreamDestroy(s_comm); s_comm = nullptr; }
     if (s_h2d) { cudaStreamDestroy(s_h2d); s_h2d = nullptr; }
@@ -607,6 +779,101 @@ __global__ void __launch_bounds__(256, 2) k_sm80_unpack_w4a8_indexed(
   const int pk = tid - row * packs_per_row;
   const int64_t src_row = src_e * N + row;
   const int64_t dst_row = static_cast<int64_t>(e_idx) * N + row;
+
+  const uint32_t b4 = reinterpret_cast<const uint32_t*>(Q + src_row * K_half)[pk];
+  const int g_idx = pk >> 1;  // group_size=16 -> 2 packs of 8 elems per group
+  const float sr = c_e4m3_lut[__ldg(SR + src_row * N_groups + g_idx)];
+  const float sc = __ldg(SC + src_row);
+
+  uint32_t out_w[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t byte = (b4 >> (i * 8)) & 0xFFu;
+    const float v0 = fminf(fmaxf(rintf(s_cb[byte & 15u] * sr), -127.0f), 127.0f) * sc;
+    const float v1 = fminf(fmaxf(rintf(s_cb[byte >> 4] * sr), -127.0f), 127.0f) * sc;
+    out_w[i] = pack_bf16x2_rn(v0, v1);
+  }
+  reinterpret_cast<uint4*>(Out + dst_row * (K_half * 2))[pk] =
+      make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
+
+// (2b) v0.3 Track C3a: FP8 E4M3 per-128-elem group pack / unpack
+// 8 warps/CTA, 1 warp = 1 group of 128 elements (4 BF16 / 4 FP8 bytes per lane).
+__global__ void __launch_bounds__(256) k_sm80_bf16_to_fp8_grp128(
+    const uint16_t* __restrict__ In_bf16,
+    uint8_t* __restrict__ Out_fp8,
+    __half* __restrict__ Scales_f16,
+    int64_t n_groups) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
+  for (int64_t grp = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_blk;
+       grp < n_groups; grp += stride) {
+    const uint2 v = reinterpret_cast<const uint2*>(In_bf16 + grp * 128)[lane];
+    const float v0 = __uint_as_float(v.x << 16);
+    const float v1 = __uint_as_float(v.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float(v.y << 16);
+    const float v3 = __uint_as_float(v.y & 0xFFFF0000u);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float sc_f = fmaxf(amax, 1e-12f) / 448.0f;
+    const __half sc_h = __float2half_rn(sc_f);
+    const float sc_eff = fmaxf(__half2float(sc_h), 1e-7f);
+    const float inv_sc = 1.0f / sc_eff;
+    const uint32_t p = pack_u8x4(float_to_fp8_e4m3_rn(v0 * inv_sc),
+                                 float_to_fp8_e4m3_rn(v1 * inv_sc),
+                                 float_to_fp8_e4m3_rn(v2 * inv_sc),
+                                 float_to_fp8_e4m3_rn(v3 * inv_sc));
+    reinterpret_cast<uint32_t*>(Out_fp8 + grp * 128)[lane] = p;
+    if (lane == 0) Scales_f16[grp] = sc_h;
+  }
+}
+
+__global__ void __launch_bounds__(256) k_sm80_fp8_to_bf16_grp128(
+    const uint8_t* __restrict__ In_fp8,
+    const __half* __restrict__ Scales_f16,
+    uint16_t* __restrict__ Out_bf16,
+    int64_t n_groups) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
+  for (int64_t grp = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_blk;
+       grp < n_groups; grp += stride) {
+    const float sc = __half2float(__ldg(Scales_f16 + grp));
+    const uint32_t p = reinterpret_cast<const uint32_t*>(In_fp8 + grp * 128)[lane];
+    const float v0 = c_e4m3_lut[p & 0xFFu] * sc;
+    const float v1 = c_e4m3_lut[(p >> 8) & 0xFFu] * sc;
+    const float v2 = c_e4m3_lut[(p >> 16) & 0xFFu] * sc;
+    const float v3 = c_e4m3_lut[(p >> 24) & 0xFFu] * sc;
+    reinterpret_cast<uint2*>(Out_bf16 + grp * 128)[lane] =
+        make_uint2(pack_bf16x2_rn(v0, v1), pack_bf16x2_rn(v2, v3));
+  }
+}
+
+// (2c) v0.3 Track C3b: zero-copy single-matrix W4A8 unpack (bit-exact with indexed src_e=0)
+__global__ void __launch_bounds__(256, 2) k_sm80_unpack_w4a8_single(
+    const uint8_t* __restrict__ Q,
+    const uint8_t* __restrict__ SR,
+    const float* __restrict__ SC,
+    const float* __restrict__ CB,
+    uint16_t* __restrict__ Out,
+    int N, int K_half, int N_groups) {
+  __shared__ float s_cb[16];
+  if (threadIdx.x < 16) s_cb[threadIdx.x] = CB[threadIdx.x];
+  __syncthreads();
+
+  const int packs_per_row = K_half >> 2;
+  const int total_packs = N * packs_per_row;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= total_packs) return;
+
+  const int row = tid / packs_per_row;
+  const int pk = tid - row * packs_per_row;
+  const int64_t src_row = row;
+  const int64_t dst_row = row;
 
   const uint32_t b4 = reinterpret_cast<const uint32_t*>(Q + src_row * K_half)[pk];
   const int g_idx = pk >> 1;  // group_size=16 -> 2 packs of 8 elems per group
@@ -2245,6 +2512,242 @@ __global__ void __launch_bounds__(256, 4) k_sm80_transpose_shd_hsd(
   reinterpret_cast<uint4*>(Out)[dst] = reinterpret_cast<const uint4*>(In)[tid];
 }
 
+// =========================================================================
+// 10. v0.3 Track C4b: INT8 VRAM First-Block Cache & TaylorSeer 2nd-Order Residuals
+// =========================================================================
+
+__device__ __forceinline__ void cache_bf16x8_to_f32(
+    uint4 v, float& f0, float& f1, float& f2, float& f3,
+    float& f4, float& f5, float& f6, float& f7) {
+  f0 = mhc_lo_f32(v.x); f1 = mhc_hi_f32(v.x);
+  f2 = mhc_lo_f32(v.y); f3 = mhc_hi_f32(v.y);
+  f4 = mhc_lo_f32(v.z); f5 = mhc_hi_f32(v.z);
+  f6 = mhc_lo_f32(v.w); f7 = mhc_hi_f32(v.w);
+}
+
+__device__ __forceinline__ float cache_i8_byte_f32(uint32_t p, int sh) {
+  return static_cast<float>(static_cast<int8_t>((p >> sh) & 0xFFu));
+}
+
+__device__ __forceinline__ uint2 cache_pack_s8x8(
+    float f0, float f1, float f2, float f3, float f4, float f5, float f6, float f7,
+    float inv_sc) {
+  return make_uint2(
+      pack_s8x4(float_to_s8_rn(f0 * inv_sc), float_to_s8_rn(f1 * inv_sc),
+                float_to_s8_rn(f2 * inv_sc), float_to_s8_rn(f3 * inv_sc)),
+      pack_s8x4(float_to_s8_rn(f4 * inv_sc), float_to_s8_rn(f5 * inv_sc),
+                float_to_s8_rn(f6 * inv_sc), float_to_s8_rn(f7 * inv_sc)));
+}
+
+// Row-wise symmetric INT8 quantization: scale = amax / 127, uint4 -> uint2 vectorized.
+__global__ void __launch_bounds__(256) k_sm80_cache_quant_bf16_to_i8(
+    const uint16_t* __restrict__ In_bf16,
+    int8_t* __restrict__ Out_i8,
+    float* __restrict__ Scales_f32,
+    int rows, int D) {
+  __shared__ float s_max[8];
+  const int tid = threadIdx.x;
+  const int packs = D >> 3;
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const uint4* x_row = reinterpret_cast<const uint4*>(In_bf16 + static_cast<int64_t>(row) * D);
+    float rmax = 0.0f;
+    for (int pk = tid; pk < packs; pk += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(x_row[pk], f0, f1, f2, f3, f4, f5, f6, f7);
+      rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))));
+      rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+    }
+    if ((tid & 31) == 0) s_max[tid >> 5] = rmax;
+    __syncthreads();
+    float tot = (tid < 8) ? s_max[tid] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      tot = fmaxf(tot, __shfl_xor_sync(0xffffffffu, tot, off));
+    }
+    if (tid == 0) s_max[0] = fmaxf(tot, 1e-12f);
+    __syncthreads();
+    const float denom = s_max[0];
+    const float inv_sc = 127.0f / denom;
+    uint2* o_row = reinterpret_cast<uint2*>(Out_i8 + static_cast<int64_t>(row) * D);
+    for (int pk = tid; pk < packs; pk += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(x_row[pk], f0, f1, f2, f3, f4, f5, f6, f7);
+      o_row[pk] = cache_pack_s8x8(f0, f1, f2, f3, f4, f5, f6, f7, inv_sc);
+    }
+    if (tid == 0) Scales_f32[row] = denom / 127.0f;
+    __syncthreads();
+  }
+}
+
+// L1 relative error of a cached INT8 first block: sum(|Cur - dequant(Prev)|), sum(|dequant(Prev)|).
+__global__ void __launch_bounds__(256) k_sm80_cache_rel_l1_i8(
+    const uint16_t* __restrict__ Cur_bf16,
+    const int8_t* __restrict__ Prev_i8,
+    const float* __restrict__ Prev_scales,
+    double* __restrict__ Out_num_den_f64,
+    int r0, int r1, int D) {
+  __shared__ double s_num[8], s_den[8];
+  const int tid = threadIdx.x;
+  const int packs = D >> 3;
+  double num_acc = 0.0, den_acc = 0.0;
+  for (int row = r0 + static_cast<int>(blockIdx.x); row < r1; row += gridDim.x) {
+    const float sc = __ldg(Prev_scales + row);
+    const uint4* c_row = reinterpret_cast<const uint4*>(Cur_bf16 + static_cast<int64_t>(row) * D);
+    const uint2* p_row = reinterpret_cast<const uint2*>(Prev_i8 + static_cast<int64_t>(row) * D);
+    for (int pk = tid; pk < packs; pk += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(c_row[pk], f0, f1, f2, f3, f4, f5, f6, f7);
+      const uint2 pv = p_row[pk];
+      const float q0 = cache_i8_byte_f32(pv.x, 0) * sc;
+      const float q1 = cache_i8_byte_f32(pv.x, 8) * sc;
+      const float q2 = cache_i8_byte_f32(pv.x, 16) * sc;
+      const float q3 = cache_i8_byte_f32(pv.x, 24) * sc;
+      const float q4 = cache_i8_byte_f32(pv.y, 0) * sc;
+      const float q5 = cache_i8_byte_f32(pv.y, 8) * sc;
+      const float q6 = cache_i8_byte_f32(pv.y, 16) * sc;
+      const float q7 = cache_i8_byte_f32(pv.y, 24) * sc;
+      num_acc += fabs(f0 - q0) + fabs(f1 - q1) + fabs(f2 - q2) + fabs(f3 - q3) +
+                 fabs(f4 - q4) + fabs(f5 - q5) + fabs(f6 - q6) + fabs(f7 - q7);
+      den_acc += fabs(q0) + fabs(q1) + fabs(q2) + fabs(q3) +
+                 fabs(q4) + fabs(q5) + fabs(q6) + fabs(q7);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    num_acc += __shfl_xor_sync(0xffffffffu, num_acc, off);
+    den_acc += __shfl_xor_sync(0xffffffffu, den_acc, off);
+  }
+  if ((tid & 31) == 0) { s_num[tid >> 5] = num_acc; s_den[tid >> 5] = den_acc; }
+  __syncthreads();
+  double num = (tid < 8) ? s_num[tid] : 0.0;
+  double den = (tid < 8) ? s_den[tid] : 0.0;
+#pragma unroll
+  for (int off = 4; off > 0; off >>= 1) {
+    num += __shfl_xor_sync(0xffffffffu, num, off);
+    den += __shfl_xor_sync(0xffffffffu, den, off);
+  }
+  if (tid == 0) {
+    atomicAdd(&Out_num_den_f64[0], num);
+    atomicAdd(&Out_num_den_f64[1], den);
+  }
+}
+
+// TaylorSeer residual: quantize (Res_bf16 - dequant(H2_i8)) row-wise into INT8.
+__global__ void __launch_bounds__(256) k_sm80_cache_sub_to_i8(
+    const uint16_t* __restrict__ Res_bf16,
+    const int8_t* __restrict__ H2_i8,
+    const float* __restrict__ H2_scales,
+    int8_t* __restrict__ Out_r_i8,
+    float* __restrict__ Out_r_scales,
+    int rows, int D) {
+  __shared__ float s_max[8];
+  const int tid = threadIdx.x;
+  const int packs = D >> 3;
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float sc = __ldg(H2_scales + row);
+    const uint4* r_row = reinterpret_cast<const uint4*>(Res_bf16 + static_cast<int64_t>(row) * D);
+    const uint2* h_row = reinterpret_cast<const uint2*>(H2_i8 + static_cast<int64_t>(row) * D);
+    float rmax = 0.0f;
+    for (int pk = tid; pk < packs; pk += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(r_row[pk], f0, f1, f2, f3, f4, f5, f6, f7);
+      const uint2 hv = h_row[pk];
+      const float d0 = f0 - cache_i8_byte_f32(hv.x, 0) * sc;
+      const float d1 = f1 - cache_i8_byte_f32(hv.x, 8) * sc;
+      const float d2 = f2 - cache_i8_byte_f32(hv.x, 16) * sc;
+      const float d3 = f3 - cache_i8_byte_f32(hv.x, 24) * sc;
+      const float d4 = f4 - cache_i8_byte_f32(hv.y, 0) * sc;
+      const float d5 = f5 - cache_i8_byte_f32(hv.y, 8) * sc;
+      const float d6 = f6 - cache_i8_byte_f32(hv.y, 16) * sc;
+      const float d7 = f7 - cache_i8_byte_f32(hv.y, 24) * sc;
+      rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(d0), fabsf(d1)), fmaxf(fabsf(d2), fabsf(d3))));
+      rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(d4), fabsf(d5)), fmaxf(fabsf(d6), fabsf(d7))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+    }
+    if ((tid & 31) == 0) s_max[tid >> 5] = rmax;
+    __syncthreads();
+    float tot = (tid < 8) ? s_max[tid] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      tot = fmaxf(tot, __shfl_xor_sync(0xffffffffu, tot, off));
+    }
+    if (tid == 0) s_max[0] = fmaxf(tot, 1e-12f);
+    __syncthreads();
+    const float denom = s_max[0];
+    const float inv_sc = 127.0f / denom;
+    if (tid == 0) Out_r_scales[row] = denom / 127.0f;
+    uint2* o_row = reinterpret_cast<uint2*>(Out_r_i8 + static_cast<int64_t>(row) * D);
+    for (int pk = tid; pk < packs; pk += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(r_row[pk], f0, f1, f2, f3, f4, f5, f6, f7);
+      const uint2 hv = h_row[pk];
+      o_row[pk] = cache_pack_s8x8(
+          f0 - cache_i8_byte_f32(hv.x, 0) * sc, f1 - cache_i8_byte_f32(hv.x, 8) * sc,
+          f2 - cache_i8_byte_f32(hv.x, 16) * sc, f3 - cache_i8_byte_f32(hv.x, 24) * sc,
+          f4 - cache_i8_byte_f32(hv.y, 0) * sc, f5 - cache_i8_byte_f32(hv.y, 8) * sc,
+          f6 - cache_i8_byte_f32(hv.y, 16) * sc, f7 - cache_i8_byte_f32(hv.y, 24) * sc,
+          inv_sc);
+    }
+    __syncthreads();
+  }
+}
+
+// In-place TaylorSeer 2nd-order residual add: X += w0*R0 + w1*R1 + w2*R2 (R1/R2 optional).
+__global__ void __launch_bounds__(256) k_sm80_cache_taylor_add_i8_inplace(
+    uint16_t* __restrict__ X_inout_bf16,
+    const int8_t* __restrict__ R0_i8, const float* __restrict__ R0_sc, float w0,
+    const int8_t* __restrict__ R1_i8_opt, const float* __restrict__ R1_sc_opt, float w1,
+    const int8_t* __restrict__ R2_i8_opt, const float* __restrict__ R2_sc_opt, float w2,
+    int rows, int D) {
+  const int tid = threadIdx.x;
+  const int packs = D >> 3;
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float sc0 = __ldg(R0_sc + row) * w0;
+    const float sc1 = (R1_i8_opt && R1_sc_opt) ? (__ldg(R1_sc_opt + row) * w1) : 0.0f;
+    const float sc2 = (R2_i8_opt && R2_sc_opt) ? (__ldg(R2_sc_opt + row) * w2) : 0.0f;
+    uint4* x_row = reinterpret_cast<uint4*>(X_inout_bf16 + static_cast<int64_t>(row) * D);
+    const uint2* r0_row = reinterpret_cast<const uint2*>(R0_i8 + static_cast<int64_t>(row) * D);
+    const uint2* r1_row = R1_i8_opt
+        ? reinterpret_cast<const uint2*>(R1_i8_opt + static_cast<int64_t>(row) * D) : nullptr;
+    const uint2* r2_row = R2_i8_opt
+        ? reinterpret_cast<const uint2*>(R2_i8_opt + static_cast<int64_t>(row) * D) : nullptr;
+    for (int c = tid; c < packs; c += 256) {
+      float f0, f1, f2, f3, f4, f5, f6, f7;
+      cache_bf16x8_to_f32(x_row[c], f0, f1, f2, f3, f4, f5, f6, f7);
+      const uint2 r0v = r0_row[c];
+      uint2 r1v = make_uint2(0u, 0u);
+      uint2 r2v = make_uint2(0u, 0u);
+      if (r1_row) r1v = r1_row[c];
+      if (r2_row) r2v = r2_row[c];
+      const float o0 = f0 + cache_i8_byte_f32(r0v.x, 0) * sc0 +
+                            cache_i8_byte_f32(r1v.x, 0) * sc1 + cache_i8_byte_f32(r2v.x, 0) * sc2;
+      const float o1 = f1 + cache_i8_byte_f32(r0v.x, 8) * sc0 +
+                            cache_i8_byte_f32(r1v.x, 8) * sc1 + cache_i8_byte_f32(r2v.x, 8) * sc2;
+      const float o2 = f2 + cache_i8_byte_f32(r0v.x, 16) * sc0 +
+                            cache_i8_byte_f32(r1v.x, 16) * sc1 + cache_i8_byte_f32(r2v.x, 16) * sc2;
+      const float o3 = f3 + cache_i8_byte_f32(r0v.x, 24) * sc0 +
+                            cache_i8_byte_f32(r1v.x, 24) * sc1 + cache_i8_byte_f32(r2v.x, 24) * sc2;
+      const float o4 = f4 + cache_i8_byte_f32(r0v.y, 0) * sc0 +
+                            cache_i8_byte_f32(r1v.y, 0) * sc1 + cache_i8_byte_f32(r2v.y, 0) * sc2;
+      const float o5 = f5 + cache_i8_byte_f32(r0v.y, 8) * sc0 +
+                            cache_i8_byte_f32(r1v.y, 8) * sc1 + cache_i8_byte_f32(r2v.y, 8) * sc2;
+      const float o6 = f6 + cache_i8_byte_f32(r0v.y, 16) * sc0 +
+                            cache_i8_byte_f32(r1v.y, 16) * sc1 + cache_i8_byte_f32(r2v.y, 16) * sc2;
+      const float o7 = f7 + cache_i8_byte_f32(r0v.y, 24) * sc0 +
+                            cache_i8_byte_f32(r1v.y, 24) * sc1 + cache_i8_byte_f32(r2v.y, 24) * sc2;
+      x_row[c] = make_uint4(pack_bf16x2_rn(o0, o1), pack_bf16x2_rn(o2, o3),
+                            pack_bf16x2_rn(o4, o5), pack_bf16x2_rn(o6, o7));
+    }
+  }
+}
+
 }  // namespace
 
 // =========================================================================
@@ -2284,6 +2787,40 @@ void magi2_a2a_run_async(void* handle, const void* send_ptr, void* recv_ptr, siz
   auto* ctx = static_cast<DualIslandA2A*>(handle);
   ctx->run_async(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                  q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
+}
+
+void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
+  if (q_bytes == 0) return;
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  ctx->run_sync_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                    q_bytes, static_cast<cudaStream_t>(stream));
+}
+
+void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                             void* caller_stream, int slot_id) {
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  ctx->run_async_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                     q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
+}
+
+void magi2_bf16_to_fp8_grp128(const void* In_bf16, void* Out_fp8, void* Scales_f16,
+                              int64_t n_groups, void* stream) {
+  if (n_groups <= 0) return;
+  const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
+  k_sm80_bf16_to_fp8_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(In_bf16), static_cast<uint8_t*>(Out_fp8),
+      static_cast<__half*>(Scales_f16), n_groups);
+  CK_LAUNCH();
+}
+
+void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* Out_bf16,
+                              int64_t n_groups, void* stream) {
+  if (n_groups <= 0) return;
+  const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
+  k_sm80_fp8_to_bf16_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint8_t*>(In_fp8), static_cast<const __half*>(Scales_f16),
+      static_cast<uint16_t*>(Out_bf16), n_groups);
+  CK_LAUNCH();
 }
 
 void magi2_a2a_wait(void* handle, void* caller_stream, int slot_id) {
@@ -2342,6 +2879,51 @@ void magi2_linear_2part_bf16(void* pool_h, const void* X_bf16, const void* W_hi,
         static_cast<float*>(Out_fp32), static_cast<const float*>(Bias_opt), total, N);
     CK_LAUNCH();
   }
+}
+
+void magi2_w4a16_linear_bf16(void* pool_h, const void* X_bf16, const void* Q, const void* SR,
+                             const void* SC, const void* CB, void* X_rot_ws, void* W_bf16_ws,
+                             void* Out_bf16, int M, int N, int K, int rot_size, void* stream) {
+  if (M <= 0 || N <= 0 || K <= 0) return;
+  if (pool_h == nullptr || (K & 15) != 0 || W_bf16_ws == nullptr || Out_bf16 == nullptr) {
+    fprintf(stderr, "[magi2_sm80] magi2_w4a16_linear_bf16: invalid args\n");
+    std::abort();
+  }
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const void* x_ptr = X_bf16;
+  if (rot_size == 256) {
+    if ((K & 255) != 0 || X_rot_ws == nullptr) {
+      fprintf(stderr, "[magi2_sm80] magi2_w4a16_linear_bf16: rot_size=256 needs K%256==0 and X_rot_ws\n");
+      std::abort();
+    }
+    const int64_t total_warps = static_cast<int64_t>(M) * (K >> 8);
+    const int grid = static_cast<int>((total_warps + 7) / 8);
+    k_sm80_fwht256_strided<<<grid, 256, 0, st>>>(
+        static_cast<const uint16_t*>(X_bf16), static_cast<uint16_t*>(X_rot_ws), M, K, K);
+    CK_LAUNCH();
+    x_ptr = X_rot_ws;
+  } else if (rot_size != 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_w4a16_linear_bf16: unsupported rot_size=%d\n", rot_size);
+    std::abort();
+  }
+
+  const int K_half = K >> 1;
+  const int N_groups = K >> 4;
+  const int64_t total_packs = static_cast<int64_t>(N) * (K_half >> 2);
+  const int grid = static_cast<int>((total_packs + 255) / 256);
+  k_sm80_unpack_w4a8_single<<<grid, 256, 0, st>>>(
+      static_cast<const uint8_t*>(Q), static_cast<const uint8_t*>(SR),
+      static_cast<const float*>(SC), static_cast<const float*>(CB),
+      static_cast<uint16_t*>(W_bf16_ws), N, K_half, N_groups);
+  CK_LAUNCH();
+
+  auto* p = static_cast<MoeCublasPool*>(pool_h);
+  CK_CUBLAS(cublasSetStream(p->aux_handle, st));
+  const float alpha = 1.0f, beta = 0.0f;
+  CK_CUBLAS(cublasGemmEx(p->aux_handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         W_bf16_ws, CUDA_R_16BF, K, x_ptr, CUDA_R_16BF, K, &beta,
+                         Out_bf16, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 // --- MoE Unpack / FWHT / Gather / Scatter ---
@@ -2768,6 +3350,57 @@ void magi2_moe_route_exact_1head(void* pool_h, const void* X_sd,
         static_cast<const float*>(Logits_tmp), static_cast<const float*>(Bias),
         static_cast<float*>(Probs), static_cast<int64_t*>(Ids), 1, S, route_scale);
   }
+  CK_LAUNCH();
+}
+
+// --- v0.3 Track C4b: INT8 VRAM Cache & TaylorSeer 2nd-Order Residuals ---
+void magi2_cache_quant_bf16_to_i8(const void* In_bf16, void* Out_i8, void* Scales_f32,
+                                  int rows, int D, void* stream) {
+  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  const int grid = std::min(rows, 65535);
+  k_sm80_cache_quant_bf16_to_i8<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(In_bf16), static_cast<int8_t*>(Out_i8),
+      static_cast<float*>(Scales_f32), rows, D);
+  CK_LAUNCH();
+}
+
+void magi2_cache_rel_l1_i8(const void* Cur_bf16, const void* Prev_i8, const void* Prev_scales,
+                           void* Out_num_den_f64, int r0, int r1, int D, void* stream) {
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  CK_CUDA(cudaMemsetAsync(Out_num_den_f64, 0, 2 * sizeof(double), st));
+  if (r1 <= r0 || D <= 0 || (D & 7) != 0) return;
+  const int grid = std::min(r1 - r0, 512);
+  k_sm80_cache_rel_l1_i8<<<grid, 256, 0, st>>>(
+      static_cast<const uint16_t*>(Cur_bf16), static_cast<const int8_t*>(Prev_i8),
+      static_cast<const float*>(Prev_scales), static_cast<double*>(Out_num_den_f64),
+      r0, r1, D);
+  CK_LAUNCH();
+}
+
+void magi2_cache_sub_to_i8(const void* Res_bf16, const void* H2_i8, const void* H2_scales,
+                           void* Out_r_i8, void* Out_r_scales, int rows, int D, void* stream) {
+  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  const int grid = std::min(rows, 65535);
+  k_sm80_cache_sub_to_i8<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(Res_bf16), static_cast<const int8_t*>(H2_i8),
+      static_cast<const float*>(H2_scales), static_cast<int8_t*>(Out_r_i8),
+      static_cast<float*>(Out_r_scales), rows, D);
+  CK_LAUNCH();
+}
+
+void magi2_cache_taylor_add_i8_inplace(void* X_inout_bf16,
+                                       const void* R0_i8, const void* R0_sc, float w0,
+                                       const void* R1_i8_opt, const void* R1_sc_opt, float w1,
+                                       const void* R2_i8_opt, const void* R2_sc_opt, float w2,
+                                       int rows, int D, void* stream) {
+  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  const int grid = std::min(rows, 65535);
+  k_sm80_cache_taylor_add_i8_inplace<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<uint16_t*>(X_inout_bf16),
+      static_cast<const int8_t*>(R0_i8), static_cast<const float*>(R0_sc), w0,
+      static_cast<const int8_t*>(R1_i8_opt), static_cast<const float*>(R1_sc_opt), w1,
+      static_cast<const int8_t*>(R2_i8_opt), static_cast<const float*>(R2_sc_opt), w2,
+      rows, D);
   CK_LAUNCH();
 }
 
