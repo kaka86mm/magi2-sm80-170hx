@@ -2025,7 +2025,9 @@ class DistributedW4A8Magi2:
         )
         i8_buf = nbytes // 2
         # Full 4-buf INT8 VRAM (h2 + r0 + r1 + r2) vs tight 2-buf INT8 VRAM (h2 + r0 in VRAM, r1/r2 pinned CPU).
-        i8_full_need = (2 if taylor_order == 0 else 4) * i8_buf + int(2.0 * (1024 ** 3)) + sage_reserve
+        # Reserve 3.2 GiB for full 4-buf so 720p (~5.2 GiB free at Step 0 before peak activations) cleanly uses
+        # 2-buf VRAM + pinned CPU history spill without allocator retries, while 540p keeps all 4 buffers in VRAM.
+        i8_full_need = (2 if taylor_order == 0 else 4) * i8_buf + int(3.2 * (1024 ** 3)) + sage_reserve
         i8_min_need = 2 * i8_buf + int(1.8 * (1024 ** 3)) + sage_reserve
         bf16_need = 3 * nbytes + int(3.5 * (1024 ** 3)) + sage_reserve
         i8_tier = 2 if (i8_cap and avail >= i8_full_need) else (1 if (i8_cap and avail >= i8_min_need) else 0)
