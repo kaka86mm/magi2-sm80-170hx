@@ -162,6 +162,19 @@ __device__ __forceinline__ uint32_t pack_s8x4(int8_t a, int8_t b, int8_t c, int8
          (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
+// v0.6 Track F3/F4: Zero-XU IEEE-754 magic-FADD round-to-nearest-even -> signed int8 byte in [-127, 127].
+// Bit-exact with float_to_s8_rn(x) for all finite inputs while executing 100% on GA100's 64-wide FP32 pipe
+// (zero 4-wide XU F2I instructions!). Caller guarantees finite inputs (e.g., codebook * E4M3 LUT).
+__device__ __forceinline__ uint32_t float_to_s8_byte_fadd(float x) {
+  const float c = fminf(fmaxf(x, -127.0f), 127.0f);
+  return __float_as_uint(__fadd_rn(c, 12582912.0f)) & 0xFFu;
+}
+
+__device__ __forceinline__ uint32_t pack_s8x4_fadd(float a, float b, float c, float d) {
+  return float_to_s8_byte_fadd(a) | (float_to_s8_byte_fadd(b) << 8) |
+         (float_to_s8_byte_fadd(c) << 16) | (float_to_s8_byte_fadd(d) << 24);
+}
+
 // Software round-to-nearest-even FP32 -> FP8 E4M3FN (matching torch.float8_e4m3fn & fill_e4m3_lut_host).
 // Saturates +/-Inf and |x| >= 448 to +/-448 (0x7E/0xFE), maps NaN to 0.0 (0x00). Zero spill.
 __device__ __forceinline__ uint8_t float_to_fp8_e4m3_rn(float x) {

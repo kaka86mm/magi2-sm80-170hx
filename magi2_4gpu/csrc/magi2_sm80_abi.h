@@ -45,6 +45,24 @@ void magi2_bf16_to_i8_grp128(const void* In_bf16, void* Out_i8, void* Scales_f16
                              int64_t n_groups, void* stream);
 void magi2_i8_to_bf16_grp128(const void* In_i8, const void* Scales_f16, void* Out_bf16,
                              int64_t n_groups, void* stream);
+// v0.6 Track F1: Modality-aware mixed-precision cross-island DualIslandA2A!
+// Intra-island NV12 P2P stays 100% exact BF16. Cross-island quarters compress ONLY the
+// guaranteed-video contiguous byte span [off[r], off[r] + len[r]) to FP8 E4M3 grp128,
+// keeping prefix [0, off[r]) and suffix [off[r]+len[r], q_bytes) 100% exact BF16
+// (preserving 44.1 kHz audio phase and text precision).
+// off0..off3 and len0..len3 MUST be identical across all 4 ranks (in bytes; each len multiple
+// of 256, each off multiple of 8, off + len <= q_bytes).
+// is_h2s == 0 (S2H): rank r sends using (off[r], len[r]) and receives from rem_k using (off[rem_k], len[rem_k]).
+// is_h2s == 1 (H2S): rank r sends to rem_k using (off[rem_k], len[rem_k]) and receives using (off[r], len[r]).
+// All 4 ranks iterate over global_max_wire so k_a2a_barrier4 never deadlocks.
+void magi2_a2a_run_fp8_mixed(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                             size_t off0, size_t off1, size_t off2, size_t off3,
+                             size_t len0, size_t len1, size_t len2, size_t len3,
+                             int is_h2s, void* stream);
+void magi2_a2a_run_async_fp8_mixed(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                                   size_t off0, size_t off1, size_t off2, size_t off3,
+                                   size_t len0, size_t len1, size_t len2, size_t len3,
+                                   int is_h2s, void* caller_stream, int slot_id);
 
 // =========================================================================
 // 2. Persistent 4-Stream cuBLAS Pool (+ dedicated aux handle for 2-part BF16 linear)
@@ -289,6 +307,42 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
                                           void* Out_h_i8, void* Out_h_scales,
                                           int M, int D_in, int D_exp, int mode, void* stream);
 
+// v0.6 Track F3: Fused On-The-Fly W4A8->INT8 (zero-XU IEEE-754 magic +12582912.0f FADD) MoE Engine!
+// Eliminates magi2_unpack_w4a8_to_i8 completely (0 W_i8 scratch, 1.78x less HBM weight read, bit-exact).
+// - magi2_moe_gate_up_swiglu_fwht_w4_sim64: 1-pass simultaneous Gate+Up sim64 BF16 epilogue + 2D G=8 L2-swizzle
+//   + FWHT-256 -> per-token [M] Out_h_i8 + Out_h_scales. Indexes directly into W_gu_q/sr/sc via E_ids[local_e].
+//   W_gu_q: [lE, 2*D_exp, D_in/2] u8, W_gu_sr: [lE, 2*D_exp, D_in/16] e4m3, W_gu_sc: [lE, 2*D_exp] f32, W_gu_cb: [16] f32.
+void magi2_moe_gate_up_swiglu_fwht_w4_sim64(const void* Head_x_i8, const void* Head_x_scales,
+                                            const void* Tok_idx_i32_opt,
+                                            const void* W_gu_q, const void* W_gu_sr,
+                                            const void* W_gu_sc, const void* W_gu_cb,
+                                            const void* E_ids, const void* Tile_table, int num_tiles,
+                                            void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
+                                            int M, int D_in, int D_exp, void* stream);
+// - magi2_moe_down_scatter_w4_64x256_pertok: BM=64, BN=256, BK=64 (60 KiB SMEM, 2 CTAs/SM, 0 spill)
+//   fused on-the-fly W4A8->INT8 W_down + SMEM-staged coalesced FP32 weighted atomicAdd (or BF16 store when Tok_idx==NULL).
+//   W_dn_q: [lE, D_out, D_exp/2] u8, W_dn_sr: [lE, D_out, D_exp/16] e4m3, W_dn_sc: [lE, D_out] f32, W_dn_cb: [16] f32.
+void magi2_moe_down_scatter_w4_64x256_pertok(const void* H_i8, const void* H_scales,
+                                             const void* W_dn_q, const void* W_dn_sr,
+                                             const void* W_dn_sc, const void* W_dn_cb,
+                                             const void* E_ids, const void* Tile_table, int num_tiles,
+                                             const void* Tok_idx_i32_opt, const void* Wts_f32_opt,
+                                             void* Out_ptr, int64_t dst_row_stride,
+                                             int M, int D_out, int D_exp, void* stream);
+
+// v0.6 Track F4: Native Zero-Spill SM80 W4A8 INT8 Dense Linear (2-CTA/SM BM=128, BN=128, BK=64, 0 spill)!
+// Fuses FWHT-256 activation quantization + on-the-fly magic-FADD W4A8->INT8 weight decode (0 weight HBM round-trip)
+// + 2D G=8 L2-swizzle + fused beta*Out_bf16 accumulation epilogue (eliminates Split-Out temp buffer & y.add_()).
+// X_bf16: [M, K] bf16 (may be NULL when reuse_x_i8 != 0), W_q: [N, K/2] u8, W_sr: [N, K/16] e4m3,
+// W_sc: [N] f32, W_cb: [16] f32, X_i8_ws: [M, K] i8, X_sc_ws: [M] f32, Out_bf16: [M, N] bf16.
+// rot_size: 256 (FWHT-256 + rowwise INT8) or 0 (raw rowwise INT8); reuse_x_i8: 0=quantize X_bf16, 1=reuse X_i8_ws/X_sc_ws.
+// beta: 0.0f writes Out_bf16 = X @ W.T; non-zero accumulates Out_bf16 = X @ W.T + beta * Out_bf16.
+void magi2_w4a8_linear_i8_bf16(const void* X_bf16, const void* W_q, const void* W_sr,
+                               const void* W_sc, const void* W_cb,
+                               void* X_i8_ws, void* X_sc_ws, void* Out_bf16,
+                               int M, int N, int K, int rot_size, int reuse_x_i8,
+                               float beta, void* stream);
+
 // =========================================================================
 // 8. Track B2 & v0.3 Track C1/C4a: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
 //    v0.2: BM=128, BN=128 (HND); v0.3 v4 dense: 2-CTA BM=64, BN=128 (Q-in-regs + magic-FADD);
@@ -319,6 +373,21 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
                                           int out_h_lo, int out_h_tot, float sm_scale,
                                           float sparse_top_p, int sparse_local_radius,
                                           int sparse_protected_tail, void* stream);
+// v0.6 Track F5b: Compact packed-bitmask size in bytes for cross-step sparse block-mask reuse.
+// Layout: [hq, n_qblk, n_kwords] uint32_t where n_qblk = (valid + 127) / 128, n_kwords = ((valid + 63) / 64 + 31) / 32.
+size_t magi2_sage_attn_v4_mask_bytes(int valid, int hq);
+// v0.6 Track F5b: Packed-QKV SageAttention v4 with optional cross-step sparse block-mask save/reuse!
+// mask_mode == 0: normal compute (identical to magi2_sage_attn_from_packed_qkv_d128, ExtMaskBits ignored).
+// mask_mode == 1: compute sparse block mask AND pack into ExtMaskBits (mask_bytes >= magi2_sage_attn_v4_mask_bytes(valid, q_cnt)).
+// mask_mode == 2: skip Q_blk_mean & build_block_mask dot-product/top-p; unpack ExtMaskBits -> Workspace ActiveKIdx/Count.
+// When sparse is false (sparse_top_p <= 0.0f or >= 1.0f), mask_mode is ignored (runs dense).
+void magi2_sage_attn_from_packed_qkv_d128_v2(const void* Recv_qkv, const void* Sinks_f32, void* Out_shd,
+                                             void* Workspace, size_t ws_bytes,
+                                             void* ExtMaskBits, size_t mask_bytes, int mask_mode,
+                                             int valid, int q_cnt, int kv_cnt, int kv_shared_reuse,
+                                             int out_h_lo, int out_h_tot, float sm_scale,
+                                             float sparse_top_p, int sparse_local_radius,
+                                             int sparse_protected_tail, void* stream);
 
 // =========================================================================
 // 9. v0.3 Track C4b: INT8 VRAM First-Block Cache & TaylorSeer 2nd-Order Residual Kernels
