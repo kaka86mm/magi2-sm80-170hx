@@ -49,6 +49,7 @@ def main() -> int:
     # v0.3 feature flags (synchronized to env BEFORE loading DiT)
     ap.add_argument("--sage-sparse", action="store_true", help="Enable native block-sparse Sage-2 v4 (sets MAGI2_SAGE_SPARSE=1)")
     ap.add_argument("--sage-top-p", type=float, default=None, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
+    ap.add_argument("--sage-local-radius", type=int, default=None, help="Block-sparse local block radius (sets MAGI2_SAGE_LOCAL_RADIUS)")
     ap.add_argument("--no-sage-v4", action="store_true", help="Disable 2-CTA Sage-2 v4 (sets MAGI2_SAGE_V4=0)")
     ap.add_argument("--no-moe-v2", action="store_true", help="Disable single-pass fused MoE INT8 v2 (sets MAGI2_MOE_V2=0)")
     ap.add_argument("--no-attn-4chunk", action="store_true", help="Disable 4-chunk attention pipeline (sets MAGI2_ATTN_4CHUNK=0)")
@@ -66,13 +67,17 @@ def main() -> int:
         os.environ["MAGI2_SAGE_SPARSE"] = "1"
     if args.sage_top_p is not None:
         os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
+    if args.sage_local_radius is not None:
+        os.environ["MAGI2_SAGE_LOCAL_RADIUS"] = str(args.sage_local_radius)
     if args.no_sage_v4:
         os.environ["MAGI2_SAGE_V4"] = "0"
     if args.no_moe_v2:
         os.environ["MAGI2_MOE_V2"] = "0"
     if args.no_attn_4chunk:
         os.environ["MAGI2_ATTN_4CHUNK"] = "0"
-    if args.a2a_fp8:
+    if args.a2a_fp8 and os.environ.get("MAGI2_A2A_FP8", "0").strip().lower() in (
+        "0", "", "false", "no", "off"
+    ):
         os.environ["MAGI2_A2A_FP8"] = "1"
     if args.no_w4a16_cpp:
         os.environ["MAGI2_W4A16_CPP"] = "0"
@@ -108,8 +113,16 @@ def main() -> int:
             return default
 
     pipe_a2a = _v02_flag("sm80_pipe_a2a_enabled")
-    moe_int8 = (not args.no_moe_int8) and (bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled"))
-    sage_attn = (not args.flash_attn) and (bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled"))
+    moe_int8 = (
+        (not args.no_moe_int8)
+        and (bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled"))
+        and sm80_ext.sm80_cpp_enabled()
+    )
+    sage_attn = (
+        (not args.flash_attn)
+        and (bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled"))
+        and sm80_ext.sm80_cpp_enabled()
+    )
     vram_cache = _v02_flag("sm80_vram_cache_enabled")
     sage_v4 = _v02_flag("sm80_sage_v4_enabled")
     sage_sparse = _v02_flag("sm80_sage_sparse_enabled")
@@ -258,6 +271,8 @@ def main() -> int:
         ("moe_down_i8_grp256_cpp", "moe_dn_grp256"),
         ("moe_build_batch_plan_gpu_cpp", "moe_gpu_plan"),
         ("sage_attn_from_packed_qkv_d128_cpp", "sage_v4_packed"),
+        ("sage_attn_v4_d128_cpp", "sage_v4_hnd"),
+        ("dual_island_all_to_all_fp8", "a2a_fp8_sync"),
         ("dual_island_all_to_all_async_fp8", "a2a_fp8_enq"),
         ("w4a16_linear_bf16_cpp", "w4a16_cpp"),
     ]:
@@ -299,53 +314,68 @@ def main() -> int:
     finally:
         attn_mod.backend.reset(tok)
 
-    if is_main:
-        pk = torch.cuda.max_memory_allocated(device) / (1024**3)
-        print(f"\n  Profiled Step 2 Wall Time: {step_ms:.1f} ms (valid={seq.valid} tokens, peak_vram={pk:.2f} GiB)", flush=True)
-        print(f"  {'Category':<24} {'Calls':>6} {'Total ms':>10} {'Avg ms':>9} {'% Step':>8}", flush=True)
-        print("  " + "-" * 62, flush=True)
-        rows = []
-        for k, ev_list in events.items():
-            tot = sum(e0.elapsed_time(e1) for e0, e1 in ev_list)
-            rows.append((tot, k, len(ev_list)))
-        for tot, k, cnt in sorted(rows, reverse=True):
-            print(f"  {k:<24} {cnt:>6d} {tot:>10.1f} {tot/cnt:>9.3f} {100.0*tot/step_ms:>7.1f}%", flush=True)
+    parity_ok = True
+    try:
+        if is_main:
+            pk = torch.cuda.max_memory_allocated(device) / (1024**3)
+            print(f"\n  Profiled Step 2 Wall Time: {step_ms:.1f} ms (valid={seq.valid} tokens, peak_vram={pk:.2f} GiB)", flush=True)
+            print(f"  {'Category':<24} {'Calls':>6} {'Total ms':>10} {'Avg ms':>9} {'% Step':>8}", flush=True)
+            print("  " + "-" * 62, flush=True)
+            rows = []
+            for k, ev_list in events.items():
+                tot = sum(e0.elapsed_time(e1) for e0, e1 in ev_list)
+                rows.append((tot, k, len(ev_list)))
+            for tot, k, cnt in sorted(rows, reverse=True):
+                print(f"  {k:<24} {cnt:>6d} {tot:>10.1f} {tot/cnt:>9.3f} {100.0*tot/step_ms:>7.1f}%", flush=True)
 
-        if args.save_out:
-            Path(args.save_out).parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"vv": vv2.float().cpu(), "va": va2.float().cpu(), "step_ms": step_ms}, args.save_out)
-            print(f"\n  Saved parity snapshot -> {args.save_out}", flush=True)
-        parity_ok = True
-        if args.compare_out:
-            ref = torch.load(args.compare_out, map_location="cpu", weights_only=True)
-            for tag, cur, exp in [("v_video", vv2.float().cpu(), ref["vv"]), ("v_audio", va2.float().cpu(), ref["va"])]:
-                diff = (cur - exp).abs()
-                cos = torch.nn.functional.cosine_similarity(cur.flatten(), exp.flatten(), dim=0).item()
-                rel_l2 = (diff.pow(2).sum().sqrt() / exp.pow(2).sum().sqrt().clamp(min=1e-12)).item()
-                print(
-                    f"  PARITY [{tag}]: cosine={cos:.6f} | rel_L2={rel_l2:.6f} | "
-                    f"mean_abs={diff.mean().item():.6f} | max_abs={diff.max().item():.5f}",
-                    flush=True,
-                )
-                if math.isnan(cos) or cos < args.min_cosine:
+            if args.save_out:
+                Path(args.save_out).parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"vv": vv2.float().cpu(), "va": va2.float().cpu(), "step_ms": step_ms}, args.save_out)
+                print(f"\n  Saved parity snapshot -> {args.save_out}", flush=True)
+            if args.compare_out:
+                try:
+                    ref = torch.load(args.compare_out, map_location="cpu", weights_only=True)
+                except Exception as exc:
                     parity_ok = False
                     print(
-                        f"  PARITY GATE FAILED [{tag}]: cosine={cos:.6f} < min_cosine={args.min_cosine:.6f}",
+                        f"  PARITY GATE FAILED: cannot load {args.compare_out}: {type(exc).__name__}: {exc}",
                         flush=True,
                     )
-            print(
-                f"  SPEEDUP vs baseline ({ref['step_ms']:.1f} ms): {ref['step_ms'] / step_ms:.3f}x "
-                f"(saved {ref['step_ms'] - step_ms:.1f} ms/step!)",
-                flush=True,
-            )
+                    ref = None
+                if ref is not None:
+                    for tag, cur, exp in [("v_video", vv2.float().cpu(), ref["vv"]), ("v_audio", va2.float().cpu(), ref["va"])]:
+                        diff = (cur - exp).abs()
+                        cos = torch.nn.functional.cosine_similarity(cur.flatten(), exp.flatten(), dim=0).item()
+                        rel_l2 = (diff.pow(2).sum().sqrt() / exp.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+                        print(
+                            f"  PARITY [{tag}]: cosine={cos:.6f} | rel_L2={rel_l2:.6f} | "
+                            f"mean_abs={diff.mean().item():.6f} | max_abs={diff.max().item():.5f}",
+                            flush=True,
+                        )
+                        if not math.isfinite(cos) or cos < args.min_cosine:
+                            parity_ok = False
+                            print(
+                                f"  PARITY GATE FAILED [{tag}]: cosine={cos:.6f} < min_cosine={args.min_cosine:.6f}",
+                                flush=True,
+                            )
+                    print(
+                        f"  SPEEDUP vs baseline ({ref['step_ms']:.1f} ms): {ref['step_ms'] / step_ms:.3f}x "
+                        f"(saved {ref['step_ms'] - step_ms:.1f} ms/step!)",
+                        flush=True,
+                    )
 
-    gate = torch.tensor([1 if parity_ok else 0], dtype=torch.int32, device=device) if is_main else torch.empty((1,), dtype=torch.int32, device=device)
-    dist.broadcast(gate, src=0)
-    failed = int(gate.item()) == 0
-
-    holder.release()
-    parallel.barrier()
-    dist.destroy_process_group()
+        gate = torch.tensor([1 if parity_ok else 0], dtype=torch.int32, device=device)
+        if dist.is_available() and dist.is_initialized():
+            dist.broadcast(gate, src=0)
+        failed = int(gate.item()) == 0
+    finally:
+        try:
+            holder.release()
+            if dist.is_available() and dist.is_initialized():
+                parallel.barrier()
+        finally:
+            if dist.is_available() and dist.is_initialized():
+                dist.destroy_process_group()
     return 1 if failed else 0
 
 

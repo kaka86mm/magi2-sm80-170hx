@@ -14,3 +14,5 @@ outputs/
 *.wav
 *.pt
 .DS_Store
+*.enhanced.md
+*.log

@@ -51,6 +51,22 @@ namespace {
 
 __constant__ float c_e4m3_lut[256];
 
+static std::atomic<uint32_t> g_sm80_lut_init_mask{0u};
+
+static inline void ensure_sm80_lut_on_dev(int dev) {
+  if (dev >= 0 && dev < 32 &&
+      (g_sm80_lut_init_mask.load(std::memory_order_acquire) & (1u << dev))) {
+    return;
+  }
+  DeviceGuard dg(dev);
+  float h_lut[256];
+  fill_e4m3_lut_host(h_lut);
+  CK_CUDA(cudaMemcpyToSymbol(c_e4m3_lut, h_lut, sizeof(h_lut)));
+  if (dev >= 0 && dev < 32) {
+    g_sm80_lut_init_mask.fetch_or(1u << dev, std::memory_order_release);
+  }
+}
+
 // v0.3 Track C3a: FP8 E4M3 per-128-elem group pack/unpack (defined below, used by DualIslandA2A::run_fp8)
 __global__ void k_sm80_bf16_to_fp8_grp128(const uint16_t* __restrict__ In_bf16,
                                           uint8_t* __restrict__ Out_fp8,
@@ -295,6 +311,7 @@ struct DualIslandA2A {
     rank = r;
     dev = device_id;
     DeviceGuard dg(dev);
+    ensure_sm80_lut_on_dev(dev);
 
     ctrl_name = std::string("/magi2_a2a_ctrl_") + session_id;
     isl_name[0] = std::string("/magi2_a2a_i0_") + session_id;
@@ -683,6 +700,12 @@ struct DualIslandA2A {
       std::abort();
     }
     if (q_bytes == 0) return;
+    if ((q_bytes & 255u) == 0) {
+      const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
+      const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+      ensure_comp_bufs(fp8_bytes + sc_bytes);
+    }
     CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
     run_fp8(send, recv, q_bytes, s_comm);
@@ -701,6 +724,12 @@ struct DualIslandA2A {
     if (q_bytes == 0) {
       CK_CUDA(cudaEventRecord(ev_done[slot], caller_st));
       return;
+    }
+    if ((q_bytes & 255u) == 0) {
+      const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
+      const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+      ensure_comp_bufs(fp8_bytes + sc_bytes);
     }
     CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
@@ -825,8 +854,8 @@ __global__ void __launch_bounds__(256) k_sm80_bf16_to_fp8_grp128(
     }
     const float sc_f = fminf(fmaxf(amax, 1e-12f) / 448.0f, 65504.0f);
     const __half sc_h = __float2half_rn(sc_f);
-    const float sc_eff = fmaxf(__half2float(sc_h), 1e-7f);
-    const float inv_sc = 1.0f / sc_eff;
+    const float sc_dec = __half2float(sc_h);
+    const float inv_sc = (sc_dec > 0.0f) ? (1.0f / sc_dec) : 0.0f;
     const uint32_t p = pack_u8x4(float_to_fp8_e4m3_rn(v0 * inv_sc),
                                  float_to_fp8_e4m3_rn(v1 * inv_sc),
                                  float_to_fp8_e4m3_rn(v2 * inv_sc),
@@ -870,12 +899,12 @@ __global__ void __launch_bounds__(256, 2) k_sm80_unpack_w4a8_single(
   __syncthreads();
 
   const int packs_per_row = K_half >> 2;
-  const int total_packs = N * packs_per_row;
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t total_packs = static_cast<int64_t>(N) * packs_per_row;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= total_packs) return;
 
-  const int row = tid / packs_per_row;
-  const int pk = tid - row * packs_per_row;
+  const int64_t row = tid / packs_per_row;
+  const int pk = static_cast<int>(tid - row * packs_per_row);
   const int64_t src_row = row;
   const int64_t dst_row = row;
 
@@ -946,13 +975,13 @@ __global__ void __launch_bounds__(256, 4) k_sm80_fwht256_strided(
     const uint16_t* __restrict__ In,
     uint16_t* __restrict__ Out,
     int M, int D, int64_t in_row_stride) {
-  const int warp_global = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int64_t warp_global = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
   const int num_groups = D >> 8;
-  const int total_warps = M * num_groups;
+  const int64_t total_warps = static_cast<int64_t>(M) * num_groups;
   if (warp_global >= total_warps) return;
 
-  const int row = warp_global / num_groups;
-  const int g = warp_global - row * num_groups;
+  const int64_t row = warp_global / num_groups;
+  const int g = static_cast<int>(warp_global - row * num_groups);
   const int lane = threadIdx.x & 31;
   const int col0 = (g << 8) + (lane << 3);
 
@@ -982,14 +1011,18 @@ struct MoeCublasPool {
   static constexpr int kStreams = 4;
   static constexpr size_t kWsPerStream = 4u << 20;   // 4 MiB/stream = 16 MiB total
   static constexpr size_t kAuxWsBytes = 2u << 20;    // 2 MiB dedicated aux workspace (aux_s linear_g)
-  static constexpr size_t kW4a16WsBytes = 32u << 20; // 32 MiB dedicated workspace (main_s dense W4A16)
+  static constexpr size_t kW4a16WsPerSlot = 16u << 20;  // 16 MiB/slot x 2 slots = 32 MiB total
+  static constexpr size_t kW4a16WsBytes = 2u * kW4a16WsPerSlot;
   int dev = 0;
   cudaStream_t st[kStreams]{};
   cublasHandle_t handle[kStreams]{};
   cublasHandle_t aux_handle = nullptr;
-  cublasHandle_t w4a16_handle = nullptr;
+  cublasHandle_t w4a16_handle[2]{};
   uint8_t* aux_ws = nullptr;
   uint8_t* w4a16_ws = nullptr;
+  cudaStream_t w4a16_last_st[2]{};
+  cudaEvent_t w4a16_ev[2]{};
+  bool w4a16_used[2]{};
   cudaEvent_t ev_start = nullptr;
   cudaEvent_t ev_done[kStreams]{};
   uint8_t* workspace = nullptr;
@@ -1011,8 +1044,15 @@ struct MoeCublasPool {
     }
     CK_CUBLAS(cublasCreate(&aux_handle));
     CK_CUBLAS(cublasSetWorkspace(aux_handle, aux_ws, kAuxWsBytes));
-    CK_CUBLAS(cublasCreate(&w4a16_handle));
-    CK_CUBLAS(cublasSetWorkspace(w4a16_handle, w4a16_ws, kW4a16WsBytes));
+    for (int i = 0; i < 2; ++i) {
+      CK_CUBLAS(cublasCreate(&w4a16_handle[i]));
+      CK_CUBLAS(cublasSetWorkspace(w4a16_handle[i],
+                                   w4a16_ws + static_cast<size_t>(i) * kW4a16WsPerSlot,
+                                   kW4a16WsPerSlot));
+      CK_CUDA(cudaEventCreateWithFlags(&w4a16_ev[i], cudaEventDisableTiming));
+      w4a16_last_st[i] = nullptr;
+      w4a16_used[i] = false;
+    }
   }
 
   void run_grouped(const uint16_t* X, const uint16_t* W, uint16_t* Y,
@@ -1079,6 +1119,24 @@ struct MoeCublasPool {
     }
   }
 
+  int pick_w4a16_slot(cudaStream_t st) {
+    if (w4a16_used[0] && w4a16_last_st[0] == st) return 0;
+    if (w4a16_used[1] && w4a16_last_st[1] == st) return 1;
+    if (!w4a16_used[0]) {
+      w4a16_used[0] = true;
+      w4a16_last_st[0] = st;
+      return 0;
+    }
+    if (!w4a16_used[1]) {
+      w4a16_used[1] = true;
+      w4a16_last_st[1] = st;
+      return 1;
+    }
+    CK_CUDA(cudaStreamWaitEvent(st, w4a16_ev[0], 0));
+    w4a16_last_st[0] = st;
+    return 0;
+  }
+
   void destroy() {
     DeviceGuard dg(dev);
     CK_CUDA(cudaDeviceSynchronize());
@@ -1089,7 +1147,10 @@ struct MoeCublasPool {
     }
     if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
     if (aux_handle) { cublasDestroy(aux_handle); aux_handle = nullptr; }
-    if (w4a16_handle) { cublasDestroy(w4a16_handle); w4a16_handle = nullptr; }
+    for (int i = 0; i < 2; ++i) {
+      if (w4a16_handle[i]) { cublasDestroy(w4a16_handle[i]); w4a16_handle[i] = nullptr; }
+      if (w4a16_ev[i]) { cudaEventDestroy(w4a16_ev[i]); w4a16_ev[i] = nullptr; }
+    }
     if (aux_ws) { cudaFree(aux_ws); aux_ws = nullptr; }
     if (w4a16_ws) { cudaFree(w4a16_ws); w4a16_ws = nullptr; }
     if (workspace) { cudaFree(workspace); workspace = nullptr; }
@@ -2726,9 +2787,9 @@ __global__ void __launch_bounds__(256) k_sm80_cache_taylor_add_i8_inplace(
     const float sc2 = (R2_i8_opt && R2_sc_opt) ? (__ldg(R2_sc_opt + row) * w2) : 0.0f;
     uint4* x_row = reinterpret_cast<uint4*>(X_inout_bf16 + static_cast<int64_t>(row) * D);
     const uint2* r0_row = reinterpret_cast<const uint2*>(R0_i8 + static_cast<int64_t>(row) * D);
-    const uint2* r1_row = R1_i8_opt
+    const uint2* r1_row = (R1_i8_opt && R1_sc_opt)
         ? reinterpret_cast<const uint2*>(R1_i8_opt + static_cast<int64_t>(row) * D) : nullptr;
-    const uint2* r2_row = R2_i8_opt
+    const uint2* r2_row = (R2_i8_opt && R2_sc_opt)
         ? reinterpret_cast<const uint2*>(R2_i8_opt + static_cast<int64_t>(row) * D) : nullptr;
     for (int c = tid; c < packs; c += 256) {
       float f0, f1, f2, f3, f4, f5, f6, f7;
@@ -2769,10 +2830,7 @@ __global__ void __launch_bounds__(256) k_sm80_cache_taylor_add_i8_inplace(
 extern "C" {
 
 void magi2_sm80_init_lut(int device_id) {
-  DeviceGuard dg(device_id);
-  float h_lut[256];
-  fill_e4m3_lut_host(h_lut);
-  CK_CUDA(cudaMemcpyToSymbol(c_e4m3_lut, h_lut, sizeof(h_lut)));
+  ensure_sm80_lut_on_dev(device_id);
   magi2_moe_int8_init_lut(device_id);
 }
 
@@ -2804,6 +2862,7 @@ void magi2_a2a_run_async(void* handle, const void* send_ptr, void* recv_ptr, siz
 void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
   if (q_bytes == 0) return;
   auto* ctx = static_cast<DualIslandA2A*>(handle);
+  ensure_sm80_lut_on_dev(ctx->dev);
   ctx->run_sync_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                     q_bytes, static_cast<cudaStream_t>(stream));
 }
@@ -2811,6 +2870,7 @@ void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_
 void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
                              void* caller_stream, int slot_id) {
   auto* ctx = static_cast<DualIslandA2A*>(handle);
+  ensure_sm80_lut_on_dev(ctx->dev);
   ctx->run_async_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                      q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
 }
@@ -2828,6 +2888,9 @@ void magi2_bf16_to_fp8_grp128(const void* In_bf16, void* Out_fp8, void* Scales_f
 void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* Out_bf16,
                               int64_t n_groups, void* stream) {
   if (n_groups <= 0) return;
+  int dev = 0;
+  CK_CUDA(cudaGetDevice(&dev));
+  ensure_sm80_lut_on_dev(dev);
   const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
   k_sm80_fp8_to_bf16_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(In_fp8), static_cast<const __half*>(Scales_f16),
@@ -2905,7 +2968,7 @@ void magi2_w4a16_linear_bf16(void* pool_h, const void* X_bf16, const void* Q, co
   const void* x_ptr = X_bf16;
   if (rot_size == 256) {
     if ((K & 255) != 0 || X_rot_ws == nullptr) {
-      fprintf(stderr, "[magi2_sm80] magi2_w4a16_linear_bf16: rot_size=256 needs K%256==0 and X_rot_ws\n");
+      fprintf(stderr, "[magi2_sm80] magi2_w4a16_linear_bf16: rot_size=256 needs K%%256==0 and X_rot_ws\n");
       std::abort();
     }
     const int64_t total_warps = static_cast<int64_t>(M) * (K >> 8);
@@ -2930,12 +2993,14 @@ void magi2_w4a16_linear_bf16(void* pool_h, const void* X_bf16, const void* Q, co
   CK_LAUNCH();
 
   auto* p = static_cast<MoeCublasPool*>(pool_h);
-  CK_CUBLAS(cublasSetStream(p->w4a16_handle, st));
+  const int slot = p->pick_w4a16_slot(st);
+  CK_CUBLAS(cublasSetStream(p->w4a16_handle[slot], st));
   const float alpha = 1.0f, beta = 0.0f;
-  CK_CUBLAS(cublasGemmEx(p->w4a16_handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+  CK_CUBLAS(cublasGemmEx(p->w4a16_handle[slot], CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                          W_bf16_ws, CUDA_R_16BF, K, x_ptr, CUDA_R_16BF, K, &beta,
                          Out_bf16, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  CK_CUDA(cudaEventRecord(p->w4a16_ev[slot], st));
 }
 
 // --- MoE Unpack / FWHT / Gather / Scatter ---
@@ -3368,7 +3433,11 @@ void magi2_moe_route_exact_1head(void* pool_h, const void* X_sd,
 // --- v0.3 Track C4b: INT8 VRAM Cache & TaylorSeer 2nd-Order Residuals ---
 void magi2_cache_quant_bf16_to_i8(const void* In_bf16, void* Out_i8, void* Scales_f32,
                                   int rows, int D, void* stream) {
-  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  if (rows <= 0) return;
+  if (D <= 0 || (D & 7) != 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_cache_quant_bf16_to_i8: invalid D=%d (need >0, %%8==0)\n", D);
+    std::abort();
+  }
   const int grid = std::min(rows, 65535);
   k_sm80_cache_quant_bf16_to_i8<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(In_bf16), static_cast<int8_t*>(Out_i8),
@@ -3378,9 +3447,17 @@ void magi2_cache_quant_bf16_to_i8(const void* In_bf16, void* Out_i8, void* Scale
 
 void magi2_cache_rel_l1_i8(const void* Cur_bf16, const void* Prev_i8, const void* Prev_scales,
                            void* Out_num_den_f64, int r0, int r1, int D, void* stream) {
+  if (r0 < 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_cache_rel_l1_i8: invalid r0=%d\n", r0);
+    std::abort();
+  }
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   CK_CUDA(cudaMemsetAsync(Out_num_den_f64, 0, 2 * sizeof(double), st));
-  if (r1 <= r0 || D <= 0 || (D & 7) != 0) return;
+  if (r1 <= r0) return;
+  if (D <= 0 || (D & 7) != 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_cache_rel_l1_i8: invalid D=%d (need >0, %%8==0)\n", D);
+    std::abort();
+  }
   const int grid = std::min(r1 - r0, 512);
   k_sm80_cache_rel_l1_i8<<<grid, 256, 0, st>>>(
       static_cast<const uint16_t*>(Cur_bf16), static_cast<const int8_t*>(Prev_i8),
@@ -3391,7 +3468,11 @@ void magi2_cache_rel_l1_i8(const void* Cur_bf16, const void* Prev_i8, const void
 
 void magi2_cache_sub_to_i8(const void* Res_bf16, const void* H2_i8, const void* H2_scales,
                            void* Out_r_i8, void* Out_r_scales, int rows, int D, void* stream) {
-  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  if (rows <= 0) return;
+  if (D <= 0 || (D & 7) != 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_cache_sub_to_i8: invalid D=%d (need >0, %%8==0)\n", D);
+    std::abort();
+  }
   const int grid = std::min(rows, 65535);
   k_sm80_cache_sub_to_i8<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(Res_bf16), static_cast<const int8_t*>(H2_i8),
@@ -3405,7 +3486,11 @@ void magi2_cache_taylor_add_i8_inplace(void* X_inout_bf16,
                                        const void* R1_i8_opt, const void* R1_sc_opt, float w1,
                                        const void* R2_i8_opt, const void* R2_sc_opt, float w2,
                                        int rows, int D, void* stream) {
-  if (rows <= 0 || D <= 0 || (D & 7) != 0) return;
+  if (rows <= 0) return;
+  if (D <= 0 || (D & 7) != 0) {
+    fprintf(stderr, "[magi2_sm80] magi2_cache_taylor_add_i8_inplace: invalid D=%d (need >0, %%8==0)\n", D);
+    std::abort();
+  }
   const int grid = std::min(rows, 65535);
   k_sm80_cache_taylor_add_i8_inplace<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<uint16_t*>(X_inout_bf16),

@@ -14,6 +14,7 @@
 #include "magi2_sm80_abi.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -731,7 +732,8 @@ __global__ void __launch_bounds__(256, 1) k_sm80_sage2_flash_attn_d128(
 }
 
 // =========================================================================
-// 6. v0.3 v4: 2-CTA BN=64 Sage-2 + Unified Strided Quant + Native Block-Sparse
+// 6. v0.3 v4: Dense 2-CTA BM=64, BN=128 / Sparse 3-CTA BM=64, BN=64 Sage-2
+//    + Unified Strided Quant + Native Block-Sparse
 // =========================================================================
 constexpr float kLog2_254 = 7.9940f;        // 2^7.9940 = 254.9376 (< 255)
 constexpr float kInvP254 = 1.0f / 254.9376f;
@@ -1091,7 +1093,8 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
   __shared__ float s_qm[128];
   __shared__ float s_sc[4096];
   __shared__ uint8_t s_keep[4096];
-  __shared__ float s_wred[8];
+  __shared__ float s_wred0[8];
+  __shared__ float s_wred1[8];
   __shared__ int s_cnt[1];
 
   const int q_blk = blockIdx.x;
@@ -1138,26 +1141,25 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
     lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
     lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, off));
   }
-  if (lane == 0) s_wred[warp] = lmax;
-  __syncthreads();
-  if (tid == 0) {
-    float m = s_wred[0];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) m = fmaxf(m, s_wred[w]);
-    s_wred[0] = m;
+  if (lane == 0) {
+    s_wred0[warp] = lmax;
+    s_wred1[warp] = lmin;
   }
   __syncthreads();
-  const float max_sc = s_wred[0];
-  if (lane == 0) s_wred[warp] = lmin;
-  __syncthreads();
   if (tid == 0) {
-    float m = s_wred[0];
+    float mx = s_wred0[0];
+    float mn = s_wred1[0];
 #pragma unroll
-    for (int w = 1; w < 8; ++w) m = fminf(m, s_wred[w]);
-    s_wred[0] = m;
+    for (int w = 1; w < 8; ++w) {
+      mx = fmaxf(mx, s_wred0[w]);
+      mn = fminf(mn, s_wred1[w]);
+    }
+    s_wred0[0] = mx;
+    s_wred1[0] = mn;
   }
   __syncthreads();
-  const float min_sc = (s_wred[0] - max_sc) * kLog2e;
+  const float max_sc = s_wred0[0];
+  const float min_sc = (s_wred1[0] - max_sc) * kLog2e;
   for (int kb = tid; kb < n_kblk; kb += 256) s_sc[kb] = (s_sc[kb] - max_sc) * kLog2e;
   __syncthreads();
 
@@ -1184,29 +1186,29 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
     tw += __shfl_xor_sync(0xffffffffu, tw, off);
     mw += __shfl_xor_sync(0xffffffffu, mw, off);
   }
-  if (lane == 0) s_wred[warp] = tw;
-  __syncthreads();
-  if (tid == 0) {
-    float s = s_wred[0];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) s += s_wred[w];
-    s_wred[0] = s;
+  if (lane == 0) {
+    s_wred0[warp] = tw;
+    s_wred1[warp] = mw;
   }
   __syncthreads();
-  const float total_w = s_wred[0];
-  if (lane == 0) s_wred[warp] = mw;
-  __syncthreads();
   if (tid == 0) {
-    float s = s_wred[0];
+    float st0 = s_wred0[0];
+    float sm0 = s_wred1[0];
 #pragma unroll
-    for (int w = 1; w < 8; ++w) s += s_wred[w];
-    s_wred[0] = s;
+    for (int w = 1; w < 8; ++w) {
+      st0 += s_wred0[w];
+      sm0 += s_wred1[w];
+    }
+    s_wred0[0] = st0;
+    s_wred1[0] = sm0;
   }
   __syncthreads();
-  const float mand_w = s_wred[0];
+  const float total_w = s_wred0[0];
+  const float mand_w = s_wred1[0];
+  __syncthreads();
 
   if (mand_w < sparse_top_p * total_w) {
-    float lo = min_sc, hi = 0.0f;
+    float lo = fmaxf(min_sc, -126.0f), hi = 0.0f;
 #pragma unroll 1
     for (int it = 0; it < 12; ++it) {
       const float mid = 0.5f * (lo + hi);
@@ -1216,16 +1218,18 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
       }
 #pragma unroll
       for (int off = 16; off >= 1; off >>= 1) kw += __shfl_xor_sync(0xffffffffu, kw, off);
-      if (lane == 0) s_wred[warp] = kw;
+      float* wred = (it & 1) ? s_wred1 : s_wred0;
+      if (lane == 0) wred[warp] = kw;
       __syncthreads();
       if (tid == 0) {
-        float s = s_wred[0];
+        float s = wred[0];
 #pragma unroll
-        for (int w = 1; w < 8; ++w) s += s_wred[w];
-        s_wred[0] = s;
+        for (int w = 1; w < 8; ++w) s += wred[w];
+        wred[0] = s;
       }
       __syncthreads();
-      if (s_wred[0] >= sparse_top_p * total_w) lo = mid;
+      const float cur_kw = wred[0];
+      if (cur_kw >= sparse_top_p * total_w) lo = mid;
       else hi = mid;
     }
     for (int kb = tid; kb < n_kblk; kb += 256) {
@@ -1246,7 +1250,7 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
   }
 }
 
-// ---- 2-CTA BN=64 Sage-2 core: 64 KiB dynamic SMEM, <=128 regs, 0 spill ----
+// ---- Sparse 3-CTA BM=64, BN=64 Sage-2 core helpers: <=128 regs, 0 spill ----
 // Magic IEEE-754 float-to-uint8 round-to-nearest-even for a,b,c,d in [0.0f, 254.0f]:
 // Uses 16-wide FP32 FADD instead of 4-wide XU F2I (cvt.rni.u32.f32)!
 __device__ __forceinline__ uint32_t pack_u255_u8x4_magic(float a, float b, float c, float d) {
@@ -2076,7 +2080,7 @@ void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hn
   CK_CUDA(cudaGetLastError());
 }
 
-// Shared v4 tail: Q quant (+ optional block mask) + 2-CTA BN=64 flash attention.
+// Shared v4 tail: Q quant (+ optional block mask) + dense 2-CTA BM=64, BN=128 / sparse 3-CTA BM=64, BN=64 flash attention.
 static void sage_v4_run_q_and_flash(
     const uint16_t* Q_base, const float* K_mean, const float* Sinks_f32,
     const int8_t* K_i8, const float* K_scale, const int8_t* V_i8_t,
@@ -2146,6 +2150,10 @@ void magi2_sage_attn_v4_d128(const void* Q_hnd, const void* K_hnd, const void* V
             "[magi2_sage_attn_v4] invalid config: hq=%d hkv=%d out_h_lo=%d out_h_tot=%d ws_aligned=%d\n",
             hq, hkv, out_h_lo, out_h_tot,
             static_cast<int>((reinterpret_cast<uintptr_t>(Workspace) & 15u) == 0));
+    std::abort();
+  }
+  if (!std::isfinite(sm_scale) || sm_scale < 0.0f) {
+    fprintf(stderr, "[magi2_sage_attn_v4] invalid sm_scale=%g\n", static_cast<double>(sm_scale));
     std::abort();
   }
   const bool sparse = (sparse_top_p > 0.0f && sparse_top_p < 1.0f);
@@ -2240,6 +2248,11 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
       std::abort();
     }
     hkv_eff = 1;
+  }
+  if (!std::isfinite(sm_scale) || sm_scale < 0.0f) {
+    fprintf(stderr, "[magi2_sage_attn_from_packed_qkv] invalid sm_scale=%g\n",
+            static_cast<double>(sm_scale));
+    std::abort();
   }
   const int stride_h = q_cnt + 2 * kv_cnt;
   const bool sparse = (sparse_top_p > 0.0f && sparse_top_p < 1.0f);

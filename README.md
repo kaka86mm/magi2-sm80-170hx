@@ -14,8 +14,8 @@
 </p>
 
 <p align="center">
-  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>70/70 compiled kernels · 62 C ABI exports · 26/26 Tier-1 tests</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Async Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
-  <b>v0.3.0</b> pushes <b>540p 16-step denoise</b> from <code>141.7 s</code> → <code>97.6 s</code> (v0.1) → <code>79.7 s</code> (v0.2) → <b><code>74.1 s</code> Tier-1 Default</b> (<code>1.91×</code>, <code>4.39 s/st</code>, <code>SSIM 0.9540 / 30.6 dB / Audio 0.9984</code>) / <b><code>69.1 s</code> Tier-2 Block-Sparse</b> (<b><code>2.05×</code></b>, <code>4.07 s/st</code>), and slashes <b>720p I2V 16-step denoise</b> from <code>335.0 s</code> → <code>216.1 s</code> (v0.1) → <code>184.2 s</code> (v0.2) → <b><code>126.6 s</code> Tier-2 (<code>--sage-sparse 0.92 --cache-mode Taylor</code>)</b> (<b><code>2.65×</code> vs baseline</b>, <code>9.4 s</code> full / <b><code>0.78 s</code> Taylor HIT</b>, <code>SSIM 0.9213 / Audio 0.9928</code>) + <b><code>11.3 s</code> 4-GPU spatial-strip Stage 4 VAE decode</b>.
+  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>70/70 compiled kernels · 62 C ABI exports · 29/29 Tier-1 tests</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Async Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  <b>v0.3.0</b> pushes <b>540p 16-step denoise</b> from <code>141.7 s</code> → <code>97.6 s</code> (v0.1) → <code>79.7 s</code> (v0.2) → <b><code>74.1 s</code> Tier-1 Default</b> (<code>1.91×</code>, <code>4.39 s/st</code>, <code>SSIM 0.9540 / 30.6 dB / Audio 0.9984</code>) / <b><code>69.1 s</code> Tier-2 Block-Sparse</b> (<b><code>2.05×</code></b>, <code>4.07 s/st</code>), and slashes <b>720p I2V 16-step denoise</b> from <code>335.0 s</code> → <code>216.1 s</code> (v0.1) → <code>184.2 s</code> (v0.2) → <b><code>126.6 s</code> Tier-2 (<code>--sage-sparse --sage-top-p 0.92 --cache-mode Taylor</code>)</b> (<b><code>2.65×</code> vs baseline</b>, <code>9.4 s</code> full / <b><code>0.78 s</code> Taylor HIT</b>, <code>SSIM 0.9179 vs Flash H8 (0.9213 vs v0.2) / Audio 0.9928</code>) + <b><code>11.3–11.6 s</code> 4-GPU spatial-strip Stage 4 VAE decode (<code>11.3 s</code> Tier-1 / <code>11.6 s</code> Tier-2)</b>.
 </p>
 
 ---
@@ -24,10 +24,10 @@
 
 ### v0.3.0: 2-CTA Sage-2 v4, 4-Chunk Attention Pipeline, Native Block-Sparse, Taylor INT8 VRAM Cache, 4-GPU Strip Decode & Serve Daemon
 
-- **3-TU Zero-Spill SM80 C++ Engine (`70/70` compiled SM80 entry kernels · `62` C ABI exports · `26/26` Tier-1 tests · `0 B` stack/spill/lmem)**:
+- **3-TU Zero-Spill SM80 C++ Engine (`70/70` compiled SM80 entry kernels · `62` C ABI exports · `29/29` Tier-1 tests · `0 B` stack/spill/lmem)**:
   - All new v0.3 kernels pass `build_sm80_ext.sh`'s hard zero-spill/zero-lmem gate on `nvcc 12.4` for `sm_80`.
 - **Track C1 — 2-CTA High-Occupancy `u8×s8` SageAttention-2 v4 + Zero-Copy Packed-QKV + 4-Chunk Attention Pipeline (default ON, `-455 ms/step` at 540p, `-1.14 s/step` at 720p)**:
-  - `k_sm80_sage2_flash_attn_bn128_2cta_d128` (`BM=64×BN=128`, 128 threads, `2 CTAs/SM`, `64 KiB` SMEM, `255` regs, `0 B` spill) holds `Q` permanently in registers, replaces 64 XU-bound `cvt.rni.u32.f32` (`F2I`) instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe), and software-pipelines `EX2` / `PV mma_u8s8` / `I2F` overlap → **`234.4 TOPS` at 720p (`62.9 ms`), `228.6 TOPS` at 540p (`18.74 ms`, `1.33×` over v0.2)**!
+  - `k_sm80_sage2_flash_attn_bn128_2cta_d128` (`BM=64×BN=128`, 128 threads, `2 CTAs/SM`, `64 KiB` SMEM, `255` regs, `0 B` spill) holds `Q` permanently in registers, replaces 64 XU-bound `cvt.rni.u32.f32` (`F2I`) instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe), and software-pipelines `EX2` / `PV mma_u8s8` / `I2F` overlap → **`234.4 TOPS` at 720p-class (`60K tok`, `62.9 ms`, `1.33×`), `228.6 TOPS` at 540p (`18.74 ms`, `1.17×` over v0.2)**!
   - Splits attention into **4 chunks** (`4 Q` heads per chunk) with KV-first `kv_shared_reuse` workspace invariance (quantizing K/V once per GQA 8:1 group instead of 4×), cutting exposed `a2a_wait` from `740 → 591 ms/step` (`-149 ms/step`).
   - **Higher Fidelity Than v0.2**: Default v0.3 Tier-1 beats v0.2 `4D` in both speed and accuracy vs exact `Flash H8` (**540p `SSIM 0.9540 / PSNR 30.64 dB / Audio SpecCos 0.9984 / WavCos 0.9966`**, **720p `SSIM 0.9671 / PSNR 32.35 dB / Audio SpecCos 0.9958`**).
 - **Track C3 — Zero-Copy C++ W4A16 Dense Linear (default ON) & Optional H2S-Only FP8 A2A (`--a2a-fp8`)**:
@@ -37,11 +37,11 @@
   - GPU block-mean pooling + top-p cumulative mass mask (`--sage-top-p 0.92`, `--sage-local-radius 16`, protected audio/text tail) feeding a 3-CTA `BN=64` sparse flash kernel (`168` regs, `0 B` spill, **`3.78×`** in 16K microbench).
   - Keeps leading dense layers (`layer 0–1`) dense to preserve global layout/audio sync and eliminate First-Block Cache `h2` jitter → **`4,027.0 ms/step` at 540p (`1.207×` vs v0.2)** and **`9.4 s/step` at 720p (`1.33×` vs v0.2, `1.56×` vs v0.1 Flash)**.
 - **Track C4b — INT8 VRAM First-Block Cache + 2nd-Order TaylorSeer (`--cache-mode Taylor` / `TaylorTurbo`)**:
-  - Halves cache footprint (`389 MiB/buf` at 720p) with single-pass GPU `k_sm80_cache_rel_l1_i8` (`<1 ms`) and fused 2nd-order Newton-difference residual forecast `k_sm80_cache_taylor_add_i8_inplace` (`cos = 0.999999`).
-  - On tight 720p VRAM headroom, automatically keeps `h2 + r0` on GPU (`778 MiB`) and spills older `r1/r2` history to pinned CPU RAM (staged only on HITs) → **4 TaylorSeer HITs at 720p (`0.78–0.92 s/step`)**, dropping 720p I2V denoise to **`126.6 s` (`2.65×` vs baseline, `SSIM 0.9213` vs v0.2 Sage, `Audio SpecCos 0.9928`)**!
+  - Halves cache footprint (`371 MiB/buf` at 720p) with single-pass GPU `k_sm80_cache_rel_l1_i8` (`<1 ms`) and fused 2nd-order Newton-difference residual forecast `k_sm80_cache_taylor_add_i8_inplace` (`cos = 0.999999`).
+  - On tight 720p VRAM headroom, automatically keeps `h2 + r0` on GPU (`743 MiB`) and spills older `r1/r2` history to pinned CPU RAM (staged only on HITs) → **4 TaylorSeer HITs at 720p (`0.78–0.92 s/step`)**, dropping 720p I2V denoise to **`126.6 s` (`2.65×` vs baseline, `SSIM 0.9179` vs Flash H8 / `0.9213` vs v0.2 Sage, `Audio SpecCos 0.9928`)**!
 - **Track C4c — 4-GPU Spatial-Strip Stage 4 VAE Decode & `--serve-queue` Persistent Daemon**:
   - Automatically splits single-clip 720p (`>= 40K` tokens, or `--parallel-single-decode` for 540p) into 4 overlapping horizontal strips decoded across all 4 GPUs in parallel and blended with partition-of-unity vertical feathering (**`11.3–11.6 s` at 720p**, **`~2.8×` vs 1-GPU decode**, zero visible seam artifacts).
-  - `--serve-queue <dir>` keeps `30/36` MoE layers VRAM-resident (`61.82 GiB/GPU`), encodes incoming `pending/*.json` requests on Rank 0 with W4A8 Qwen3.5-27B (`peak_vram = 67.00 GiB`), denoises & tiled-decodes into `out/`, moves completed jobs to `done/`, and exits cleanly to `0 MiB` on `STOP` or `SIGTERM`.
+  - `--serve-queue <dir>` keeps `30/36` MoE layers VRAM-resident (`61.82 GiB/GPU` total resident DiT: `51.15 GiB` for 30/36 MoE + `10.56 GiB` non-MoE), encodes incoming `pending/*.json` requests on Rank 0 with W4A8 Qwen3.5-27B (`peak_vram = 67.00 GiB`), denoises & tiled-decodes into `out/`, moves completed jobs to `done/`, and exits cleanly to `0 MiB` on `STOP` or `SIGTERM`.
 
 ### v0.2.0 & v0.1.0 Foundation (All Preserved in v0.3.0)
 
@@ -80,6 +80,8 @@
 | **540p T2V** (`896×512`, `Off`) | `141.7 s` (`8.40 s/st`) | `97.6 s` | `79.7 s` (`4.80 s/st`) | **`74.1 s`** (`4.39 s/st`) | **`69.1 s`** (`4.07 s/st`) | **`1.91×` / `2.05×`** | **T1**: SSIM `0.9540` · `30.6 dB` · Aud `0.9984`<br/>**T2**: SSIM `0.8950` · `27.1 dB` · Aud `0.9980` |
 | **720p I2V** (`1280×720`, `63.3K tok`) | `335.0 s` (`22.5 s` / `4.35 s` HIT) | `216.1 s` (`14.7 s` / `1.22 s`) | `184.2 s` (`12.5 s` / `1.17 s`) | **`11.34 s/st`** (`186.4 s` 0-HIT) | **`126.6 s`** (`9.4 s` / **`0.78 s` HIT**) | **`2.65×`** (`-208.4 s`) | **T1**: SSIM `0.9671` · `32.3 dB` · Aud `0.9958`<br/>**T2 (4 HITs)**: SSIM `0.9179` (`0.9213` vs v0.2) · Aud `0.9928` |
 | **720p Stage 4 VAE Decode** | `~32 s` (1 GPU) | `~32 s` | `~32 s` | **`11.3 s`** (4-GPU Strip) | **`11.6 s`** (4-GPU Strip) | **`~2.8×`** | Zero horizontal seam artifacts |
+
+> **Cache-mode & profiling transparency**: 720p Tier-1 (`11.34 s/st` vs v0.2 `12.5 s/st`) had `0` cache hits under strict `--cache-mode Fast` (`thr=0.065`: `v_delta=0.0805–0.0948`, vs v0.2's 2 HITs), resulting in `186.4 s` total; `--cache-mode Taylor` (`thr=0.095`) unlocks 4 TaylorSeer HITs (`126.6 s`). 540p Tier-2 (`69.1 s`, `4.07 s/st` E2E vs `4.03 s/st` profiled ABBA Step 2) ran with `--cache-mode Taylor` (`0` HITs on 540p).
 
 ### 2. Standalone 4-GPU `DualIslandA2A` vs NCCL `all_to_all_single` (`torch.equal == True`)
 
@@ -121,7 +123,7 @@ bash build_sm80_ext.sh
 # Fails automatically if ANY kernel reports >0 bytes stack frame, spill, or lmem!
 ```
 
-### 3. Verify Tier-1 Kernels (Single GPU, 26/26 Tests)
+### 3. Verify Tier-1 Kernels (Single GPU, 29/29 Tests)
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
 ```
@@ -139,7 +141,7 @@ bash magi2_4gpu/run_4gpu.sh \
   --cache-mode Off --output ./outputs/out_540p.mp4
 
 # v0.3.0 Tier-2 Max-Speed (Native Block-Sparse Sage-2 + TaylorSeer INT8 VRAM Cache + 4-GPU Strip VAE):
-# 720p I2V (126.6s denoise + 11.6s 4-GPU strip VAE decode, 2.65x vs baseline, SSIM 0.9213 / Audio 0.9928)
+# 720p I2V (126.6s denoise + 11.6s 4-GPU strip VAE decode, 2.65x vs baseline, SSIM 0.9179 vs Flash H8 / Audio 0.9928)
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
   --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \

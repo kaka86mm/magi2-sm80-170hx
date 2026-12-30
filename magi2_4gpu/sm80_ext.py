@@ -61,7 +61,7 @@ def sm80_vram_cache_enabled() -> bool:
 # --- v0.3 runtime toggles ---
 
 def sm80_sage_v4_enabled() -> bool:
-    """Runtime switch: v0.3 SageAttention-2 v4 (2-CTA BN=64 + packed-QKV + native block-sparse)."""
+    """Runtime switch: v0.3 SageAttention-2 v4 (2-CTA BM=64xBN=128 dense / 3-CTA BN=64 sparse + packed-QKV)."""
     return _env_flag("MAGI2_SAGE_V4", "1")
 
 
@@ -104,6 +104,8 @@ def sm80_attn_4chunk_enabled() -> bool:
 
 def sm80_a2a_fp8_mode() -> str:
     """v0.3 cross-island FP8 E4M3 DualIslandA2A mode: 'off' (default), 'h2s' (linear outputs only), or 'all'."""
+    if not sm80_a2a_enabled():
+        return "off"
     val = os.environ.get("MAGI2_A2A_FP8", "0").strip().lower()
     if val in ("0", "", "false", "no", "off"):
         return "off"
@@ -371,6 +373,9 @@ def dual_island_all_to_all_async(recv: Tensor, send: Tensor, slot_id: int) -> bo
 def dual_island_all_to_all_fp8(recv: Tensor, send: Tensor) -> bool:
     """v0.3 cross-island FP8 E4M3 compressed Dual-Island A2A (q_bytes must be a multiple of 256)."""
     _validate_a2a_tensors(send, recv)
+    if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
+        return False
+    ensure_lut_init(send.device)
     h = _A2A_HANDLE
     lib = get_lib()
     if not h or lib is None:
@@ -392,6 +397,9 @@ def dual_island_all_to_all_async_fp8(recv: Tensor, send: Tensor, slot_id: int) -
     _validate_a2a_tensors(send, recv)
     if not (0 <= int(slot_id) < 8):
         raise ValueError(f"dual_island_all_to_all_async_fp8 slot_id {slot_id} out of range 0..7")
+    if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
+        return False
+    ensure_lut_init(send.device)
     h = _A2A_HANDLE
     lib = get_lib()
     if not h or lib is None:
@@ -434,10 +442,14 @@ def shutdown_sm80_ext() -> None:
 
 # --- High-level typed kernel wrappers ---
 
-def _require_buf(buf: Tensor, min_numel: int, dtype: torch.dtype, name: str) -> None:
+def _require_buf(
+    buf: Tensor, min_numel: int, dtype: torch.dtype, name: str, *, device: Optional[torch.device] = None
+) -> None:
     assert buf.numel() >= min_numel, f"{name} numel {buf.numel()} < required {min_numel}"
     assert buf.dtype == dtype, f"{name} dtype {buf.dtype} != {dtype}"
     assert buf.is_contiguous(), f"{name} must be contiguous"
+    if device is not None:
+        assert buf.device == device, f"{name} device {buf.device} != {device}"
 
 
 def unpack_w4a8_indexed_cpp(
@@ -1490,6 +1502,7 @@ def fp8_to_bf16_grp128_cpp(
     """Dequantize FP8 E4M3 u8 [n_grp, 128] + fp16 scales [n_grp] -> BF16."""
     lib = get_lib()
     assert lib is not None
+    ensure_lut_init(in_fp8.device)
     assert in_fp8.dtype == torch.uint8 and in_fp8.is_contiguous(), (
         "fp8_to_bf16_grp128_cpp requires contiguous uint8 input"
     )
@@ -1538,9 +1551,14 @@ def w4a16_linear_bf16_cpp(
     assert q.is_contiguous() and sr.is_contiguous() and sc.is_contiguous() and cb.is_contiguous(), (
         "w4a16_linear_bf16_cpp requires contiguous q/sr/sc/cb"
     )
+    assert q.dtype in (torch.uint8, torch.int8), f"w4a16_linear_bf16_cpp q.dtype {q.dtype} not 1-byte int"
+    assert sr.element_size() == 1, f"w4a16_linear_bf16_cpp sr.element_size {sr.element_size()} != 1"
+    assert sc.dtype == torch.float32, f"w4a16_linear_bf16_cpp sc.dtype {sc.dtype} != float32"
+    assert cb.dtype == torch.float32, f"w4a16_linear_bf16_cpp cb.dtype {cb.dtype} != float32"
     n = int(q.shape[0])
     assert int(q.shape[1]) == k // 2, f"w4a16_linear_bf16_cpp q.shape[1]={q.shape[1]} != K/2={k // 2}"
     assert int(sr.shape[1]) == k // 16, f"w4a16_linear_bf16_cpp sr.shape[1]={sr.shape[1]} != K/16={k // 16}"
+    assert int(sr.shape[0]) >= n, f"w4a16_linear_bf16_cpp sr.shape[0]={sr.shape[0]} < N={n}"
     assert sc.numel() >= n and cb.numel() >= 16
     if rot_size == 256:
         if x_rot_ws is not None:
@@ -1598,9 +1616,13 @@ def moe_build_batch_plan_gpu_cpp(
     assert counts_gpu.dtype == torch.int32 and counts_gpu.is_contiguous(), (
         "moe_build_batch_plan_gpu_cpp requires contiguous int32 counts_gpu"
     )
+    assert 0 <= int(lo) < int(hi) <= 256, f"moe_build_batch_plan_gpu_cpp invalid expert range [{lo},{hi})"
+    assert int(bm) > 0, f"moe_build_batch_plan_gpu_cpp bm={bm} must be > 0"
+    assert 0 <= int(s_off) <= int(s_end), f"moe_build_batch_plan_gpu_cpp invalid slice [{s_off},{s_end})"
     _require_buf(counts_gpu, 256, torch.int32, "counts_gpu")
     _require_buf(e_ids_out, hi - lo, torch.int32, "e_ids_out")
-    _require_buf(tile_table_out, 3, torch.int32, "tile_table_out")
+    max_tiles = max(1, ((int(s_end) - int(s_off) + int(bm) - 1) // int(bm) + (int(hi) - int(lo))))
+    _require_buf(tile_table_out, max_tiles * 3, torch.int32, "tile_table_out")
     _require_buf(num_tiles_out, 1, torch.int32, "num_tiles_out")
     lib.magi2_moe_build_batch_plan_gpu(
         counts_gpu.data_ptr(),
@@ -1817,6 +1839,13 @@ def sage_attn_from_packed_qkv_d128_cpp(
         "sage_attn_from_packed_qkv_d128_cpp requires contiguous recv_qkv and out_shd"
     )
     assert int(recv_qkv.shape[2]) == 128 and int(out_shd.shape[2]) == 128
+    assert recv_qkv.dtype == torch.bfloat16, f"sage_attn_from_packed_qkv_d128_cpp requires bfloat16 recv_qkv, got {recv_qkv.dtype}"
+    assert int(recv_qkv.shape[1]) == int(q_cnt) + 2 * int(kv_cnt), (
+        f"sage_attn_from_packed_qkv_d128_cpp recv_qkv.shape[1]={recv_qkv.shape[1]} != q_cnt+2*kv_cnt={int(q_cnt) + 2 * int(kv_cnt)}"
+    )
+    assert int(sinks_f32.numel()) >= int(q_cnt), (
+        f"sage_attn_from_packed_qkv_d128_cpp sinks numel {sinks_f32.numel()} < q_cnt {q_cnt}"
+    )
     out_h_tot = int(out_shd.shape[1])
     if valid <= 0 or q_cnt <= 0:
         return out_shd
@@ -1864,12 +1893,12 @@ def cache_quant_bf16_to_i8_cpp(
     rows, d = int(in_bf16.shape[0]), int(in_bf16.shape[1])
     assert d % 8 == 0, f"cache_quant_bf16_to_i8_cpp requires D%8==0, got D={d}"
     if out_i8 is not None:
-        _require_buf(out_i8, rows * d, torch.int8, "out_i8")
+        _require_buf(out_i8, rows * d, torch.int8, "out_i8", device=in_bf16.device)
         o_i8 = out_i8.view(-1)[: rows * d].view(rows, d)
     else:
         o_i8 = torch.empty((rows, d), dtype=torch.int8, device=in_bf16.device)
     if out_scales is not None:
-        _require_buf(out_scales, rows, torch.float32, "out_scales")
+        _require_buf(out_scales, rows, torch.float32, "out_scales", device=in_bf16.device)
         o_sc = out_scales.view(-1)[:rows]
     else:
         o_sc = torch.empty((rows,), dtype=torch.float32, device=in_bf16.device)
@@ -1895,16 +1924,19 @@ def cache_rel_l1_i8_cpp(
     )
     rows, d = int(cur_bf16.shape[0]), int(cur_bf16.shape[1])
     assert d % 8 == 0, f"cache_rel_l1_i8_cpp requires D%8==0, got D={d}"
+    assert 0 <= int(r0) <= int(r1) <= rows, (
+        f"cache_rel_l1_i8_cpp invalid row range [{r0},{r1}) for rows={rows}"
+    )
     assert prev_i8.dtype == torch.int8 and prev_i8.is_contiguous(), (
         "cache_rel_l1_i8_cpp requires contiguous int8 prev_i8"
     )
     assert prev_scales.dtype == torch.float32 and prev_scales.is_contiguous(), (
         "cache_rel_l1_i8_cpp requires contiguous float32 prev_scales"
     )
-    _require_buf(prev_i8, rows * d, torch.int8, "prev_i8")
-    _require_buf(prev_scales, rows, torch.float32, "prev_scales")
+    _require_buf(prev_i8, rows * d, torch.int8, "prev_i8", device=cur_bf16.device)
+    _require_buf(prev_scales, rows, torch.float32, "prev_scales", device=cur_bf16.device)
     if out_num_den is not None:
-        _require_buf(out_num_den, 2, torch.float64, "out_num_den")
+        _require_buf(out_num_den, 2, torch.float64, "out_num_den", device=cur_bf16.device)
         out = out_num_den.view(-1)[:2]
     else:
         out = torch.empty((2,), dtype=torch.float64, device=cur_bf16.device)
@@ -1942,15 +1974,15 @@ def cache_sub_to_i8_cpp(
     assert h2_scales.dtype == torch.float32 and h2_scales.is_contiguous(), (
         "cache_sub_to_i8_cpp requires contiguous float32 h2_scales"
     )
-    _require_buf(h2_i8, rows * d, torch.int8, "h2_i8")
-    _require_buf(h2_scales, rows, torch.float32, "h2_scales")
+    _require_buf(h2_i8, rows * d, torch.int8, "h2_i8", device=res_bf16.device)
+    _require_buf(h2_scales, rows, torch.float32, "h2_scales", device=res_bf16.device)
     if out_r_i8 is not None:
-        _require_buf(out_r_i8, rows * d, torch.int8, "out_r_i8")
+        _require_buf(out_r_i8, rows * d, torch.int8, "out_r_i8", device=res_bf16.device)
         o_i8 = out_r_i8.view(-1)[: rows * d].view(rows, d)
     else:
         o_i8 = torch.empty((rows, d), dtype=torch.int8, device=res_bf16.device)
     if out_r_scales is not None:
-        _require_buf(out_r_scales, rows, torch.float32, "out_r_scales")
+        _require_buf(out_r_scales, rows, torch.float32, "out_r_scales", device=res_bf16.device)
         o_sc = out_r_scales.view(-1)[:rows]
     else:
         o_sc = torch.empty((rows,), dtype=torch.float32, device=res_bf16.device)
@@ -1993,19 +2025,19 @@ def cache_taylor_add_i8_inplace_cpp(
     assert r0_sc.dtype == torch.float32 and r0_sc.is_contiguous(), (
         "cache_taylor_add_i8_inplace_cpp requires contiguous float32 r0_sc"
     )
-    _require_buf(r0_i8, rows * d, torch.int8, "r0_i8")
-    _require_buf(r0_sc, rows, torch.float32, "r0_sc")
+    _require_buf(r0_i8, rows * d, torch.int8, "r0_i8", device=x_inout_bf16.device)
+    _require_buf(r0_sc, rows, torch.float32, "r0_sc", device=x_inout_bf16.device)
     r1_ptr = r1_sc_ptr = r2_ptr = r2_sc_ptr = 0
     if r1_i8 is not None:
         assert r1_sc is not None, "r1_sc required when r1_i8 is provided"
-        _require_buf(r1_i8, rows * d, torch.int8, "r1_i8")
-        _require_buf(r1_sc, rows, torch.float32, "r1_sc")
+        _require_buf(r1_i8, rows * d, torch.int8, "r1_i8", device=x_inout_bf16.device)
+        _require_buf(r1_sc, rows, torch.float32, "r1_sc", device=x_inout_bf16.device)
         assert r1_i8.is_contiguous() and r1_sc.is_contiguous()
         r1_ptr, r1_sc_ptr = r1_i8.data_ptr(), r1_sc.data_ptr()
     if r2_i8 is not None:
         assert r2_sc is not None, "r2_sc required when r2_i8 is provided"
-        _require_buf(r2_i8, rows * d, torch.int8, "r2_i8")
-        _require_buf(r2_sc, rows, torch.float32, "r2_sc")
+        _require_buf(r2_i8, rows * d, torch.int8, "r2_i8", device=x_inout_bf16.device)
+        _require_buf(r2_sc, rows, torch.float32, "r2_sc", device=x_inout_bf16.device)
         assert r2_i8.is_contiguous() and r2_sc.is_contiguous()
         r2_ptr, r2_sc_ptr = r2_i8.data_ptr(), r2_sc.data_ptr()
     lib.magi2_cache_taylor_add_i8_inplace(

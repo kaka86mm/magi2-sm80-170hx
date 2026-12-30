@@ -46,9 +46,9 @@ Every item below was hit and measured live on 4× NVIDIA CMP 170HX 80GB (`Dual-N
 - At `540p` (`32,344` tokens) and `720p 12.5fps` (`63,319` tokens), PyTorch's bundled SM80 FlashAttention-2 (`Flash H8`, ~`213 TFLOPS`) is both **faster** and **100% dense/exact** compared to `Sol Sparse`. In v0.3.0, native SM80 `u8×s8` Sage-2 v4 (`234.4 TOPS` dense) and `--sage-sparse` (`3.78×` block-sparse) surpass both `Flash H8` and `Sol Sparse`.
 
 ## 10. GA100's 4-Wide XU/SFU Pipe Bottlenecked v0.2 Sage-2 at `176 TOPS`
-- **Symptom**: Even with `mma.sync.m16n8k32.u8.s8` running at 2× BF16 rate, v0.2 Sage-2 (`BN=64`) stalled at `176 TOPS` (`22.0 ms` at 540p).
+- **Symptom**: Even with `mma.sync.m16n8k32.u8.s8` running at 2× BF16 rate, v0.2 Sage-2 (`BM=128×BN=128, 1 CTA/SM`) stalled at `194.6 TOPS` (`22.01 ms` at 540p) and `176 TOPS` at 720p-class (`60K tok`).
 - **Root Cause**: On GA100 (`sm_80`), `MUFU.EX2`, `I2F`, and `F2I` (`cvt.rni.u32.f32`) all share the single 4-wide XU pipe per sub-partition. Quantizing `P` via 64 `F2I` instructions per K-tile saturated XU right behind `EX2`.
-- **Fix**: Replaced all 64 `F2I` instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe, extracting low 8 bits directly), moved `Q` permanently into registers (`q_reg[4][4]`) in a `BM=64×BN=128` 2-CTA/SM kernel (`64 KiB` SMEM, `255` regs, `0 B` spill), and software-pipelined `EX2`/`PV`/`I2F` → **`234.4 TOPS` at 720p (`62.9 ms`), `228.6 TOPS` at 540p (`18.74 ms`, `1.33×` faster)** with even higher end-to-end SSIM (`0.9540 / 0.9671`).
+- **Fix**: Replaced all 64 `F2I` instructions with IEEE-754 magic `+12582912.0f` (`FADD` on the 16-wide FP32 pipe, extracting low 8 bits directly), moved `Q` permanently into registers (`q_reg[4][4]`) in a `BM=64×BN=128` 2-CTA/SM kernel (`64 KiB` SMEM, `255` regs, `0 B` spill), and software-pipelined `EX2`/`PV`/`I2F` → **`234.4 TOPS` at 720p-class (`60K tok`, `62.9 ms`, `1.33×`), `228.6 TOPS` at 540p (`18.74 ms`, `1.17×` faster)** with even higher end-to-end SSIM (`0.9540 / 0.9671`).
 
 ## 11. Why Single-Pass `grp256` INT8 MoE Lost to 2-CTA/SM Per-Token `64×256` `W_down` (`334 TOPS`)
 - **Attempt**: Eliminating the `Tmp_h_bf16` HBM round-trip (`~150 ms/step`) by fusing `W_gate_up + SwiGLU7 + FWHT-256 -> per-256-block INT8` and consuming `H_scales_grp256` in `W_down`.

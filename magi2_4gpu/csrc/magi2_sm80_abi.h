@@ -175,7 +175,7 @@ void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               void* Out_bf16, int M, int D_out, int D_exp, void* stream);
 
 // v0.3 Track C2: Single-pass fused W_gate_up + SwiGLU7 + FWHT-256 -> per-256-block INT8 (0 Tmp_h_bf16 HBM traffic!)
-// + GPU-side batch tile-table builder + per-256-block W_down (BM=64, BN=128, 2 CTAs/SM, 0 spill).
+// + GPU-side batch tile-table builder + per-256-block W_down (BM=64, BN=256 (3-stage, D_out%256==0) / BM=64, BN=128 fallback, 2 CTAs/SM, 0 spill).
 // Counts_gpu [256] int32 -> E_ids_out [hi-lo] int32 (= base + lo + local_e),
 // Tile_table_out [max_tiles, 3] int32 = (row_start, row_end, local_e) built for slice [s_off, s_end) with BM=bm,
 // Num_tiles_out [1] int32.
@@ -199,7 +199,8 @@ void magi2_moe_down_i8_grp256(const void* H_i8, const void* H_scales_grp256,
 
 // =========================================================================
 // 8. Track B2 & v0.3 Track C1/C4a: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
-//    v0.2: BM=128, BN=128 (HND); v0.3 v4: 2-CTA BM=128, BN=64 + Fused Packed-QKV + Native Block-Sparse!
+//    v0.2: BM=128, BN=128 (HND); v0.3 v4 dense: 2-CTA BM=64, BN=128 (Q-in-regs + magic-FADD);
+//    v0.3 v4 sparse: 3-CTA BM=64, BN=64 + Fused Packed-QKV + Native Block-Sparse!
 // =========================================================================
 size_t magi2_sage_attn_ws_bytes(int valid, int hq, int hkv);
 void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hnd,
@@ -207,7 +208,7 @@ void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hn
                           void* Workspace, size_t ws_bytes,
                           int valid, int hq, int hkv,
                           int out_h_lo, int out_h_tot, float sm_scale, void* stream);
-// v0.3 v4 workspace size (BN=64 2-CTA kernel + optional SpargeAttn block-mask tables when enable_sparse != 0).
+// v0.3 v4 workspace size (dense 2-CTA BM=64, BN=128 / sparse 3-CTA BM=64, BN=64 kernels + optional SpargeAttn block-mask tables when enable_sparse != 0).
 size_t magi2_sage_attn_v4_ws_bytes(int valid, int hq, int hkv, int enable_sparse);
 // v0.3 v4 HND entry: dense when sparse_top_p >= 1.0f, native block-sparse when 0 < sparse_top_p < 1.0f.
 void magi2_sage_attn_v4_d128(const void* Q_hnd, const void* K_hnd, const void* V_hnd,
@@ -219,6 +220,7 @@ void magi2_sage_attn_v4_d128(const void* Q_hnd, const void* K_hnd, const void* V
                              void* stream);
 // v0.3 v4 zero-copy packed-QKV entry: reads Recv_qkv [valid, q_cnt + 2*kv_cnt, 128] bf16 directly!
 // When kv_shared_reuse != 0 (and kv_cnt == 0), reuses already-quantized K/V & stats in Workspace from prior chunk!
+// kv_shared_reuse contract: prior chunk must have been run with kv_cnt == 1 and the same `sparse` flag.
 void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sinks_f32, void* Out_shd,
                                           void* Workspace, size_t ws_bytes,
                                           int valid, int q_cnt, int kv_cnt, int kv_shared_reuse,

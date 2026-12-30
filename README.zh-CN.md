@@ -14,8 +14,8 @@
 </p>
 
 <p align="center">
-  面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>70/70 编译内核 · 62 个 C ABI 导出 · 26/26 Tier-1 门禁</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code>）与 <b>异步双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b>。<br/>
-  <b>v0.3.0</b> 将 <b>540p 16 步去噪</b>从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（v0.2）进一步压缩至 <b><code>74.1 s</code> Tier-1 默认</b>（<code>1.91×</code>，<code>4.39 s/步</code>，<code>SSIM 0.9540 / 30.6 dB / 音频 0.9984</code>）/ <b><code>69.1 s</code> Tier-2 块稀疏</b>（<b><code>2.05×</code></b>，<code>4.07 s/步</code>），并将 <b>720p I2V 16 步去噪</b>从 <code>335.0 s</code> → <code>216.1 s</code>（v0.1）→ <code>184.2 s</code>（v0.2）大幅压至 <b><code>126.6 s</code> Tier-2（<code>--sage-sparse 0.92 --cache-mode Taylor</code>）</b>（<b>较基线 <code>2.65×</code></b>，全算 <code>9.4 s</code> / <b>Taylor HIT <code>0.78 s</code></b>，<code>SSIM 0.9213 / 音频 0.9928</code>）+ <b><code>11.3 s</code> 4 卡空间分条并行 Stage 4 VAE 解码</b>。
+  面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>70/70 编译内核 · 62 个 C ABI 导出 · 29/29 Tier-1 门禁</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code>）与 <b>异步双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b>。<br/>
+  <b>v0.3.0</b> 将 <b>540p 16 步去噪</b>从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（v0.2）进一步压缩至 <b><code>74.1 s</code> Tier-1 默认</b>（<code>1.91×</code>，<code>4.39 s/步</code>，<code>SSIM 0.9540 / 30.6 dB / 音频 0.9984</code>）/ <b><code>69.1 s</code> Tier-2 块稀疏</b>（<b><code>2.05×</code></b>，<code>4.07 s/步</code>），并将 <b>720p I2V 16 步去噪</b>从 <code>335.0 s</code> → <code>216.1 s</code>（v0.1）→ <code>184.2 s</code>（v0.2）大幅压至 <b><code>126.6 s</code> Tier-2（<code>--sage-sparse --sage-top-p 0.92 --cache-mode Taylor</code>）</b>（<b>较基线 <code>2.65×</code></b>，全算 <code>9.4 s</code> / <b>Taylor HIT <code>0.78 s</code></b>，<code>SSIM 0.9179 vs Flash H8（对 v0.2 为 0.9213）/ 音频 0.9928</code>）+ <b><code>11.3–11.6 s</code> 4 卡空间分条并行 Stage 4 VAE 解码（Tier-1 <code>11.3 s</code> / Tier-2 <code>11.6 s</code>）</b>。
 </p>
 
 ---
@@ -24,10 +24,10 @@
 
 ### v0.3.0：2-CTA Sage-2 v4、4-Chunk 注意力流水、原生块稀疏、Taylor INT8 显存缓存、4 卡分条解码与驻留守护模式
 
-- **3-TU 零溢出 SM80 C++ 引擎（`70/70` 编译内核 · `62` 个 C ABI 导出 · `26/26` Tier-1 自检全过 · `0 B` 栈/溢出/lmem）**：
+- **3-TU 零溢出 SM80 C++ 引擎（`70/70` 编译内核 · `62` 个 C ABI 导出 · `29/29` Tier-1 自检全过 · `0 B` 栈/溢出/lmem）**：
   - 全部 v0.3 新增内核均在 `nvcc 12.4` `sm_80` 下通过 `build_sm80_ext.sh` 的硬零溢出/零 lmem 门禁。
 - **Track C1 — 高占空比 2-CTA `u8×s8` SageAttention-2 v4 + 零拷贝 Packed-QKV + 4-Chunk 注意力流水（默认开启，540p `-455 ms/步`，720p `-1.14 s/步`）**：
-  - `k_sm80_sage2_flash_attn_bn128_2cta_d128`（`BM=64×BN=128`、128 线程、`2 CTA/SM`、`64 KiB` SMEM、`255` 寄存器、`0 B` 溢出）将 `Q` 永久驻留寄存器，用 IEEE-754 魔数 `+12582912.0f`（16-wide FP32 `FADD`）替代 64 条堵塞 4-wide XU/SFU 管线的 `cvt.rni.u32.f32`（`F2I`），并软件流水重叠 `EX2` / `PV mma_u8s8` / `I2F` → 实测 **720p 达 `234.4 TOPS`（`62.9 ms`）、540p 达 `228.6 TOPS`（`18.74 ms`，较 v0.2 提速 `1.33×`）**！
+  - `k_sm80_sage2_flash_attn_bn128_2cta_d128`（`BM=64×BN=128`、128 线程、`2 CTA/SM`、`64 KiB` SMEM、`255` 寄存器、`0 B` 溢出）将 `Q` 永久驻留寄存器，用 IEEE-754 魔数 `+12582912.0f`（16-wide FP32 `FADD`）替代 64 条堵塞 4-wide XU/SFU 管线的 `cvt.rni.u32.f32`（`F2I`），并软件流水重叠 `EX2` / `PV mma_u8s8` / `I2F` → 实测 **720p 级（`60K tok`）达 `234.4 TOPS`（`62.9 ms`，`1.33×`）、540p 达 `228.6 TOPS`（`18.74 ms`，较 v0.2 提速 `1.17×`）**！
   - 将注意力拆分为 **4 块**（每块 `4 Q` 头）配合 KV-first 复用布局（每组 GQA 8:1 仅量化一次 K/V），将暴露通信等待 `a2a_wait` 从 `740 → 591 ms/步`（再省 `-149 ms/步`）。
   - **速度与精度双赢**：v0.3 Tier-1 默认对比精确 `Flash H8` 的音画保真甚至高于 v0.2 `4D`（**540p `SSIM 0.9540 / PSNR 30.64 dB / 音频频谱 cos 0.9984 / 波形 cos 0.9966`**，**720p `SSIM 0.9671 / PSNR 32.35 dB / 音频频谱 cos 0.9958`**）。
 - **Track C3 — 零拷贝 C++ W4A16 稠密线性层（默认开启）与可选仅 H2S FP8 A2A（`--a2a-fp8`）**：
@@ -37,11 +37,11 @@
   - GPU 块均值池化 + top-p 累积质量掩码（`--sage-top-p 0.92`、`--sage-local-radius 16`、音文尾部强制全保护）驱动 3-CTA `BN=64` 稀疏核（`168` 寄存器、`0 B` 溢出，16K 微基准 **`3.78×`**）。
   - 固定保持前 2 层（Layer 0–1）走稠密注意力，兼顾全局构图/音画对齐与 First-Block Cache `h2` 稳定性 → **540p 单步压至 `4,027.0 ms`（较 v0.2 `1.207×`）**、**720p 单步压至 `9.4 s`（较 v0.2 `1.33×`，较 v0.1 Flash `1.56×`）**。
 - **Track C4b — INT8 显存首块缓存 + 二阶 TaylorSeer 残差预测（`--cache-mode Taylor` / `TaylorTurbo`）**：
-  - 缓存显存占用减半（720p 仅 `389 MiB/份`），单遍 GPU `k_sm80_cache_rel_l1_i8`（`<1 ms`）+ 融合二阶牛顿前向差分 `k_sm80_cache_taylor_add_i8_inplace`（`cos = 0.999999`）。
-  - 720p 紧显存场景自动保留 `h2 + r0` 在显存（`778 MiB`），将旧历史 `r1/r2` 驻留 pinned CPU 内存仅在命中时瞬时上卡 → **720p 实测命中 4 步 TaylorSeer HIT（`0.78–0.92 s/步`）**，整段 720p I2V 去噪直降至 **`126.6 s`（较基线 `2.65×`，相对 v0.2 Sage `SSIM 0.9213`、音频 `0.9928`）**！
+  - 缓存显存占用减半（720p 仅 `371 MiB/份`），单遍 GPU `k_sm80_cache_rel_l1_i8`（`<1 ms`）+ 融合二阶牛顿前向差分 `k_sm80_cache_taylor_add_i8_inplace`（`cos = 0.999999`）。
+  - 720p 紧显存场景自动保留 `h2 + r0` 在显存（`743 MiB`），将旧历史 `r1/r2` 驻留 pinned CPU 内存仅在命中时瞬时上卡 → **720p 实测命中 4 步 TaylorSeer HIT（`0.78–0.92 s/步`）**，整段 720p I2V 去噪直降至 **`126.6 s`（较基线 `2.65×`，相对 Flash H8 `SSIM 0.9179` / 对 v0.2 Sage `0.9213`、音频 `0.9928`）**！
 - **Track C4c — 4 卡空间分条并行 Stage 4 VAE 解码与 `--serve-queue` 驻留守护模式**：
   - 单片段 720p（`>= 40K` tokens 自动触发，540p 可加 `--parallel-single-decode`）按横向重叠条带分配至 4 卡并行解码，主卡按单位分解线性羽化无缝拼接（**720p 解码仅 `11.3–11.6 s`，较单卡提速 `~2.8×`**，逐帧目检零横向接缝）。
-  - `--serve-queue <dir>` 常驻 `30/36` 层 MoE 权重（`61.82 GiB/卡`），持续监听 `pending/*.json`，Rank 0 同卡完成 Qwen3.5-27B 编码（峰值 `67.00 GiB`）、4 卡去噪与分块解码写入 `out/`，完成后移至 `done/`，收到 `STOP` 或 `SIGTERM` 干净释放至 `0 MiB`。
+  - `--serve-queue <dir>` 常驻 `30/36` 层 MoE 权重（`61.82 GiB/卡` 常驻 DiT 总计：`30/36` 层 MoE `51.15 GiB` + 非 MoE `10.56 GiB`），持续监听 `pending/*.json`，Rank 0 同卡完成 Qwen3.5-27B 编码（峰值 `67.00 GiB`）、4 卡去噪与分块解码写入 `out/`，完成后移至 `done/`，收到 `STOP` 或 `SIGTERM` 干净释放至 `0 MiB`。
 
 ### v0.2.0 与 v0.1.0 核心基石（v0.3.0 完整保留）
 
@@ -79,6 +79,8 @@
 | **720p I2V**（`1280×720`，`63.3K tok`） | `335.0 s`（`22.5 s` / `4.35 s` HIT） | `216.1 s`（`14.7 s` / `1.22 s`） | `184.2 s`（`12.5 s` / `1.17 s`） | **`11.34 s/步`**（0-HIT `186.4 s`） | **`126.6 s`**（`9.4 s` / **`0.78 s` HIT**） | **`2.65×`**（`-208.4 s`） | **T1**：SSIM `0.9671` · `32.3 dB` · 音频 `0.9958`<br/>**T2（4次HIT）**：SSIM `0.9179`（对 v0.2 `0.9213`）· 音频 `0.9928` |
 | **720p Stage 4 VAE 解码** | `~32 s`（单卡） | `~32 s` | `~32 s` | **`11.3 s`**（4 卡分条） | **`11.6 s`**（4 卡分条） | **`~2.8×`** | 逐帧目检零横向接缝 |
 
+> **缓存模式与实测口径说明**：720p Tier-1（`11.34 s/步` vs v0.2 `12.5 s/步`）在严格 `--cache-mode Fast`（`thr=0.065`：`v_delta=0.0805–0.0948`，v0.2 为 2 次 HIT）下为 `0` 次缓存命中，总计 `186.4 s`；改用 `--cache-mode Taylor`（`thr=0.095`）可解锁 4 次 TaylorSeer HIT（`126.6 s`）。540p Tier-2（`69.1 s`，端到端 `4.07 s/步` vs ABBA Step 2 剖析 `4.03 s/步`）使用 `--cache-mode Taylor`（540p 上 `0` 次 HIT）。
+
 ### 2. 独立 4 卡 `DualIslandA2A` vs NCCL `all_to_all_single`（`torch.equal == True`）
 
 | 负载（4 等分总字节） | 单卡跨岛流量 | NCCL `all_to_all_single` | **双岛 DMA（`local_wr`）** | **加速比** | 单卡跨岛带宽 |
@@ -102,24 +104,42 @@
 
 ## 快速上手
 
+### 1. 前置条件与目录布局
 ```bash
-# 1. 编译零溢出 SM80 CUDA C++ 动态库（3 TU / 70 内核 / 62 C ABI，任何非零栈/溢出/lmem即失败）
-cd magi2_4gpu && bash build_sm80_ext.sh
+# 预期目录布局（可通过 MAGI2_ROOT / MAGI2_MODELS_DIR 环境变量配置）：
+#   $MAGI2_ROOT/
+#     ├── MAGI-2/              # https://github.com/SandAI-org/MAGI-2
+#     ├── MAGI-2-ComfyUI/      # ComfyUI MAGI-2 W4A8 后端（需安装 comfy-kitchen）
+#     ├── magi2_4gpu/          # 本仓库的 magi2_4gpu/ 目录
+#     └── venv/                # Python 3.12 + PyTorch (CUDA 12.x) + triton + comfy-kitchen + ffmpeg
+```
 
-# 2. 单卡 Tier-1 算子精度与速度自检（26/26 项）
+### 2. 编译零溢出 SM80 CUDA C++ 动态库（3 TU / 70 内核 / 62 C ABI）
+```bash
+cd magi2_4gpu
+bash build_sm80_ext.sh
+# 任一内核出现 >0 字节栈帧、溢出或 lmem 即自动失败！
+```
+
+### 3. 单卡 Tier-1 算子精度与速度自检（29/29 项）
+```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
+```
 
-# 3. 4 卡 v0.3.0 Tier-1 默认全栈（2-CTA Sage-2 v4 + 4-Chunk 流水 + INT8 MoE + W4A16 C++）：
-#    540p T2V（74.1s 去噪，SSIM 0.9540 / PSNR 30.6 dB / 音频 0.9984）
+### 4. 4 卡音视频生成
+```bash
 export MAGI2_ROOT=/path/to/workspace
 export MAGI2_MODELS_DIR=/path/to/magi2-w4a8
+
+# 4 卡 v0.3.0 Tier-1 默认全栈（2-CTA Sage-2 v4 + 4-Chunk 流水 + INT8 MoE + W4A16 C++）：
+#    540p T2V（74.1s 去噪，SSIM 0.9540 / PSNR 30.6 dB / 音频 0.9984）
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_enhanced_t2v.json" \
   --no-enhance --resolution 540p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
   --cache-mode Off --output ./outputs/out_540p.mp4
 
-# 4. 4 卡 v0.3.0 Tier-2 极速档（原生块稀疏 Sage-2 + TaylorSeer INT8 显存缓存 + 4 卡分条 VAE 解码）：
-#    720p I2V（126.6s 去噪 + 11.6s 解码，较基线 2.65×，SSIM 0.9213 / 音频 0.9928）
+# 4 卡 v0.3.0 Tier-2 极速档（原生块稀疏 Sage-2 + TaylorSeer INT8 显存缓存 + 4 卡分条 VAE 解码）：
+#    720p I2V（126.6s 去噪 + 11.6s 解码，较基线 2.65×，SSIM 0.9179 vs Flash H8 / 音频 0.9928）
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
   --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \
@@ -127,7 +147,7 @@ bash magi2_4gpu/run_4gpu.sh \
   --sage-sparse --sage-top-p 0.92 --cache-mode Taylor \
   --output ./outputs/out_720p_i2v.mp4
 
-# 5. 驻留守护进程队列模式（免去每次约 20s 模型加载；投递 JSON 到 pending/，touch STOP 干净退出归零）：
+# 驻留守护进程队列模式（免去每次约 20s 模型加载；投递 JSON 到 pending/，touch STOP 干净退出归零）：
 bash magi2_4gpu/run_4gpu.sh \
   --no-enhance --resolution 540p --serve-queue ./queue_dir --output ./queue_dir/out
 
@@ -139,6 +159,20 @@ bash magi2_4gpu/run_4gpu.sh \
 #   --parallel-single-decode            强制单片段 4 卡空间分条解码（>=40K tok / 720p 自动开启）
 #   --a2a-fp8                           开启仅 H2S 跨岛 FP8 E4M3 压缩传输
 #   --attention-backend "Flash H8"      回退精确 BF16 FlashAttention
+#   --serve-queue <dir>                 常驻 DiT 守护进程，监听 pending/*.json
+```
+
+### 5. 同机同启动 ABBA 剖析与精度门禁
+```bash
+# 基线（v0.2 4D 参考）
+CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SAGE_V4=0 MAGI2_ATTN_4CHUNK=0 MAGI2_W4A16_CPP=0 \
+  torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
+  --epb 32 --save-out ./v03_parity_ref.pt
+
+# v0.3.0 Tier-1 默认（严格精度门禁）
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
+  --epb 32 --compare-out ./v03_parity_ref.pt --min-cosine 0.995
 ```
 
 详细踩坑记录与证伪实验清单请参阅 [docs/PITFALLS.md](docs/PITFALLS.md)。

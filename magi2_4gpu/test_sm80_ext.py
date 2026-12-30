@@ -725,6 +725,8 @@ def main():
             assert row0_diff < 0.02 and cos_20 > 0.998, (
                 f"SageAttention zero-Q padding leak: row0_diff={row0_diff} cos={cos_20}"
             )
+        elif outlier_v:
+            assert cos_20 > 0.998, f"SageAttention 35x outlier V cosine too low: {cos_20}"
 
     # 21. v0.3 Single-Pass Fused MoE INT8 v2 vs FP32 reference + benchmark vs v0.2
     lE_21, B_21, D_in_21, D_exp_21, D_out_21 = 64, 32, 512, 2048, 512
@@ -845,7 +847,10 @@ def main():
     for tag_22, base_22, lo_22, hi_22, bm_22, s0_22, s1_22 in plan_cases_22:
         cnts_gpu = torch.tensor(counts_22_base, dtype=torch.int32, device=dev)
         e_ids_out = torch.full((hi_22 - lo_22,), -1, dtype=torch.int32, device=dev)
-        max_tiles_22 = sum((c + bm_22 - 1) // bm_22 for c in counts_22_base[lo_22:hi_22]) + 4
+        max_tiles_22 = max(
+            sum((c + bm_22 - 1) // bm_22 for c in counts_22_base[lo_22:hi_22]) + 4,
+            max(1, ((s1_22 - s0_22 + bm_22 - 1) // bm_22 + (hi_22 - lo_22))) + 4,
+        )
         tab_out = torch.full((max_tiles_22, 3), -1, dtype=torch.int32, device=dev)
         nt_out = torch.full((1,), -1, dtype=torch.int32, device=dev)
         sm80_ext.moe_build_batch_plan_gpu_cpp(
@@ -1154,6 +1159,143 @@ def main():
         cos_t_26 = F.cosine_similarity(out_f_26.flatten(), ref_t_26.flatten(), dim=0).item()
         print(f"[26d] taylor_add {tag_26} (w={w0_26},{w1_26},{w2_26}): rel_err={rel_t_26:.6f} cosine={cos_t_26:.6f}", flush=True)
         assert rel_t_26 < 1e-2 and cos_t_26 >= 0.9995
+
+    # 27. v0.3 4-chunk packed-QKV --sage-sparse (top_p=0.92, kv_shared_reuse) + 32-iter WAR/deadlock stress
+    valid_27, hq_27, hkv_27 = 4096, 8, 1
+    sm_scale_27 = 128 ** -0.5
+    n_kblk_27 = (valid_27 + 63) // 64
+    blk_centers_27 = torch.randn((n_kblk_27, 128), dtype=torch.float32, device=dev)
+    k_rows_27 = []
+    for kb in range(n_kblk_27):
+        cnt = min(64, valid_27 - kb * 64)
+        rows = blk_centers_27[kb].unsqueeze(0).expand(cnt, 128) + 0.05 * torch.randn((cnt, 128), device=dev)
+        k_rows_27.append(rows)
+    k_27 = torch.cat(k_rows_27, dim=0).bfloat16().unsqueeze(0)
+    q_rows_27 = []
+    for qb in range((valid_27 + 127) // 128):
+        cnt = min(128, valid_27 - qb * 128)
+        kb_dom = min(2 * qb + 1, n_kblk_27 - 1)
+        center = 2.0 * blk_centers_27[kb_dom]
+        q_rows_27.append(center.unsqueeze(0).expand(cnt, 128) + 0.05 * torch.randn((cnt, 128), device=dev))
+    q_27 = torch.cat(q_rows_27, dim=0).bfloat16().unsqueeze(0).expand(hq_27, -1, -1).contiguous()
+    v_27 = torch.randn((hkv_27, valid_27, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_27 = torch.randn((hq_27,), dtype=torch.float32, device=dev) * 0.5
+    ref_27 = _sage_fp32_ref(q_27, k_27, v_27, sinks_27, sm_scale_27)
+    ws_27 = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_27, 4, 1, True),), dtype=torch.uint8, device=dev)
+    recv6_27 = torch.cat([q_27[:4].transpose(0, 1), k_27.transpose(0, 1), v_27.transpose(0, 1)], dim=1).contiguous()
+    recv4_27 = q_27[4:8].transpose(0, 1).contiguous()
+    out_27 = torch.empty((valid_27, hq_27, 128), dtype=torch.bfloat16, device=dev)
+    for _ in range(32):
+        sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+            recv6_27, sinks_27[:4].contiguous(), out_27, ws_27, valid_27, 4, 1,
+            kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_27,
+            sparse_top_p=0.92, sparse_local_radius=8, sparse_protected_tail=512,
+        )
+        sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+            recv4_27, sinks_27[4:8].contiguous(), out_27, ws_27, valid_27, 4, 0,
+            kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_27,
+            sparse_top_p=0.92, sparse_local_radius=8, sparse_protected_tail=512,
+        )
+    torch.cuda.synchronize(dev)
+    cos_27 = F.cosine_similarity(out_27.float().flatten(), ref_27.flatten(), dim=0).item()
+    print(f"[27] 4-chunk packed-QKV --sage-sparse top_p=0.92 (32 iters): cosine={cos_27:.6f}", flush=True)
+    assert cos_27 > 0.995, f"4-chunk sparse cosine too low: {cos_27}"
+
+    # 28. Concurrent 2-stream w4a16_linear_bf16_cpp stress + moe_down_i8_grp256 D_out=384 fallback parity
+    M_28, K_28, N_28 = 1024, 512, 512
+    x_28a = torch.randn((M_28, K_28), dtype=torch.bfloat16, device=dev) * 0.2
+    x_28b = torch.randn((M_28, K_28), dtype=torch.bfloat16, device=dev) * 0.2
+    q_28 = torch.randint(0, 256, (N_28, K_28 // 2), dtype=torch.uint8, device=dev)
+    sr_28 = torch.randn((N_28, K_28 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    sc_28 = torch.randn((N_28,), dtype=torch.float32, device=dev) * 0.02
+    cb_28 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    w_ref_28 = sm80_ext.unpack_w4a8_indexed_cpp(
+        q_28.unsqueeze(0).contiguous(), sr_28.unsqueeze(0).contiguous(), sc_28.unsqueeze(0).contiguous(),
+        cb_28, torch.zeros((1,), dtype=torch.int32, device=dev),
+    )[0]
+    ref_a_28 = F.linear(sm80_ext.fwht256_cpp(x_28a), w_ref_28)
+    ref_b_28 = F.linear(sm80_ext.fwht256_cpp(x_28b), w_ref_28)
+    serial_a_28 = sm80_ext.w4a16_linear_bf16_cpp(x_28a, q_28, sr_28, sc_28, cb_28, rot_size=256)
+    serial_b_28 = sm80_ext.w4a16_linear_bf16_cpp(x_28b, q_28, sr_28, sc_28, cb_28, rot_size=256)
+    torch.cuda.synchronize(dev)
+    assert F.cosine_similarity(serial_a_28.float().flatten(), ref_a_28.float().flatten(), dim=0).item() > 0.99999
+    assert F.cosine_similarity(serial_b_28.float().flatten(), ref_b_28.float().flatten(), dim=0).item() > 0.99999
+    aux_s_28 = torch.cuda.Stream(device=dev)
+    main_s_28 = torch.cuda.current_stream(dev)
+    for it_28 in range(16):
+        out_a_28 = sm80_ext.w4a16_linear_bf16_cpp(x_28a, q_28, sr_28, sc_28, cb_28, rot_size=256)
+        with torch.cuda.stream(aux_s_28):
+            out_b_28 = sm80_ext.w4a16_linear_bf16_cpp(x_28b, q_28, sr_28, sc_28, cb_28, rot_size=256)
+        main_s_28.wait_stream(aux_s_28)
+        assert torch.equal(out_a_28, serial_a_28), f"2-stream w4a16 main race at iter {it_28}"
+        assert torch.equal(out_b_28, serial_b_28), f"2-stream w4a16 aux race at iter {it_28}"
+    torch.cuda.synchronize(dev)
+    print("[28a] 2-stream concurrent w4a16_linear_bf16 (16 iters): bit-exact on both streams", flush=True)
+
+    B_28b, D_exp_28b, D_out_28b = 8, 512, 384
+    counts_28b = [64 + 13 * e for e in range(B_28b)]
+    M_28b = sum(counts_28b)
+    h_i8_28b = torch.randint(-127, 128, (M_28b, D_exp_28b), dtype=torch.int8, device=dev)
+    h_sc_28b = torch.rand((M_28b, D_exp_28b // 256), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    w_i8_28b = torch.randint(-127, 128, (B_28b, D_out_28b, D_exp_28b), dtype=torch.int8, device=dev)
+    w_sc_28b = torch.rand((B_28b, D_out_28b), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    e_ids_28b = torch.randperm(B_28b, dtype=torch.int32, device=dev)
+    tab_28b = build_tile_table_bm64_fast(counts_28b, dev, bm=128)
+    out_28b = sm80_ext.moe_down_i8_grp256_cpp(
+        h_i8_28b, h_sc_28b, w_i8_28b, w_sc_28b, e_ids_28b, tab_28b
+    )
+    ref_28b = torch.zeros((M_28b, D_out_28b), dtype=torch.float32, device=dev)
+    e_ids_list_28b = e_ids_28b.cpu().tolist()
+    for t_28b in tab_28b.cpu().tolist():
+        s_28b, row_end_28b, le_28b = int(t_28b[0]), int(t_28b[1]), int(t_28b[2])
+        e_28b = min(row_end_28b, s_28b + 128)
+        src_e_28b = int(e_ids_list_28b[le_28b])
+        acc_28b = torch.zeros((e_28b - s_28b, D_out_28b), dtype=torch.float32, device=dev)
+        for g_28b in range(D_exp_28b // 256):
+            acc_28b += (
+                h_i8_28b[s_28b:e_28b, g_28b * 256:(g_28b + 1) * 256].float()
+                @ w_i8_28b[le_28b, :, g_28b * 256:(g_28b + 1) * 256].float().t()
+            ) * h_sc_28b[s_28b:e_28b, g_28b:g_28b + 1]
+        ref_28b[s_28b:e_28b] = acc_28b * w_sc_28b[src_e_28b]
+    cos_28b = F.cosine_similarity(out_28b.float().flatten(), ref_28b.flatten(), dim=0).item()
+    print(f"[28b] moe_down_i8_grp256 D_out={D_out_28b} (non-256 fallback): cosine={cos_28b:.6f}", flush=True)
+    assert cos_28b > 0.999, f"moe_down_i8_grp256 D_out=384 cosine too low: {cos_28b}"
+
+    # 29. cache_taylor_add_i8_inplace rows>65535 (720p grid-stride) + FP8 subnormal-scale round-trip
+    rows_29, D_29 = 70000, 64
+    base_29 = torch.randn((rows_29, D_29), dtype=torch.bfloat16, device=dev)
+    r0_29, s0_29 = sm80_ext.cache_quant_bf16_to_i8_cpp(
+        torch.randn((rows_29, D_29), dtype=torch.bfloat16, device=dev)
+    )
+    r1_29, s1_29 = sm80_ext.cache_quant_bf16_to_i8_cpp(
+        torch.randn((rows_29, D_29), dtype=torch.bfloat16, device=dev)
+    )
+    r2_29, s2_29 = sm80_ext.cache_quant_bf16_to_i8_cpp(
+        torch.randn((rows_29, D_29), dtype=torch.bfloat16, device=dev)
+    )
+    x_29 = base_29.clone()
+    sm80_ext.cache_taylor_add_i8_inplace_cpp(
+        x_29, r0_29, s0_29, 1.15, r1_29, s1_29, -0.25, r2_29, s2_29, 0.10
+    )
+    ref_29 = (
+        base_29.float()
+        + 1.15 * r0_29.float() * s0_29[:, None]
+        - 0.25 * r1_29.float() * s1_29[:, None]
+        + 0.10 * r2_29.float() * s2_29[:, None]
+    )
+    cos_29a = F.cosine_similarity(x_29.float().flatten(), ref_29.flatten(), dim=0).item()
+    print(f"[29a] taylor_add rows={rows_29}>65535: cosine={cos_29a:.6f}", flush=True)
+    assert cos_29a > 0.9999, f"taylor_add rows>65535 cosine too low: {cos_29a}"
+
+    x_29b = torch.randn((512, 512), dtype=torch.bfloat16, device=dev) * 1e-5
+    fp8_29b, sc_29b = sm80_ext.bf16_to_fp8_grp128_cpp(x_29b)
+    out_29b = sm80_ext.fp8_to_bf16_grp128_cpp(fp8_29b, sc_29b).view_as(x_29b)
+    rel_29b = (
+        (out_29b.float() - x_29b.float()).pow(2).sum().sqrt()
+        / x_29b.float().pow(2).sum().sqrt().clamp(min=1e-12)
+    ).item()
+    print(f"[29b] fp8 grp128 subnormal-scale (x*1e-5) round-trip: rel_L2={rel_29b:.6f}", flush=True)
+    assert rel_29b < 0.05, f"FP8 subnormal-scale rel_L2 too high: {rel_29b}"
 
     sm80_ext.shutdown_sm80_ext()
     print("\nALL TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)

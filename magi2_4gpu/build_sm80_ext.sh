@@ -4,6 +4,8 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OBJ_DIR="$DIR/csrc/build_obj"
 OUT="$DIR/libmagi2_sm80.so"
+TMP_OUT=""
+trap 'rm -f "${TMP_OUT:-}"' EXIT
 
 mkdir -p "$OBJ_DIR"
 

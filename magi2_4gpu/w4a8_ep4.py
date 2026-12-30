@@ -178,6 +178,7 @@ def _triton_w4a16_linear(
             and sr.dtype == torch.float8_e4m3fn
             and (q.shape[1] % 8 == 0)
             and (rot in (0, 256))
+            and x_bf16.ndim == 2
         ):
             x_bf16_c = x_bf16.contiguous()
             if rot == 0 or (x_bf16_c.shape[1] % 256 == 0):
@@ -199,6 +200,8 @@ def _triton_w4a16_linear(
                 if out_buf is not None and out_c.data_ptr() != out_buf.data_ptr():
                     out_buf.copy_(out_c)
                     return out_buf
+                if out_buf is None and rows.dtype != torch.bfloat16:
+                    return out_c.to(rows.dtype)
                 return out_c
         if (
             sm80_ext.get_lib() is not None
@@ -397,16 +400,22 @@ class DistributedW4A8Magi2:
         self._i8_vram_hist_cap: int = 3
         self._h2_i8_buf: Optional[Tensor] = None
         self._h2_sc_buf: Optional[Tensor] = None
-        self._r_i8_buf: Optional[Tensor] = None
-        self._r_sc_buf: Optional[Tensor] = None
         self._r_hist_i8: list[tuple[int, Tensor, Tensor]] = []
+        self._pin_r_hist_i8: list[Optional[tuple[Tensor, Tensor]]] = [None, None]
+        self._pin_r_hist_idx = 0
         self._num_den_buf: Optional[Tensor] = None
 
     def _a2a_async(self, recv: Tensor, send: Tensor, slot_id: int, *, is_h2s: bool = False) -> bool:
         """Cross-island A2A enqueue: FP8 E4M3 per MAGI2_A2A_FP8 ('h2s' or 'all'), else exact BF16."""
         fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
         use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
-        if use_fp8 and (recv.nbytes % 4 == 0) and (recv.nbytes // 4) % 256 == 0:
+        if (
+            use_fp8
+            and send.dtype == torch.bfloat16
+            and recv.dtype == torch.bfloat16
+            and (recv.nbytes % 4 == 0)
+            and (recv.nbytes // 4) % 256 == 0
+        ):
             return sm80_ext.dual_island_all_to_all_async_fp8(recv, send, slot_id)
         return sm80_ext.dual_island_all_to_all_async(recv, send, slot_id)
 
@@ -414,7 +423,13 @@ class DistributedW4A8Magi2:
         """Cross-island A2A sync: FP8 E4M3 per MAGI2_A2A_FP8 ('h2s' or 'all'), else exact BF16."""
         fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
         use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
-        if use_fp8 and (recv.nbytes % 4 == 0) and (recv.nbytes // 4) % 256 == 0:
+        if (
+            use_fp8
+            and send.dtype == torch.bfloat16
+            and recv.dtype == torch.bfloat16
+            and (recv.nbytes % 4 == 0)
+            and (recv.nbytes // 4) % 256 == 0
+        ):
             return sm80_ext.dual_island_all_to_all_fp8(recv, send)
         return sm80_ext.dual_island_all_to_all(recv, send)
 
@@ -641,8 +656,6 @@ class DistributedW4A8Magi2:
                 self._pin_r_buf,
                 self._h2_i8_buf,
                 self._h2_sc_buf,
-                self._r_i8_buf,
-                self._r_sc_buf,
                 self._num_den_buf,
             )
         ) or any(isinstance(t, Tensor) and t.is_cuda for _, t, _ in self._r_hist_i8)
@@ -654,9 +667,9 @@ class DistributedW4A8Magi2:
         self._i8_vram_hist_cap = 3
         self._h2_i8_buf = None
         self._h2_sc_buf = None
-        self._r_i8_buf = None
-        self._r_sc_buf = None
         self._r_hist_i8 = []
+        self._pin_r_hist_i8 = [None, None]
+        self._pin_r_hist_idx = 0
         self._num_den_buf = None
         if cleared_cuda and self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -965,9 +978,11 @@ class DistributedW4A8Magi2:
                             if release_after:
                                 del pack
                         del x_sp, x_shd
+                        # aux_s runs shared/modality FFN (may call w4a16_linear_bf16_cpp);
+                        # wait BEFORE merge_linear so main_s never races on its cuBLAS/scratch state.
+                        main_s.wait_stream(aux_s)
                         routed = mlp_mod.merge_linear(out_shd.view(s_rows, -1))
                         del out_shd
-                        main_s.wait_stream(aux_s)
                         routed.add_(aux_out)
                         del aux_out
                         return routed
@@ -992,10 +1007,10 @@ class DistributedW4A8Magi2:
                     out_e = moe_mod._experts(heads, *moe_mod._route(heads))
                     del heads
                     out_e = parallel.head_to_seq(out_e)
+                    main_s.wait_stream(aux_s)
                     routed = mlp_mod.merge_linear(out_e[:, : moe_mod.num_heads].reshape(s_rows, -1))
                     del out_e
 
-                    main_s.wait_stream(aux_s)
                     routed.add_(aux_out)
                     del aux_out
                     return routed
@@ -2062,7 +2077,7 @@ class DistributedW4A8Magi2:
                 cur_2d = cur_c.view(n_rows * mult, int(cur_c.shape[2]))
             else:
                 mult = 1
-                cur_2d = cur_c.view(n_rows, -1)
+                cur_2d = cur_c.view(n_rows, int(cur_c.numel()) // max(n_rows, 1))
             if self._num_den_buf is None or self._num_den_buf.numel() < 2:
                 self._num_den_buf = torch.empty((2,), dtype=torch.float64, device=dev)
             v_num = v_den = a_num = a_den = 0.0
@@ -2173,35 +2188,43 @@ class DistributedW4A8Magi2:
         if self._use_i8_vram_cache and self._r_hist_i8:
             # TaylorSeer damped 1st/2nd-order residual forecast in ONE fused INT8 kernel.
             # Any older history entries spilled to pinned CPU RAM (at tight 720p VRAM headroom)
-            # are staged transiently on GPU only on an actual Cache HIT (~15 ms vs ~9,400 ms saved).
+            # are staged transiently on GPU in 4096-row chunks (<64 MiB peak) only on an actual Cache HIT.
             w0, w1, w2 = _taylor_weights(step, self._r_hist_i8, taylor_order)
             dev = x_in.device
-            r0_i8, r0_sc = self._r_hist_i8[0][1], self._r_hist_i8[0][2]
-            if not r0_i8.is_cuda:
-                r0_i8 = r0_i8.to(dev, non_blocking=False)
-                r0_sc = r0_sc.to(dev, non_blocking=False)
-            r1_i8 = self._r_hist_i8[1][1] if len(self._r_hist_i8) > 1 else None
-            r1_sc = self._r_hist_i8[1][2] if len(self._r_hist_i8) > 1 else None
-            if r1_i8 is not None and not r1_i8.is_cuda:
-                r1_i8 = r1_i8.to(dev, non_blocking=False)
-                r1_sc = r1_sc.to(dev, non_blocking=False)
-            r2_i8 = self._r_hist_i8[2][1] if len(self._r_hist_i8) > 2 else None
-            r2_sc = self._r_hist_i8[2][2] if len(self._r_hist_i8) > 2 else None
-            if r2_i8 is not None and not r2_i8.is_cuda:
-                r2_i8 = r2_i8.to(dev, non_blocking=False)
-                r2_sc = r2_sc.to(dev, non_blocking=False)
+            hist = self._r_hist_i8
+            r0_i8, r0_sc = hist[0][1], hist[0][2]
+            r1_i8 = hist[1][1] if len(hist) > 1 else None
+            r1_sc = hist[1][2] if len(hist) > 1 else None
+            r2_i8 = hist[2][1] if len(hist) > 2 else None
+            r2_sc = hist[2][2] if len(hist) > 2 else None
             rows_flat, d_flat = int(r0_i8.shape[0]), int(r0_i8.shape[1])
-            if x_in.is_contiguous():
+            x_c = x_in if x_in.is_contiguous() else x_in.contiguous()
+            x_2d = x_c.view(rows_flat, d_flat)
+            any_cpu = any(t is not None and not t.is_cuda for t in (r0_i8, r1_i8, r2_i8))
+            if not any_cpu:
                 sm80_ext.cache_taylor_add_i8_inplace_cpp(
-                    x_in.view(rows_flat, d_flat),
+                    x_2d,
                     r0_i8, r0_sc, w0, r1_i8, r1_sc, w1, r2_i8, r2_sc, w2,
                 )
             else:
-                x_c = x_in.contiguous()
-                sm80_ext.cache_taylor_add_i8_inplace_cpp(
-                    x_c.view(rows_flat, d_flat),
-                    r0_i8, r0_sc, w0, r1_i8, r1_sc, w1, r2_i8, r2_sc, w2,
-                )
+                chunk_rows = 4096
+                for c0 in range(0, rows_flat, chunk_rows):
+                    c1 = min(c0 + chunk_rows, rows_flat)
+                    s0 = r0_i8[c0:c1] if r0_i8.is_cuda else r0_i8[c0:c1].to(dev, non_blocking=False)
+                    sc0 = r0_sc[c0:c1] if r0_sc.is_cuda else r0_sc[c0:c1].to(dev, non_blocking=False)
+                    s1 = s1c = s2 = s2c = None
+                    if r1_i8 is not None:
+                        s1 = r1_i8[c0:c1] if r1_i8.is_cuda else r1_i8[c0:c1].to(dev, non_blocking=False)
+                        s1c = r1_sc[c0:c1] if r1_sc.is_cuda else r1_sc[c0:c1].to(dev, non_blocking=False)
+                    if r2_i8 is not None:
+                        s2 = r2_i8[c0:c1] if r2_i8.is_cuda else r2_i8[c0:c1].to(dev, non_blocking=False)
+                        s2c = r2_sc[c0:c1] if r2_sc.is_cuda else r2_sc[c0:c1].to(dev, non_blocking=False)
+                    sm80_ext.cache_taylor_add_i8_inplace_cpp(
+                        x_2d[c0:c1],
+                        s0, sc0, w0, s1, s1c, w1, s2, s2c, w2,
+                    )
+                    del s0, sc0, s1, s1c, s2, s2c
+            if x_c is not x_in:
                 x_in.copy_(x_c)
             del r0_i8, r0_sc, r1_i8, r1_sc, r2_i8, r2_sc
             return x_in
@@ -2243,7 +2266,10 @@ class DistributedW4A8Magi2:
                         # Only snapshot h2/residual on steps whose cached residual can actually be checked by a later step.
                         # For TaylorSeer (taylor_order>0), start saving earlier so 2nd-order history is primed by warmup.
                         save_start = max(0, warmup - 1 - taylor_order)
-                        need_save = save_start <= self._step_idx < (self.total_steps - tail - 1)
+                        need_save = (
+                            save_start <= self._step_idx < (self.total_steps - tail - 1)
+                            and (warmup < self.total_steps - tail)
+                        )
                         if need_save:
                             if self._vram_cache_decision is None:
                                 self._decide_cache_vram(int(args[0].nbytes), taylor_order)
@@ -2330,9 +2356,32 @@ class DistributedW4A8Magi2:
                                 for hi_idx in range(vram_cap - 1, len(self._r_hist_i8)):
                                     st_h, hi_i8, hi_sc = self._r_hist_i8[hi_idx]
                                     if hi_i8.is_cuda:
-                                        cpu_i8 = hi_i8.to("cpu", non_blocking=False).pin_memory()
-                                        cpu_sc = hi_sc.to("cpu", non_blocking=False).pin_memory()
-                                        self._r_hist_i8[hi_idx] = (st_h, cpu_i8, cpu_sc)
+                                        # Reuse 2 alternating pinned CPU slots so demotion never churns
+                                        # cudaHostAlloc/cudaFreeHost on every MISS step.
+                                        slot = self._pin_r_hist_idx & 1
+                                        pin = self._pin_r_hist_i8[slot]
+                                        if pin is not None and any(
+                                            t is pin[0] for _, t, _ in self._r_hist_i8
+                                        ):
+                                            pin = None  # both slots live; replace slot with a fresh pinned pair
+                                        if pin is None or pin[0].shape != hi_i8.shape:
+                                            pin = (
+                                                torch.empty(
+                                                    hi_i8.shape,
+                                                    dtype=torch.int8,
+                                                    pin_memory=(self.device.type == "cuda"),
+                                                ),
+                                                torch.empty(
+                                                    hi_sc.shape,
+                                                    dtype=torch.float32,
+                                                    pin_memory=(self.device.type == "cuda"),
+                                                ),
+                                            )
+                                            self._pin_r_hist_i8[slot] = pin
+                                        self._pin_r_hist_idx += 1
+                                        pin[0].copy_(hi_i8, non_blocking=False)
+                                        pin[1].copy_(hi_sc, non_blocking=False)
+                                        self._r_hist_i8[hi_idx] = (st_h, pin[0], pin[1])
                                         if r_i8 is None and hi_i8.shape == (rows_f, d_f):
                                             r_i8, r_sc = hi_i8, hi_sc
                                         del hi_i8, hi_sc
@@ -2473,9 +2522,9 @@ class DistributedW4A8Magi2:
         self._i8_vram_hist_cap = 3
         self._h2_i8_buf = None
         self._h2_sc_buf = None
-        self._r_i8_buf = None
-        self._r_sc_buf = None
         self._r_hist_i8 = []
+        self._pin_r_hist_i8 = [None, None]
+        self._pin_r_hist_idx = 0
         self._num_den_buf = None
         clear_tile_cache()
         self.model = None
@@ -2680,7 +2729,12 @@ class DistributedW4A8Magi2:
                         s, h_tot = int(x.shape[0]), int(x.shape[1])
                         h_loc = h_tot // 4
                         tail = x.shape[2:]
-                        if x.ndim == 3 and x.is_contiguous() and (int(x.shape[2]) % 8 == 0):
+                        if (
+                            x.ndim == 3
+                            and x.is_contiguous()
+                            and x.element_size() == 2
+                            and (int(x.shape[2]) % 8 == 0)
+                        ):
                             send = torch.empty(
                                 (4, s, h_loc, int(x.shape[2])), dtype=x.dtype, device=x.device
                             )
@@ -2695,7 +2749,12 @@ class DistributedW4A8Magi2:
                     def _fast_h2s(x: Tensor) -> Tensor:
                         s = int(x.shape[0]) // 4
                         tail = x.shape[1:]
-                        if x.ndim == 3 and x.is_contiguous() and (int(x.shape[2]) % 8 == 0):
+                        if (
+                            x.ndim == 3
+                            and x.is_contiguous()
+                            and x.element_size() == 2
+                            and (int(x.shape[2]) % 8 == 0)
+                        ):
                             send = x.view(4, s, int(x.shape[1]), int(x.shape[2]))
                             recv = torch.empty_like(send)
                             if not holder._a2a_sync(recv, send, is_h2s=True):
