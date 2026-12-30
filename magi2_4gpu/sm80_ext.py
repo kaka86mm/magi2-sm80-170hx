@@ -91,8 +91,10 @@ def sm80_sage_local_radius() -> int:
 
 
 def sm80_moe_v2_enabled() -> bool:
-    """Runtime switch: v0.3 single-pass fused INT8 v2 MoE + GPU batch plan."""
-    return _env_flag("MAGI2_MOE_V2", "1")
+    """Runtime switch: v0.3 single-pass fused INT8 v2 MoE (opt-in; default OFF).
+    Hardware ABBA on 4x 170HX proves v0.2's 2-CTA/SM 64x256 W_down (334 TOPS, 126 regs) +
+    128x128 W_gate_up strictly beats per-256-group INT8 v2."""
+    return _env_flag("MAGI2_MOE_V2", "0")
 
 
 def sm80_attn_4chunk_enabled() -> bool:

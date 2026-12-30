@@ -742,7 +742,7 @@ def main() -> int:
     ap.add_argument("--resident-moe-layers", default="auto", help="auto or integer 0..36 (36 = all 40 layers in VRAM)")
     ap.add_argument(
         "--experts-per-batch", type=int, default=0,
-        help="0=auto (16 when MoE v2 enabled for L2 residency, else 32); explicit overrides: 16/32/64/128",
+        help="0=auto (32, hardware-proven optimum on 4x 170HX); explicit overrides: 16/32/64/128",
     )
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--linear-mode", default="hybrid", choices=["hybrid", "triton_w4a16"])
