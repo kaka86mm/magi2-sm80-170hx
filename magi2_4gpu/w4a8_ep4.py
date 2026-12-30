@@ -310,10 +310,11 @@ class DistributedW4A8Magi2:
             self._use_moe_v3 and sm80_ext.sm80_moe_v3_gpu_plan_enabled()
         )
         self._moe_v3_down_tile = sm80_ext.sm80_moe_v3_down_tile_mode()
-        # v0.4 Track D3: zero-extra-VRAM split W_qkv / W_split startup-bubble hiding.
-        self._use_split_proj = bool(
-            self._use_sm80_cpp and sm80_ext.sm80_split_proj_enabled()
+        # v0.4 Track D3: zero-extra-VRAM split W_qkv ('qkv' default) / W_split ('all') startup-bubble hiding.
+        self._split_proj_mode = (
+            sm80_ext.sm80_split_proj_mode() if self._use_sm80_cpp else "off"
         )
+        self._use_split_proj = self._split_proj_mode != "off"
         self._use_dual_island_a2a = False
         self._orig_parallel_fns: Optional[tuple] = None
         self._moe_hot_limit = max(16_384, min(48_000, self.token_chunk * 6))
@@ -803,13 +804,17 @@ class DistributedW4A8Magi2:
         ck = self._ck
         use_ck = self.linear_mode == "hybrid" and ck is not None and q.is_cuda
 
-        # v0.4 Track D3: zero-extra-VRAM split W_qkv / W_split (startup-bubble hiding).
+        # v0.4 Track D3: zero-extra-VRAM split W_qkv ('qkv'/'all') / W_split ('all' only).
         if self._use_split_proj and bits == 4 and mod.num_modality == 1:
             n_rows_q = int(q.shape[0])
             split_kind = None
             if local_prefix == "attention.linear_qkv" and n_rows_q == 80 * 128:
                 split_kind = "qkv"
-            elif local_prefix == "mlp.split_linear" and n_rows_q == 16 * 512:
+            elif (
+                self._split_proj_mode == "all"
+                and local_prefix == "mlp.split_linear"
+                and n_rows_q == 16 * 512
+            ):
                 split_kind = "split"
             if split_kind is not None:
                 dev_q = q.device
@@ -1912,17 +1917,6 @@ class DistributedW4A8Magi2:
                     for i in range(2)
                 ]
 
-                # Kick off linear_g on aux_s (wait main_s after x_n only) overlapped with qkv_c0/rest.
-                g_pre = getattr(attn, "_sm80_g_whi", None) is not None
-                if g_pre and aux_s is not None and x.is_cuda:
-                    x_n.record_stream(aux_s)
-                    aux_s.wait_stream(main_s)
-                    with torch.cuda.stream(aux_s):
-                        g = self._linear_g_2part(attn, x_n, ctx.sizes)
-                        g.record_stream(main_s)
-                else:
-                    g = self._linear_g_2part(attn, x_n, ctx.sizes)
-
                 qkv_c0 = split_pair[0](x_n, ctx.sizes)
                 sm80_ext.qkv_norm_rope_pack_s2h_chunk_cpp(
                     qkv_c0,
@@ -1968,6 +1962,18 @@ class DistributedW4A8Magi2:
                 )
                 if not self._a2a_async(rb1, sb1, 1):
                     raise RuntimeError("Dual-Island async A2A unavailable (attn S2H slot 1)")
+
+                # Kick off linear_g on aux_s AFTER qkv_c0/qkv_rest + Chunk 0/1 DMA enqueue so it
+                # never steals SMs from critical-path W_qkv projections (overlaps with Chunk 0 wait/Sage).
+                g_pre = getattr(attn, "_sm80_g_whi", None) is not None
+                if g_pre and aux_s is not None and x.is_cuda:
+                    x_n.record_stream(aux_s)
+                    aux_s.wait_stream(main_s)
+                    with torch.cuda.stream(aux_s):
+                        g = self._linear_g_2part(attn, x_n, ctx.sizes)
+                        g.record_stream(main_s)
+                else:
+                    g = self._linear_g_2part(attn, x_n, ctx.sizes)
 
                 def _pack_enqueue(ci: int, drop_qkv: bool = False) -> None:
                     nonlocal qkv_rest

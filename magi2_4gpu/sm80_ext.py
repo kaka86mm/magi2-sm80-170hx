@@ -161,9 +161,22 @@ def sm80_moe_v3_down_tile_mode() -> int:
     return val if val in (0, 1, 2) else 0
 
 
+def sm80_split_proj_mode() -> str:
+    """v0.4 Track D3 split-projection mode: 'qkv' (default: attention.linear_qkv only), 'all' (+ mlp.split_linear), or 'off'."""
+    if not sm80_cpp_enabled():
+        return "off"
+    val = os.environ.get("MAGI2_SPLIT_PROJ", "qkv").strip().lower()
+    if val in ("0", "", "false", "no", "off"):
+        return "off"
+    if val in ("all", "both", "full"):
+        return "all"
+    # '1', 'true', 'qkv': split W_qkv only (keeps W_split fused so aux_s shared FFN overlaps Head 0 DMA without fighting moe_route).
+    return "qkv"
+
+
 def sm80_split_proj_enabled() -> bool:
-    """Runtime switch: v0.4 Track D3 zero-extra-VRAM split W_qkv / W_split startup-bubble hiding (default ON)."""
-    return _env_flag("MAGI2_SPLIT_PROJ", "1")
+    """Runtime switch: True when MAGI2_SPLIT_PROJ is active ('qkv' or 'all')."""
+    return sm80_split_proj_mode() != "off"
 
 
 def get_lib() -> Optional[ctypes.CDLL]:
