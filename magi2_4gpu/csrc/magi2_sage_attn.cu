@@ -732,7 +732,7 @@ __global__ void __launch_bounds__(256, 1) k_sm80_sage2_flash_attn_d128(
 }
 
 // =========================================================================
-// 6. v0.3 v4: Dense 2-CTA BM=64, BN=128 / Sparse 3-CTA BM=64, BN=64 Sage-2
+// 6. v0.4 v4: 2-CTA BM=64, BN=128 paired-block Dense/Sparse Sage-2 (+ BN=64 sparse fallback)
 //    + Unified Strided Quant + Native Block-Sparse
 // =========================================================================
 constexpr float kLog2_254 = 7.9940f;        // 2^7.9940 = 254.9376 (< 255)
@@ -769,7 +769,7 @@ static inline SageV4WsLayout sage_v4_ws_layout(int valid, int hq, int hkv, bool 
   L.k_mean = off;      off = align256(off + static_cast<size_t>(hkv) * 128 * sizeof(float));
   L.v_mean = off;      off = align256(off + static_cast<size_t>(hkv) * 128 * sizeof(float));
   L.v_scale = off;     off = align256(off + static_cast<size_t>(hkv) * 128 * sizeof(float));
-  L.kv_part = off;     off = align256(off + static_cast<size_t>(hkv) * kStatSplits * 256 * sizeof(float));
+  L.kv_part = off;     off = align256(off + static_cast<size_t>(hkv) * kStatSplits * 512 * sizeof(float));
   L.k_i8 = off;        off = align256(off + static_cast<size_t>(hkv) * valid_pad_k * 128 * sizeof(int8_t));
   L.k_scale = off;     off = align256(off + static_cast<size_t>(hkv) * n_kblk * sizeof(float));
   L.v_i8_t = off;      off = align256(off + static_cast<size_t>(hkv) * n_kblk * 128 * 64 * sizeof(int8_t));
@@ -788,13 +788,15 @@ static inline SageV4WsLayout sage_v4_ws_layout(int valid, int hq, int hkv, bool 
 
 // ---- Unified strided KV stats (HND: h_stride=valid*128, t_stride=128;
 //      packed SHD: h_stride=128, t_stride=stride_h*128) ----
-__global__ void __launch_bounds__(256) k_sm80_sage_v4_kv_sum_part_d128(
+// Single-pass (K_sum, V_sum, V_min, V_max) -> exact (K_mean, V_mean, V_scale):
+// max_t |v[t,d] - v_mean[d]| == max(v_max[d] - v_mean[d], v_mean[d] - v_min[d]).
+// Eliminates the 2nd full HBM read of V (4 stat launches -> 2).
+__global__ void __launch_bounds__(256) k_sm80_sage_v4_kv_sum_minmax_part_d128(
     const uint16_t* __restrict__ K_base,
     const uint16_t* __restrict__ V_base,
     float* __restrict__ Kv_part,
     int valid, int64_t h_stride, int64_t t_stride) {
-  __shared__ float s_k[256];
-  __shared__ float s_v[256];
+  __shared__ float s_k[256], s_v[256], s_vmin[256], s_vmax[256];
   const int sp = blockIdx.x;
   const int kv_h = blockIdx.y;
   const int tid = threadIdx.x;
@@ -805,48 +807,54 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_kv_sum_part_d128(
   const uint16_t* kp = K_base + static_cast<int64_t>(kv_h) * h_stride + d;
   const uint16_t* vp = V_base + static_cast<int64_t>(kv_h) * h_stride + d;
 
-  float ks = 0.0f, vs = 0.0f;
+  float ks = 0.0f, vs = 0.0f, vmn = INFINITY, vmx = -INFINITY;
   for (int t = t_start + half; t < t_end; t += 2) {
     const int64_t toff = static_cast<int64_t>(t) * t_stride;
     ks += __uint_as_float(static_cast<uint32_t>(__ldg(kp + toff)) << 16);
-    vs += __uint_as_float(static_cast<uint32_t>(__ldg(vp + toff)) << 16);
+    const float vv = __uint_as_float(static_cast<uint32_t>(__ldg(vp + toff)) << 16);
+    vs += vv;
+    vmn = fminf(vmn, vv);
+    vmx = fmaxf(vmx, vv);
   }
   s_k[tid] = ks;
   s_v[tid] = vs;
+  s_vmin[tid] = vmn;
+  s_vmax[tid] = vmx;
   __syncthreads();
   if (half == 0) {
-    float* out = Kv_part + (static_cast<int64_t>(kv_h) * kStatSplits + sp) * 256;
+    float* out = Kv_part + (static_cast<int64_t>(kv_h) * kStatSplits + sp) * 512;
     out[d] = s_k[d] + s_k[128 + d];
     out[128 + d] = s_v[d] + s_v[128 + d];
+    out[256 + d] = fminf(s_vmin[d], s_vmin[128 + d]);
+    out[384 + d] = fmaxf(s_vmax[d], s_vmax[128 + d]);
   }
 }
 
-__global__ void __launch_bounds__(256) k_sm80_sage_v4_v_amax_part_d128(
-    const uint16_t* __restrict__ V_base,
-    const float* __restrict__ V_mean,
-    float* __restrict__ Kv_part,
-    int valid, int64_t h_stride, int64_t t_stride) {
-  __shared__ float s_m[256];
-  const int sp = blockIdx.x;
-  const int kv_h = blockIdx.y;
-  const int tid = threadIdx.x;
-  const int d = tid & 127;
-  const int half = tid >> 7;
-  const float vm = __ldg(V_mean + kv_h * 128 + d);
-  const int t_start = static_cast<int>((static_cast<int64_t>(valid) * sp) / kStatSplits);
-  const int t_end = static_cast<int>((static_cast<int64_t>(valid) * (sp + 1)) / kStatSplits);
-  const uint16_t* vp = V_base + static_cast<int64_t>(kv_h) * h_stride + d;
-
-  float mx = 0.0f;
-  for (int t = t_start + half; t < t_end; t += 2) {
-    const float vv = __uint_as_float(static_cast<uint32_t>(__ldg(vp + static_cast<int64_t>(t) * t_stride)) << 16);
-    mx = fmaxf(mx, fabsf(vv - vm));
+__global__ void __launch_bounds__(128) k_sm80_sage_v4_kv_mean_scale_reduce_d128(
+    const float* __restrict__ Kv_part,
+    float* __restrict__ K_mean,
+    float* __restrict__ V_mean,
+    float* __restrict__ V_scale,
+    int valid) {
+  const int kv_h = blockIdx.x;
+  const int d = threadIdx.x;
+  const float* base = Kv_part + static_cast<int64_t>(kv_h) * kStatSplits * 512 + d;
+  float ks = 0.0f, vs = 0.0f, vmn = INFINITY, vmx = -INFINITY;
+#pragma unroll
+  for (int sp = 0; sp < kStatSplits; ++sp) {
+    const float* p = base + sp * 512;
+    ks += p[0];
+    vs += p[128];
+    vmn = fminf(vmn, p[256]);
+    vmx = fmaxf(vmx, p[384]);
   }
-  s_m[tid] = mx;
-  __syncthreads();
-  if (half == 0) {
-    Kv_part[(static_cast<int64_t>(kv_h) * kStatSplits + sp) * 256 + d] = fmaxf(s_m[d], s_m[128 + d]);
-  }
+  const float inv_n = 1.0f / static_cast<float>(valid);
+  const float km = ks * inv_n;
+  const float vm = vs * inv_n;
+  const float v_amax = (vmn <= vmx) ? fmaxf(vmx - vm, vm - vmn) : 0.0f;
+  K_mean[kv_h * 128 + d] = km;
+  V_mean[kv_h * 128 + d] = vm;
+  V_scale[kv_h * 128 + d] = fmaxf(v_amax, 1e-12f) / 127.0f;
 }
 
 // ---- Q block-128 quant + Sink_eff + optional Q_blk_mean (8 warps x 16 rows/warp) ----
@@ -1638,15 +1646,14 @@ __device__ __forceinline__ float sage2_bn128_p_ex2(int32_t s, int32_t imx, float
              : 0.0f;
 }
 
-__device__ __forceinline__ void sage2_bn128_load_stage(
+__device__ __forceinline__ void sage2_bn128_load_stage_pair(
     uint8_t* __restrict__ smem, int st_off,
     const int8_t* __restrict__ K_i8, const int8_t* __restrict__ V_i8_t,
-    int kv_h, int kb0, int n_kblk, int tid) {
+    int kv_h, int kb0, int kb1, bool ok1, int n_kblk, int tid) {
   int8_t* sk_stage = reinterpret_cast<int8_t*>(smem + st_off);
   int8_t* sv_stage = reinterpret_cast<int8_t*>(smem + 32768 + st_off);
   const int64_t blk_off0 = (static_cast<int64_t>(kv_h) * n_kblk + kb0) * 8192;
-  const bool ok1 = (kb0 + 1) < n_kblk;
-  const int64_t blk_off1 = ok1 ? ((static_cast<int64_t>(kv_h) * n_kblk + kb0 + 1) * 8192) : 0;
+  const int64_t blk_off1 = ok1 ? ((static_cast<int64_t>(kv_h) * n_kblk + kb1) * 8192) : 0;
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     const int chunk = c * 128 + tid;
@@ -1655,7 +1662,7 @@ __device__ __forceinline__ void sage2_bn128_load_stage(
     const int sw8 = swizzle_c16_8(row, c16) * 16;
     cp_async16(sk_stage + row * 128 + sw8,
                K_i8 + blk_off0 + row * 128 + c16 * 16, true);
-    cp_async16(sk_stage + (64 + row) * 128 + sw8,
+    cp_async16(sk_stage + 8192 + row * 128 + sw8,
                ok1 ? (K_i8 + blk_off1 + row * 128 + c16 * 16) : K_i8, ok1);
     const int d_row = chunk >> 2;    // 0..127
     const int vc16 = chunk & 3;      // 0..3
@@ -1687,7 +1694,7 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
     const uint32_t (&q_reg)[4][4],
     const uint8_t* __restrict__ smem, int st_off,
     const float* __restrict__ K_scale,
-    int kv_h, int n_kblk, int kb0, int valid,
+    int kv_h, int n_kblk, int kb0, int kb1, bool ok1, int valid,
     float q_sc0, float q_sc1,
     float& m_i0, float& m_i1, float& l_i0, float& l_i1,
     float (&o_acc)[16][4]) {
@@ -1724,10 +1731,10 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
   }
 
   // Stage 2a: Dual-scale (per-64-key K_scale) row-max & o_acc rescale
-  const bool has_hi = (!kCheckMask) || ((kb0 + 1) < n_kblk);
-  const int64_t ks_base = static_cast<int64_t>(kv_h) * n_kblk + kb0;
-  const float k_sc_lo = __ldg(K_scale + ks_base);
-  const float k_sc_hi = has_hi ? __ldg(K_scale + ks_base + 1) : 0.0f;
+  const bool has_hi = (!kCheckMask) || ok1;
+  const int64_t ks_base = static_cast<int64_t>(kv_h) * n_kblk;
+  const float k_sc_lo = __ldg(K_scale + ks_base + kb0);
+  const float k_sc_hi = has_hi ? __ldg(K_scale + ks_base + kb1) : 0.0f;
   const float sc0_lo = q_sc0 * k_sc_lo;
   const float sc1_lo = q_sc1 * k_sc_lo;
   const float sc0_hi = q_sc0 * k_sc_hi;
@@ -1738,14 +1745,31 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
 #pragma unroll
   for (int ti = 0; ti < 16; ++ti) {
     if (kCheckMask) {
-      const int col = kb0 * 64 + ti * 8 + 2 * tid_in_group;
-      if (col >= valid) {
+      if (ti < 8) {
+        const int col = kb0 * 64 + ti * 8 + 2 * tid_in_group;
+        if (col >= valid) {
+          s_i32[ti][0] = -1000000000;
+          s_i32[ti][2] = -1000000000;
+        }
+        if (col + 1 >= valid) {
+          s_i32[ti][1] = -1000000000;
+          s_i32[ti][3] = -1000000000;
+        }
+      } else if (!ok1) {
         s_i32[ti][0] = -1000000000;
-        s_i32[ti][2] = -1000000000;
-      }
-      if (col + 1 >= valid) {
         s_i32[ti][1] = -1000000000;
+        s_i32[ti][2] = -1000000000;
         s_i32[ti][3] = -1000000000;
+      } else {
+        const int col = kb1 * 64 + (ti - 8) * 8 + 2 * tid_in_group;
+        if (col >= valid) {
+          s_i32[ti][0] = -1000000000;
+          s_i32[ti][2] = -1000000000;
+        }
+        if (col + 1 >= valid) {
+          s_i32[ti][1] = -1000000000;
+          s_i32[ti][3] = -1000000000;
+        }
       }
     }
     if (ti < 8) {
@@ -1819,7 +1843,9 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
     const int b_c16 = ((lane >> 3) & 1) + 2 * (kp & 1);
     const int nkp = kp + 1;
     const int nb0 = nkp * 4;
-    const int ncol0 = kb0 * 64 + nb0 * 8 + 2 * tid_in_group;
+    const int ncol0 = (nkp < 2)
+                          ? (kb0 * 64 + nb0 * 8 + 2 * tid_in_group)
+                          : (ok1 ? (kb1 * 64 + (nb0 - 8) * 8 + 2 * tid_in_group) : valid);
     const int32_t nim0 = (nkp < 2) ? imx0_lo : imx0_hi;
     const int32_t nim1 = (nkp < 2) ? imx1_lo : imx1_hi;
     const float nsc0 = (nkp < 2) ? sc0_lo : sc0_hi;
@@ -1827,11 +1853,14 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
     const float nof0 = (nkp < 2) ? off0_lo : off0_hi;
     const float nof1 = (nkp < 2) ? off1_lo : off1_hi;
     uint32_t p_nxt[4];
-    uint32_t b_cur[4];
+    uint32_t b_cur[4], b_nxt[4];
+    ldsm_x4(b_cur, sv_half + b_base0 * 64 + swizzle_c16_4(b_base0, b_c16) * 16);
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
-      const int br = b_base0 + nt * 16;
-      ldsm_x4(b_cur, sv_half + br * 64 + swizzle_c16_4(br, b_c16) * 16);
+      if (nt < 7) {
+        const int brn = b_base0 + (nt + 1) * 16;
+        ldsm_x4(b_nxt, sv_half + brn * 64 + swizzle_c16_4(brn, b_c16) * 16);
+      }
       mma_u8s8(pv_i32[2 * nt], p_cur, b_cur[0], b_cur[1]);
       mma_u8s8(pv_i32[2 * nt + 1], p_cur, b_cur[2], b_cur[3]);
       if (kp < 3) {
@@ -1857,6 +1886,10 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
         o_acc[i1][2] = fmaf(static_cast<float>(pv_i32[i1][2]), pv_sc1, o_acc[i1][2]);
         o_acc[i1][3] = fmaf(static_cast<float>(pv_i32[i1][3]), pv_sc1, o_acc[i1][3]);
       }
+      if (nt < 7) {
+        b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
+        b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+      }
     }
     if (kp < 3) {
       p_cur[0] = p_nxt[0]; p_cur[1] = p_nxt[1]; p_cur[2] = p_nxt[2]; p_cur[3] = p_nxt[3];
@@ -1870,6 +1903,7 @@ __device__ __forceinline__ void sage2_bn128_block_compute(
   l_i1 = fmaf(rs1, pv_sc1, l_i1);
 }
 
+template <bool kSparse>
 __global__ void __launch_bounds__(128, 2) k_sm80_sage2_flash_attn_bn128_2cta_d128(
     const int8_t* __restrict__ Q_i8,
     const float* __restrict__ Q_scale,
@@ -1879,6 +1913,8 @@ __global__ void __launch_bounds__(128, 2) k_sm80_sage2_flash_attn_bn128_2cta_d12
     const int8_t* __restrict__ V_i8_t,
     const float* __restrict__ V_mean,
     const float* __restrict__ V_scale,
+    const int32_t* __restrict__ ActiveKIdx,
+    const int32_t* __restrict__ ActiveKCount,
     uint16_t* __restrict__ Out_shd,
     int valid, int valid_pad_q, int n_kblk, int repeat,
     int out_h_lo, int out_h_tot, float sm_scale) {
@@ -1934,22 +1970,66 @@ __global__ void __launch_bounds__(128, 2) k_sm80_sage2_flash_attn_bn128_2cta_d12
   float l_i0 = 1.0f;
   float l_i1 = 1.0f;
 
-  const int n_kblk128 = (n_kblk + 1) >> 1;
   int st_off = 0;
-  if (n_kblk128 > 0) {
-    sage2_bn128_load_stage(smem, 0, K_i8, V_i8_t, kv_h, 0, n_kblk, tid);
+  if (!kSparse) {
+    const int n_kblk128 = (n_kblk + 1) >> 1;
+    if (n_kblk128 > 0) {
+      sage2_bn128_load_stage_pair(smem, 0, K_i8, V_i8_t, kv_h, 0, 1, (1 < n_kblk), n_kblk, tid);
 #pragma unroll 1
-    for (int kb128 = 0; kb128 < n_kblk128; ++kb128) {
+      for (int kb128 = 0; kb128 < n_kblk128; ++kb128) {
+        cp_wait<0>();
+        __syncthreads();
+        const int kb0 = kb128 * 2;
+        const int kb1 = kb0 + 1;
+        const bool ok1 = (kb1 < n_kblk);
+        if (kb128 + 1 < n_kblk128) {
+          const int nb0 = (kb128 + 1) * 2;
+          sage2_bn128_load_stage_pair(smem, st_off ^ 16384, K_i8, V_i8_t, kv_h,
+                                      nb0, nb0 + 1, (nb0 + 1 < n_kblk), n_kblk, tid);
+        }
+        if (kb128 + 1 < n_kblk128) {
+          sage2_bn128_block_compute<false>(q_reg, smem, st_off, K_scale, kv_h, n_kblk,
+                                           kb0, kb1, ok1, valid,
+                                           q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
+        } else {
+          sage2_bn128_block_compute<true>(q_reg, smem, st_off, K_scale, kv_h, n_kblk,
+                                          kb0, kb1, ok1, valid,
+                                          q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
+        }
+        st_off ^= 16384;
+      }
+    }
+  } else {
+    const int64_t qb = static_cast<int64_t>(q_h) * (valid_pad_q >> 7) + (blockIdx.x >> 1);
+    const int n_act = ActiveKCount[qb];
+    const int32_t* act_idx = ActiveKIdx + qb * n_kblk;
+    const int n_pairs = (n_act + 1) >> 1;
+    if (n_pairs > 0) {
+      const bool ok1 = (1 < n_act);
+      sage2_bn128_load_stage_pair(smem, 0, K_i8, V_i8_t, kv_h,
+                                  act_idx[0], ok1 ? act_idx[1] : 0, ok1, n_kblk, tid);
+    }
+#pragma unroll 1
+    for (int p = 0; p < n_pairs; ++p) {
       cp_wait<0>();
       __syncthreads();
-      if (kb128 + 1 < n_kblk128) {
-        sage2_bn128_load_stage(smem, st_off ^ 16384, K_i8, V_i8_t, kv_h, (kb128 + 1) * 2, n_kblk, tid);
+      if (p + 1 < n_pairs) {
+        const int np = 2 * (p + 1);
+        const bool nok1 = (np + 1) < n_act;
+        sage2_bn128_load_stage_pair(smem, st_off ^ 16384, K_i8, V_i8_t, kv_h,
+                                    act_idx[np], nok1 ? act_idx[np + 1] : 0, nok1, n_kblk, tid);
       }
-      if (kb128 + 1 < n_kblk128) {
-        sage2_bn128_block_compute<false>(q_reg, smem, st_off, K_scale, kv_h, n_kblk, kb128 * 2, valid,
+      const int kb0 = act_idx[2 * p];
+      const bool ok1 = (2 * p + 1) < n_act;
+      const int kb1 = ok1 ? act_idx[2 * p + 1] : 0;
+      const bool need_mask = (!ok1) || (kb0 == n_kblk - 1) || (kb1 == n_kblk - 1);
+      if (!need_mask) {
+        sage2_bn128_block_compute<false>(q_reg, smem, st_off, K_scale, kv_h, n_kblk,
+                                         kb0, kb1, true, valid,
                                          q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
       } else {
-        sage2_bn128_block_compute<true>(q_reg, smem, st_off, K_scale, kv_h, n_kblk, kb128 * 2, valid,
+        sage2_bn128_block_compute<true>(q_reg, smem, st_off, K_scale, kv_h, n_kblk,
+                                        kb0, kb1, ok1, valid,
                                         q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
       }
       st_off ^= 16384;
@@ -2080,7 +2160,8 @@ void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hn
   CK_CUDA(cudaGetLastError());
 }
 
-// Shared v4 tail: Q quant (+ optional block mask) + dense 2-CTA BM=64, BN=128 / sparse 3-CTA BM=64, BN=64 flash attention.
+// Shared v4 tail: Q quant (+ optional block mask) + 2-CTA BM=64, BN=128 paired-block dense/sparse flash attention
+// (sparse BN=64 fallback via MAGI2_SAGE_SPARSE_BN64=1).
 static void sage_v4_run_q_and_flash(
     const uint16_t* Q_base, const float* K_mean, const float* Sinks_f32,
     const int8_t* K_i8, const float* K_scale, const int8_t* V_i8_t,
@@ -2107,25 +2188,43 @@ static void sage_v4_run_q_and_flash(
     CK_LAUNCH();
   }
 
+  static const bool s_use_sparse_bn64 = []() {
+    const char* e = std::getenv("MAGI2_SAGE_SPARSE_BN64");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  static std::atomic<uint32_t> attr_bn128_dense_mask{0u};
+  static std::atomic<uint32_t> attr_bn128_sparse_mask{0u};
+  int dev = 0;
+  CK_CUDA(cudaGetDevice(&dev));
+  const bool track = (dev >= 0 && dev < 32);
   const int n_qcta = (valid + 63) / 64;
   if (sparse) {
-    k_sm80_sage2_flash_attn_bn64_d128<true><<<dim3(n_qcta, hq), 128, 41216, st>>>(
-        Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
-        ActiveKIdx, ActiveKCount, Out_shd,
-        valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
-        out_h_lo, out_h_tot, sm_scale);
-  } else {
-    static std::atomic<uint32_t> attr_v4_bn128_mask{0u};
-    int dev = 0;
-    CK_CUDA(cudaGetDevice(&dev));
-    const bool track = (dev >= 0 && dev < 32);
-    if (!track || !(attr_v4_bn128_mask.load(std::memory_order_acquire) & (1u << dev))) {
-      CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn128_2cta_d128,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
-      if (track) attr_v4_bn128_mask.fetch_or(1u << dev, std::memory_order_release);
+    if (s_use_sparse_bn64) {
+      k_sm80_sage2_flash_attn_bn64_d128<true><<<dim3(n_qcta, hq), 128, 41216, st>>>(
+          Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
+          ActiveKIdx, ActiveKCount, Out_shd,
+          valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
+          out_h_lo, out_h_tot, sm_scale);
+    } else {
+      if (!track || !(attr_bn128_sparse_mask.load(std::memory_order_acquire) & (1u << dev))) {
+        CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn128_2cta_d128<true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+        if (track) attr_bn128_sparse_mask.fetch_or(1u << dev, std::memory_order_release);
+      }
+      k_sm80_sage2_flash_attn_bn128_2cta_d128<true><<<dim3(n_qcta, hq), 128, 65536, st>>>(
+          Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
+          ActiveKIdx, ActiveKCount, Out_shd,
+          valid, valid_pad_q, n_kblk, repeat, out_h_lo, out_h_tot, sm_scale);
     }
-    k_sm80_sage2_flash_attn_bn128_2cta_d128<<<dim3(n_qcta, hq), 128, 65536, st>>>(
-        Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale, Out_shd,
+  } else {
+    if (!track || !(attr_bn128_dense_mask.load(std::memory_order_acquire) & (1u << dev))) {
+      CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn128_2cta_d128<false>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+      if (track) attr_bn128_dense_mask.fetch_or(1u << dev, std::memory_order_release);
+    }
+    k_sm80_sage2_flash_attn_bn128_2cta_d128<false><<<dim3(n_qcta, hq), 128, 65536, st>>>(
+        Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
+        nullptr, nullptr, Out_shd,
         valid, valid_pad_q, n_kblk, repeat, out_h_lo, out_h_tot, sm_scale);
   }
   CK_LAUNCH();
@@ -2193,15 +2292,11 @@ void magi2_sage_attn_v4_d128(const void* Q_hnd, const void* K_hnd, const void* V
   const int64_t h_stride = static_cast<int64_t>(valid) * 128;
   const int64_t t_stride = 128;
 
-  k_sm80_sage_v4_kv_sum_part_d128<<<dim3(kStatSplits, hkv), 256, 0, st>>>(
+  k_sm80_sage_v4_kv_sum_minmax_part_d128<<<dim3(kStatSplits, hkv), 256, 0, st>>>(
       kp, vp, Kv_part, valid, h_stride, t_stride);
   CK_LAUNCH();
-  k_sm80_sage_kv_mean_reduce_d128<<<hkv, 128, 0, st>>>(Kv_part, K_mean, V_mean, valid);
-  CK_LAUNCH();
-  k_sm80_sage_v4_v_amax_part_d128<<<dim3(kStatSplits, hkv), 256, 0, st>>>(
-      vp, V_mean, Kv_part, valid, h_stride, t_stride);
-  CK_LAUNCH();
-  k_sm80_sage_v_scale_reduce_d128<<<hkv, 128, 0, st>>>(Kv_part, V_scale);
+  k_sm80_sage_v4_kv_mean_scale_reduce_d128<<<hkv, 128, 0, st>>>(
+      Kv_part, K_mean, V_mean, V_scale, valid);
   CK_LAUNCH();
   k_sm80_sage_v4_quant_k_blk64_d128<<<dim3(n_kblk, hkv), 256, 0, st>>>(
       kp, K_mean, K_i8, K_scale, sparse ? K_blk_mean : nullptr,
@@ -2295,15 +2390,11 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
   const int64_t t_stride = static_cast<int64_t>(stride_h) * 128;
 
   if (kv_shared_reuse == 0) {
-    k_sm80_sage_v4_kv_sum_part_d128<<<dim3(kStatSplits, hkv_eff), 256, 0, st>>>(
+    k_sm80_sage_v4_kv_sum_minmax_part_d128<<<dim3(kStatSplits, hkv_eff), 256, 0, st>>>(
         kp, vp, Kv_part, valid, h_stride, t_stride);
     CK_LAUNCH();
-    k_sm80_sage_kv_mean_reduce_d128<<<hkv_eff, 128, 0, st>>>(Kv_part, K_mean, V_mean, valid);
-    CK_LAUNCH();
-    k_sm80_sage_v4_v_amax_part_d128<<<dim3(kStatSplits, hkv_eff), 256, 0, st>>>(
-        vp, V_mean, Kv_part, valid, h_stride, t_stride);
-    CK_LAUNCH();
-    k_sm80_sage_v_scale_reduce_d128<<<hkv_eff, 128, 0, st>>>(Kv_part, V_scale);
+    k_sm80_sage_v4_kv_mean_scale_reduce_d128<<<hkv_eff, 128, 0, st>>>(
+        Kv_part, K_mean, V_mean, V_scale, valid);
     CK_LAUNCH();
     k_sm80_sage_v4_quant_k_blk64_d128<<<dim3(n_kblk, hkv_eff), 256, 0, st>>>(
         kp, K_mean, K_i8, K_scale, sparse ? K_blk_mean : nullptr,

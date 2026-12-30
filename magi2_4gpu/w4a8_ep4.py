@@ -289,6 +289,22 @@ class DistributedW4A8Magi2:
         self._use_moe_v2 = bool(
             self.moe_int8 and self._use_sm80_cpp and sm80_ext.sm80_moe_v2_enabled()
         )
+        # v0.4 Track D1: 2-CTA fused INT8 MoE v3 + zero-host-sync GPU batch plan + L2-resident scratch.
+        # Explicit MAGI2_MOE_V2=1 keeps v2; otherwise v3 takes priority over v0.2.
+        self._use_moe_v3 = bool(
+            self.moe_int8
+            and self._use_sm80_cpp
+            and sm80_ext.sm80_moe_v3_enabled()
+            and not self._use_moe_v2
+        )
+        self._use_moe_v3_gpu_plan = bool(
+            self._use_moe_v3 and sm80_ext.sm80_moe_v3_gpu_plan_enabled()
+        )
+        self._moe_v3_down_tile = sm80_ext.sm80_moe_v3_down_tile_mode()
+        # v0.4 Track D3: zero-extra-VRAM split W_qkv / W_split startup-bubble hiding.
+        self._use_split_proj = bool(
+            self._use_sm80_cpp and sm80_ext.sm80_split_proj_enabled()
+        )
         self._use_dual_island_a2a = False
         self._orig_parallel_fns: Optional[tuple] = None
         self._moe_hot_limit = max(16_384, min(48_000, self.token_chunk * 6))
@@ -354,6 +370,7 @@ class DistributedW4A8Magi2:
         self._moe_plan_eids: Optional[Tensor] = None
         self._moe_plan_tiles: Optional[Tensor] = None
         self._moe_plan_ntiles: Optional[Tensor] = None
+        self._moe_plan_meta: Optional[Tensor] = None
         # Track B2 reusable SageAttention workspace & zero-alloc A2A / e_ids pools
         self._sage_ws: Optional[Tensor] = None
         self._a2a_pool: Optional[Tensor] = None
@@ -497,7 +514,7 @@ class DistributedW4A8Magi2:
             self._moe_ids_buf = torch.empty((s_len * 8,), dtype=torch.int64, device=dev)
 
         if self.moe_int8 and self._use_sm80_cpp:
-            # Track B1/C2 INT8 scratch (never allocate 393 MiB _moe_gu_out_scratch in this mode!)
+            # Track B1/C2/D1 INT8 scratch (never allocate 393 MiB _moe_gu_out_scratch in this mode!)
             need_hx = s_len * d_head
             if (
                 self._moe_head_x_i8_scratch is None
@@ -508,16 +525,11 @@ class DistributedW4A8Magi2:
             need_w = epb * (2 * d_expert) * d_head
             if self._moe_w_i8_scratch is None or self._moe_w_i8_scratch.numel() < need_w:
                 self._moe_w_i8_scratch = torch.empty((need_w,), dtype=torch.int8, device=dev)
-            need_x = hot_limit * d_head
-            if self._moe_x_i8_scratch is None or self._moe_x_i8_scratch.numel() < need_x:
-                self._moe_x_i8_scratch = torch.empty((need_x,), dtype=torch.int8, device=dev)
-                self._moe_x_sc_scratch = torch.empty((hot_limit,), dtype=torch.float32, device=dev)
             need_h = hot_limit * d_expert
             if self._moe_h_i8_scratch is None or self._moe_h_i8_scratch.numel() < need_h:
                 self._moe_h_i8_scratch = torch.empty((need_h,), dtype=torch.int8, device=dev)
-            if self._use_moe_v2:
-                # v0.3 Track C2: no 96 MiB _moe_hrot_scratch, no eager _moe_wdn_i8_scratch;
-                # per-256-block H scales + reusable GPU batch-plan buffers.
+            if self._use_moe_v3 or self._use_moe_v2:
+                # v0.3/v0.4 Track C2/D1: per-256-block H scales + reusable GPU batch-plan buffers.
                 need_h_sc = hot_limit * (d_expert // 256)
                 if (
                     self._moe_h_sc_grp256_scratch is None
@@ -538,7 +550,31 @@ class DistributedW4A8Magi2:
                     )
                 if self._moe_plan_ntiles is None:
                     self._moe_plan_ntiles = torch.empty((1,), dtype=torch.int32, device=dev)
+            if self._use_moe_v3:
+                # v0.4 Track D1: ~250 MiB VRAM saved vs v0.2 — NO _moe_hrot_scratch (192 MiB BF16),
+                # NO _moe_x_i8_scratch/_moe_x_sc_scratch (24 MiB), NO _moe_x_scratch (48 MiB BF16 dn_out).
+                # Only w_gu (32 MiB @ epb=16) + w_dn (16 MiB @ epb=16) resident for L2-hot sequential use.
+                need_wdn = epb * d_head * d_expert
+                if (
+                    self._moe_wdn_i8_scratch is None
+                    or self._moe_wdn_i8_scratch.numel() < need_wdn
+                ):
+                    self._moe_wdn_i8_scratch = torch.empty((need_wdn,), dtype=torch.int8, device=dev)
+                if self._moe_plan_meta is None:
+                    self._moe_plan_meta = torch.empty((2,), dtype=torch.int32, device=dev)
+            elif self._use_moe_v2:
+                need_x = hot_limit * d_head
+                if self._moe_x_i8_scratch is None or self._moe_x_i8_scratch.numel() < need_x:
+                    self._moe_x_i8_scratch = torch.empty((need_x,), dtype=torch.int8, device=dev)
+                    self._moe_x_sc_scratch = torch.empty((hot_limit,), dtype=torch.float32, device=dev)
+                # BF16 dn_out staging buffer for weighted_scatter_add_i32_cpp
+                if self._moe_x_scratch is None or self._moe_x_scratch.numel() < need_x:
+                    self._moe_x_scratch = torch.empty((need_x,), dtype=torch.bfloat16, device=dev)
             else:
+                need_x = hot_limit * d_head
+                if self._moe_x_i8_scratch is None or self._moe_x_i8_scratch.numel() < need_x:
+                    self._moe_x_i8_scratch = torch.empty((need_x,), dtype=torch.int8, device=dev)
+                    self._moe_x_sc_scratch = torch.empty((hot_limit,), dtype=torch.float32, device=dev)
                 need_wdn = epb * d_head * d_expert
                 if self._moe_wdn_i8_scratch is None or self._moe_wdn_i8_scratch.numel() < need_wdn:
                     self._moe_wdn_i8_scratch = torch.empty((need_wdn,), dtype=torch.int8, device=dev)
@@ -547,9 +583,9 @@ class DistributedW4A8Magi2:
                 # Intermediate SwiGLU7 BF16 staging buffer (96 MiB, 297 MiB smaller than v0.1 gu_out!)
                 if self._moe_hrot_scratch is None or self._moe_hrot_scratch.numel() < need_h:
                     self._moe_hrot_scratch = torch.empty((need_h,), dtype=torch.bfloat16, device=dev)
-            # BF16 dn_out staging buffer for weighted_scatter_add_i32_cpp
-            if self._moe_x_scratch is None or self._moe_x_scratch.numel() < need_x:
-                self._moe_x_scratch = torch.empty((need_x,), dtype=torch.bfloat16, device=dev)
+                # BF16 dn_out staging buffer for weighted_scatter_add_i32_cpp
+                if self._moe_x_scratch is None or self._moe_x_scratch.numel() < need_x:
+                    self._moe_x_scratch = torch.empty((need_x,), dtype=torch.bfloat16, device=dev)
         else:
             # BF16 bit-exact path scratch
             need_w = epb * (2 * d_expert) * d_head
@@ -748,6 +784,122 @@ class DistributedW4A8Magi2:
         ck = self._ck
         use_ck = self.linear_mode == "hybrid" and ck is not None and q.is_cuda
 
+        # v0.4 Track D3: zero-extra-VRAM split W_qkv / W_split (startup-bubble hiding).
+        if self._use_split_proj and bits == 4 and mod.num_modality == 1:
+            n_rows_q = int(q.shape[0])
+            split_kind = None
+            if local_prefix == "attention.linear_qkv" and n_rows_q == 80 * 128:
+                split_kind = "qkv"
+            elif local_prefix == "mlp.split_linear" and n_rows_q == 16 * 512:
+                split_kind = "split"
+            if split_kind is not None:
+                dev_q = q.device
+                if split_kind == "qkv":
+                    d_h = 128
+                    heads_c0 = (
+                        [r * 16 + h for r in range(4) for h in range(4)]
+                        + [64 + r * 2 + 0 for r in range(4)]
+                        + [72 + r * 2 + 0 for r in range(4)]
+                    )
+                    heads_rest = (
+                        [r * 16 + h for r in range(4) for h in range(4, 16)]
+                        + [64 + r * 2 + 1 for r in range(4)]
+                        + [72 + r * 2 + 1 for r in range(4)]
+                    )
+                    n_rows = 80 * d_h
+                else:
+                    d_h = 512
+                    heads_c0 = [r * 4 + 0 for r in range(4)]
+                    heads_rest = [r * 4 + h for r in range(4) for h in range(1, 4)]
+                    n_rows = 16 * d_h
+                offs = torch.arange(d_h, dtype=torch.int64, device=dev_q).unsqueeze(0)
+                idx_c0 = (
+                    torch.tensor(heads_c0, dtype=torch.int64, device=dev_q).unsqueeze(1) * d_h + offs
+                ).reshape(-1).contiguous()
+                idx_rest = (
+                    torch.tensor(heads_rest, dtype=torch.int64, device=dev_q).unsqueeze(1) * d_h + offs
+                ).reshape(-1).contiguous()
+                assert int(idx_c0.numel()) + int(idx_rest.numel()) == n_rows_q
+                q_c0 = q.index_select(0, idx_c0).contiguous()
+                sr_c0 = sr.index_select(0, idx_c0).contiguous()
+                sc_c0 = sc.index_select(0, idx_c0).contiguous()
+                q_rest = q.index_select(0, idx_rest).contiguous()
+                sr_rest = sr.index_select(0, idx_rest).contiguous()
+                sc_rest = sc.index_select(0, idx_rest).contiguous()
+                # Immediately drop full-weight references so 0.00 MiB extra VRAM is held.
+                del q, sr, sc
+
+                def _make_part_fwd(qp: Tensor, srp: Tensor, scp: Tensor):
+                    def _linear_video_p(
+                        rows: Tensor, out_buf: Optional[Tensor] = None
+                    ) -> Tensor:
+                        if use_ck and not self._force_w4a16:
+                            res = ck.w4a8_int8_linear(
+                                rows,
+                                qp,
+                                srp,
+                                scp,
+                                codebook=cb_f,
+                                group_size=gs,
+                                convrot_groupsize=rot,
+                                out_dtype=rows.dtype,
+                            )
+                            if out_buf is not None:
+                                out_buf.copy_(res)
+                                return out_buf
+                            return res
+                        return _triton_w4a16_linear(
+                            rows, qp, srp, scp, cb_f, gs, rot, w4a8_ops, out_buf=out_buf
+                        )
+
+                    def _fwd_p(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
+                        if self._force_w4a16 or not use_ck:
+                            return _triton_w4a16_linear(
+                                x, qp, srp, scp, cb_f, gs, rot, w4a8_ops
+                            )
+                        v_len = self._cur_v_len
+                        if v_len is not None and self._cur_total_s == x.shape[0]:
+                            if v_len <= 0:
+                                # All local rows on this SP rank are audio/text -> full W4A16!
+                                return _triton_w4a16_linear(
+                                    x, qp, srp, scp, cb_f, gs, rot, w4a8_ops
+                                )
+                            if v_len < x.shape[0]:
+                                out = x.new_empty(x.shape[0], qp.shape[0])
+                                _linear_video_p(x[:v_len], out_buf=out[:v_len])
+                                _triton_w4a16_linear(
+                                    x[v_len:],
+                                    qp,
+                                    srp,
+                                    scp,
+                                    cb_f,
+                                    gs,
+                                    rot,
+                                    w4a8_ops,
+                                    out_buf=out[v_len:],
+                                )
+                                return out
+                        return _linear_video_p(x)
+
+                    return _fwd_p
+
+                _fwd_part0 = _make_part_fwd(q_c0, sr_c0, sc_c0)
+                _fwd_part1 = _make_part_fwd(q_rest, sr_rest, sc_rest)
+                mod._fwd_split_pair = (_fwd_part0, _fwd_part1)
+                self._patched_modules.append((mod, "_fwd_split_pair"))
+
+                def _fwd_split(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
+                    c0 = _fwd_part0(x, sizes)
+                    c1 = _fwd_part1(x, sizes)
+                    out = x.new_empty((x.shape[0], n_rows))
+                    out.index_copy_(1, idx_c0, c0)
+                    out.index_copy_(1, idx_rest, c1)
+                    return out
+
+                mod.forward = _fwd_split
+                self._patched_modules.append((mod, "forward"))
+                return
+
         def _linear_video(
             rows: Tensor, q_: Tensor, sr_: Tensor, sc_: Tensor, out_buf: Optional[Tensor] = None
         ) -> Tensor:
@@ -877,10 +1029,6 @@ class DistributedW4A8Magi2:
                 if self._use_sm80_cpp and self._aux_stream is not None and parallel.world_size() > 1:
                     main_s = torch.cuda.current_stream(self.device)
                     aux_s = self._aux_stream
-                    # Launch critical-path split_linear FIRST, then make aux stream wait on it so
-                    # shared/mod FFN never competes for SMs with split_linear.
-                    x_sp = mlp_mod.split_linear(x_norm)
-                    s_rows = x_sp.shape[0]
                     d_head = moe_mod.d_head
                     use_pipe = (
                         sm80_ext.sm80_pipe_a2a_enabled()
@@ -892,15 +1040,9 @@ class DistributedW4A8Magi2:
                         and (int(moe_mod.d_expert) % 256 == 0)
                         and hasattr(moe_mod, "_sm80_route_w")
                     )
+                    split_pair = getattr(mlp_mod.split_linear, "_fwd_split_pair", None)
                     if use_pipe:
-                        aux_s.wait_stream(main_s)
-                        x_norm.record_stream(aux_s)
-                        with torch.cuda.stream(aux_s):
-                            aux_out = torch.empty_like(x_norm)
-                            _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
-                            aux_out.record_stream(main_s)
-
-                        x_shd = x_sp.view(s_rows, moe_mod.num_heads, d_head)
+                        s_rows = int(x_norm.shape[0])
                         head_elems = 4 * s_rows * d_head
                         pool = self._ensure_a2a_pool(9 * head_elems)
                         s_in_pool = [
@@ -921,21 +1063,80 @@ class DistributedW4A8Magi2:
                             pool[8 * head_elems : 9 * head_elems].view(4, s_rows, d_head),
                         ]
 
-                        def _enq_moe_in(idx: int, drop_x: bool = False) -> None:
-                            nonlocal x_sp, x_shd
-                            sb = s_in_pool[idx & 1]
-                            sm80_ext.moe_extract_head_s2h_cpp(x_shd, sb, idx)
-                            if drop_x:
-                                x_sp = None
-                                x_shd = None
-                            rb = r_in_pool[idx % 3]
-                            if not self._a2a_async(rb, sb, idx):
+                        if split_pair is not None:
+                            # v0.4 Track D3: split W_split part0 (Head 0 for all ranks, 2048 rows)
+                            # -> enqueue its S2H DMA immediately, then compute part1 (Heads 1..3, 6144 rows)
+                            # while Head 0 crosses PCIe.
+                            x_h0 = split_pair[0](x_norm)
+                            sm80_ext.moe_extract_head_s2h_cpp(
+                                x_h0.view(s_rows, 4, d_head), s_in_pool[0], 0
+                            )
+                            if not self._a2a_async(r_in_pool[0], s_in_pool[0], 0):
                                 raise RuntimeError(
-                                    f"Dual-Island async A2A unavailable (MoE S2H slot {idx})"
+                                    "Dual-Island async A2A unavailable (MoE S2H slot 0)"
+                                )
+                            x_h0 = None
+
+                            x_rest = split_pair[1](x_norm)
+                            # Start shared/modality FFN on aux_s AFTER split_linear finishes so it
+                            # never steals SMs from split_linear, overlapped with Heads 0-3 MoE.
+                            aux_s.wait_stream(main_s)
+                            x_norm.record_stream(aux_s)
+                            with torch.cuda.stream(aux_s):
+                                aux_out = torch.empty_like(x_norm)
+                                _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
+                                aux_out.record_stream(main_s)
+
+                            sm80_ext.moe_extract_head_s2h_cpp(
+                                x_rest.view(s_rows, 12, d_head), s_in_pool[1], 0
+                            )
+                            if not self._a2a_async(r_in_pool[1], s_in_pool[1], 1):
+                                raise RuntimeError(
+                                    "Dual-Island async A2A unavailable (MoE S2H slot 1)"
                                 )
 
-                        _enq_moe_in(0)
-                        _enq_moe_in(1)
+                            def _enq_moe_in(idx: int, drop_x: bool = False) -> None:
+                                nonlocal x_rest
+                                # idx in (2, 3): x_rest has lH=3 per rank (local heads 1..3).
+                                sb = s_in_pool[idx & 1]
+                                sm80_ext.moe_extract_head_s2h_cpp(
+                                    x_rest.view(s_rows, 12, d_head), sb, idx - 1
+                                )
+                                if drop_x:
+                                    x_rest = None
+                                rb = r_in_pool[idx % 3]
+                                if not self._a2a_async(rb, sb, idx):
+                                    raise RuntimeError(
+                                        f"Dual-Island async A2A unavailable (MoE S2H slot {idx})"
+                                    )
+                        else:
+                            # Launch critical-path split_linear FIRST, then make aux stream wait on it so
+                            # shared/mod FFN never competes for SMs with split_linear.
+                            x_sp = mlp_mod.split_linear(x_norm)
+                            aux_s.wait_stream(main_s)
+                            x_norm.record_stream(aux_s)
+                            with torch.cuda.stream(aux_s):
+                                aux_out = torch.empty_like(x_norm)
+                                _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
+                                aux_out.record_stream(main_s)
+
+                            x_shd = x_sp.view(s_rows, moe_mod.num_heads, d_head)
+
+                            def _enq_moe_in(idx: int, drop_x: bool = False) -> None:
+                                nonlocal x_sp, x_shd
+                                sb = s_in_pool[idx & 1]
+                                sm80_ext.moe_extract_head_s2h_cpp(x_shd, sb, idx)
+                                if drop_x:
+                                    x_sp = None
+                                    x_shd = None
+                                rb = r_in_pool[idx % 3]
+                                if not self._a2a_async(rb, sb, idx):
+                                    raise RuntimeError(
+                                        f"Dual-Island async A2A unavailable (MoE S2H slot {idx})"
+                                    )
+
+                            _enq_moe_in(0)
+                            _enq_moe_in(1)
 
                         pack, release_after = self._acquire_moe_gpu_pack(layer_idx)
                         out_shd: Optional[Tensor] = None
@@ -977,7 +1178,10 @@ class DistributedW4A8Magi2:
                         finally:
                             if release_after:
                                 del pack
-                        del x_sp, x_shd
+                        if split_pair is not None:
+                            del x_rest
+                        else:
+                            del x_sp, x_shd
                         # aux_s runs shared/modality FFN (may call w4a16_linear_bf16_cpp);
                         # wait BEFORE merge_linear so main_s never races on its cuBLAS/scratch state.
                         main_s.wait_stream(aux_s)
@@ -988,6 +1192,8 @@ class DistributedW4A8Magi2:
                         return routed
 
                     # Non-pipelined v0.1 path (bugfix: aux_s.wait_stream(main_s) happens AFTER split_linear)
+                    x_sp = mlp_mod.split_linear(x_norm)
+                    s_rows = x_sp.shape[0]
                     aux_s.wait_stream(main_s)
                     heads = x_sp.view(s_rows, moe_mod.num_heads, d_head)
                     if moe_mod.padded_heads > moe_mod.num_heads:
@@ -1098,10 +1304,19 @@ class DistributedW4A8Magi2:
             sorted_toks,
             sorted_wts,
         )
-        # Overlap async D2H copy of counts with out_h_f32.zero_() + FWHT-256!
-        self._moe_counts_pin.copy_(self._moe_counts_gpu, non_blocking=(self._ev_counts is not None))
-        if self._ev_counts is not None:
-            self._ev_counts.record(torch.cuda.current_stream(dev))
+        v3_gpu_plan = bool(
+            self.moe_int8
+            and self._use_sm80_cpp
+            and self._use_moe_v3
+            and self._use_moe_v3_gpu_plan
+        )
+        if not v3_gpu_plan:
+            # Overlap async D2H copy of counts with out_h_f32.zero_() + FWHT-256!
+            self._moe_counts_pin.copy_(
+                self._moe_counts_gpu, non_blocking=(self._ev_counts is not None)
+            )
+            if self._ev_counts is not None:
+                self._ev_counts.record(torch.cuda.current_stream(dev))
 
         out_h_f32 = self._moe_out_h_f32[: s_len * d_head].view(s_len, d_head)
         out_h_f32.zero_()
@@ -1114,92 +1329,170 @@ class DistributedW4A8Magi2:
             head_x_i8 = self._moe_head_x_i8_scratch[: s_len * d_head].view(s_len, d_head)
             head_x_sc = self._moe_head_x_sc_scratch[:s_len]
             sm80_ext.fwht256_to_i8_blk256_cpp(x_sd, out_i8=head_x_i8, out_scales=head_x_sc)
-            if self._ev_counts is not None:
-                self._ev_counts.synchronize()
-            counts_list = self._moe_counts_pin.tolist()
-            tok_offset = 0
-            for lo in range(0, e_num, epb):
-                hi = min(lo + epb, e_num)
-                c_slice = counts_list[lo:hi]
-                n_tok = sum(c_slice)
-                if n_tok == 0:
-                    continue
-                sub_toks = sorted_toks[tok_offset : tok_offset + n_tok]
-                sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
-                tok_offset += n_tok
-                if self._use_moe_v2:
-                    # v0.3 Track C2: exact BM=128 tile table (0 GPU plan launch overhead, 0 dummy CTAs)
-                    # + L2-friendly sequential unpack when n_tok <= hot_limit.
-                    e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
-                    if n_tok <= hot_limit:
-                        tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
-                        if int(tile_table.shape[0]) == 0:
-                            continue
-                        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                            gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                        )
-                        x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
-                            head_x_i8,
-                            head_x_sc,
-                            sub_toks,
-                            dst_i8=self._moe_x_i8_scratch,
-                            dst_scales=self._moe_x_sc_scratch,
-                        )
-                        h_i8, h_sc_grp = sm80_ext.moe_gate_up_swiglu_fwht_i8_v2_cpp(
-                            x_i8,
-                            x_sc,
-                            w_gu_i8,
-                            gu_sc,
-                            e_ids,
-                            tile_table,
-                            out_h_i8=self._moe_h_i8_scratch,
-                            out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
-                        )
-                        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                            dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                        )
-                        dn_out = sm80_ext.moe_down_i8_grp256_cpp(
-                            h_i8,
-                            h_sc_grp,
-                            w_dn_i8,
-                            dn_sc,
-                            e_ids,
-                            tile_table,
-                            out_bf16=self._moe_x_scratch,
-                        )
-                        sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sub_toks, sub_wts, out_h_f32)
-                    else:
-                        # Large-token slicing: both unpacked weight matrices stay resident.
-                        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                            gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                        )
-                        need_wdn = int(e_ids.numel()) * d_head * d_exp
-                        if (
-                            self._moe_wdn_i8_scratch is None
-                            or self._moe_wdn_i8_scratch.numel() < need_wdn
-                        ):
-                            self._moe_wdn_i8_scratch = torch.empty(
-                                (need_wdn,), dtype=torch.int8, device=dev
+            if self._use_moe_v3:
+                if v3_gpu_plan:
+                    # v0.4 Track D1: ZERO host sync — counts stay on GPU, GPU builds BM=64 plan per slice.
+                    # n_slices guarantees even 50% of ALL routed tokens landing in one epb group is covered.
+                    slice_cap = hot_limit
+                    total_routed = s_len * 8
+                    n_slices = max(
+                        2,
+                        min(4, ((total_routed // 2) + slice_cap - 1) // slice_cap),
+                    )
+                    for lo in range(0, e_num, epb):
+                        hi = min(lo + epb, e_num)
+                        w_gu_i8: Optional[Tensor] = None
+                        w_dn_i8: Optional[Tensor] = None
+                        max_batch_tiles = (slice_cap + 63) // 64 + (hi - lo)
+                        tile_tbl_buf = self._moe_plan_tiles[:max_batch_tiles]
+                        for slice_idx in range(n_slices):
+                            slice_off = slice_idx * slice_cap
+                            e_ids, tile_table, num_tiles_gpu, slice_meta = (
+                                sm80_ext.moe_build_batch_plan_gpu_v2_cpp(
+                                    self._moe_counts_gpu,
+                                    base,
+                                    lo,
+                                    hi,
+                                    64,
+                                    slice_off,
+                                    slice_cap,
+                                    self._moe_plan_eids,
+                                    tile_tbl_buf,
+                                    self._moe_plan_ntiles,
+                                    self._moe_plan_meta,
+                                )
                             )
-                        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                            dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                            if slice_idx == 0:
+                                w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                    gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                                )
+                            h_i8, h_sc_grp = sm80_ext.moe_gate_up_swiglu_fwht_i8_v3_cpp(
+                                head_x_i8,
+                                head_x_sc,
+                                w_gu_i8,
+                                gu_sc,
+                                e_ids,
+                                tile_table,
+                                out_h_i8=self._moe_h_i8_scratch,
+                                out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
+                                tok_idx=sorted_toks,
+                                tok_off_gpu=slice_meta,
+                                num_tiles_gpu=num_tiles_gpu,
+                                max_rows=slice_cap,
+                            )
+                            if slice_idx == 0:
+                                w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                    dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                                )
+                            sm80_ext.moe_down_scatter_i8_v3_cpp(
+                                h_i8,
+                                h_sc_grp,
+                                w_dn_i8,
+                                dn_sc,
+                                e_ids,
+                                tile_table,
+                                out_buf=out_h_f32,
+                                tok_idx=sorted_toks,
+                                wts=sorted_wts,
+                                tok_off_gpu=slice_meta,
+                                num_tiles_gpu=num_tiles_gpu,
+                                mode_tile=self._moe_v3_down_tile,
+                            )
+                else:
+                    # v0.4 Track D1 host-driven exact slicing (MAGI2_MOE_V3_GPU_PLAN=0).
+                    if self._ev_counts is not None:
+                        self._ev_counts.synchronize()
+                    counts_list = self._moe_counts_pin.tolist()
+                    tok_offset = 0
+                    for lo in range(0, e_num, epb):
+                        hi = min(lo + epb, e_num)
+                        c_slice = counts_list[lo:hi]
+                        n_tok = sum(c_slice)
+                        if n_tok == 0:
+                            continue
+                        sub_toks = sorted_toks[tok_offset : tok_offset + n_tok]
+                        sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
+                        tok_offset += n_tok
+                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                            gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                         )
+                        w_dn_i8: Optional[Tensor] = None
                         for s_off in range(0, n_tok, hot_limit):
                             s_end = min(s_off + hot_limit, n_tok)
-                            s_counts = []
-                            cursor = 0
-                            for n in batch_counts:
-                                s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
-                                cursor += n
-                            tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
-                            if int(tile_table.shape[0]) == 0:
-                                continue
                             sl_toks = sub_toks[s_off:s_end]
                             sl_wts = sub_wts[s_off:s_end]
+                            if s_off == 0 and s_end == n_tok:
+                                s_counts = batch_counts
+                            else:
+                                s_counts = []
+                                cursor = 0
+                                for n in batch_counts:
+                                    s_counts.append(
+                                        max(0, min(cursor + n, s_end) - max(cursor, s_off))
+                                    )
+                                    cursor += n
+                            tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=64)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
+                            n_slice = s_end - s_off
+                            h_i8, h_sc_grp = sm80_ext.moe_gate_up_swiglu_fwht_i8_v3_cpp(
+                                head_x_i8,
+                                head_x_sc,
+                                w_gu_i8,
+                                gu_sc,
+                                e_ids,
+                                tile_table,
+                                out_h_i8=self._moe_h_i8_scratch,
+                                out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
+                                tok_idx=sl_toks,
+                                max_rows=n_slice,
+                            )
+                            if w_dn_i8 is None:
+                                w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                    dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                                )
+                            sm80_ext.moe_down_scatter_i8_v3_cpp(
+                                h_i8,
+                                h_sc_grp,
+                                w_dn_i8,
+                                dn_sc,
+                                e_ids,
+                                tile_table,
+                                out_buf=out_h_f32,
+                                tok_idx=sl_toks,
+                                wts=sl_wts,
+                                mode_tile=self._moe_v3_down_tile,
+                            )
+            else:
+                if self._ev_counts is not None:
+                    self._ev_counts.synchronize()
+                counts_list = self._moe_counts_pin.tolist()
+                tok_offset = 0
+                for lo in range(0, e_num, epb):
+                    hi = min(lo + epb, e_num)
+                    c_slice = counts_list[lo:hi]
+                    n_tok = sum(c_slice)
+                    if n_tok == 0:
+                        continue
+                    sub_toks = sorted_toks[tok_offset : tok_offset + n_tok]
+                    sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
+                    tok_offset += n_tok
+                    if self._use_moe_v2:
+                        # v0.3 Track C2: exact BM=128 tile table (0 GPU plan launch overhead, 0 dummy CTAs)
+                        # + L2-friendly sequential unpack when n_tok <= hot_limit.
+                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        if n_tok <= hot_limit:
+                            tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
+                            w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
                             x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
                                 head_x_i8,
                                 head_x_sc,
-                                sl_toks,
+                                sub_toks,
                                 dst_i8=self._moe_x_i8_scratch,
                                 dst_scales=self._moe_x_sc_scratch,
                             )
@@ -1213,6 +1506,9 @@ class DistributedW4A8Magi2:
                                 out_h_i8=self._moe_h_i8_scratch,
                                 out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
                             )
+                            w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
                             dn_out = sm80_ext.moe_down_i8_grp256_cpp(
                                 h_i8,
                                 h_sc_grp,
@@ -1222,60 +1518,115 @@ class DistributedW4A8Magi2:
                                 tile_table,
                                 out_bf16=self._moe_x_scratch,
                             )
-                            sm80_ext.weighted_scatter_add_i32_cpp(
-                                dn_out, sl_toks, sl_wts, out_h_f32
-                            )
-                else:
-                    e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
-                    w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                        gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                    )
-                    w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                        dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
-                    )
-                    for s_off in range(0, n_tok, hot_limit):
-                        s_end = min(s_off + hot_limit, n_tok)
-                        sl_toks = sub_toks[s_off:s_end]
-                        sl_wts = sub_wts[s_off:s_end]
-                        if s_off == 0 and s_end == n_tok:
-                            s_counts = batch_counts
+                            sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sub_toks, sub_wts, out_h_f32)
                         else:
-                            s_counts = []
-                            cursor = 0
-                            for n in batch_counts:
-                                s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
-                                cursor += n
-                        x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
-                            head_x_i8,
-                            head_x_sc,
-                            sl_toks,
-                            dst_i8=self._moe_x_i8_scratch,
-                            dst_scales=self._moe_x_sc_scratch,
+                            # Large-token slicing: both unpacked weight matrices stay resident.
+                            w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
+                            need_wdn = int(e_ids.numel()) * d_head * d_exp
+                            if (
+                                self._moe_wdn_i8_scratch is None
+                                or self._moe_wdn_i8_scratch.numel() < need_wdn
+                            ):
+                                self._moe_wdn_i8_scratch = torch.empty(
+                                    (need_wdn,), dtype=torch.int8, device=dev
+                                )
+                            w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                            )
+                            for s_off in range(0, n_tok, hot_limit):
+                                s_end = min(s_off + hot_limit, n_tok)
+                                s_counts = []
+                                cursor = 0
+                                for n in batch_counts:
+                                    s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
+                                    cursor += n
+                                tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
+                                if int(tile_table.shape[0]) == 0:
+                                    continue
+                                sl_toks = sub_toks[s_off:s_end]
+                                sl_wts = sub_wts[s_off:s_end]
+                                x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    sl_toks,
+                                    dst_i8=self._moe_x_i8_scratch,
+                                    dst_scales=self._moe_x_sc_scratch,
+                                )
+                                h_i8, h_sc_grp = sm80_ext.moe_gate_up_swiglu_fwht_i8_v2_cpp(
+                                    x_i8,
+                                    x_sc,
+                                    w_gu_i8,
+                                    gu_sc,
+                                    e_ids,
+                                    tile_table,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales_grp256=self._moe_h_sc_grp256_scratch,
+                                )
+                                dn_out = sm80_ext.moe_down_i8_grp256_cpp(
+                                    h_i8,
+                                    h_sc_grp,
+                                    w_dn_i8,
+                                    dn_sc,
+                                    e_ids,
+                                    tile_table,
+                                    out_bf16=self._moe_x_scratch,
+                                )
+                                sm80_ext.weighted_scatter_add_i32_cpp(
+                                    dn_out, sl_toks, sl_wts, out_h_f32
+                                )
+                    else:
+                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                            gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                         )
-                        tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
-                        if int(tile_table.shape[0]) == 0:
-                            continue
-                        h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
-                            x_i8,
-                            x_sc,
-                            w_gu_i8,
-                            gu_sc,
-                            e_ids,
-                            tile_table,
-                            out_h_i8=self._moe_h_i8_scratch,
-                            out_h_scales=self._moe_h_sc_scratch,
-                            tmp_h_bf16=self._moe_hrot_scratch,
+                        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                            dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
                         )
-                        dn_out = sm80_ext.moe_down_i8_blk256_cpp(
-                            h_i8,
-                            h_sc,
-                            w_dn_i8,
-                            dn_sc,
-                            e_ids,
-                            tile_table,
-                            out_bf16=self._moe_x_scratch,
-                        )
-                        sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sl_toks, sl_wts, out_h_f32)
+                        for s_off in range(0, n_tok, hot_limit):
+                            s_end = min(s_off + hot_limit, n_tok)
+                            sl_toks = sub_toks[s_off:s_end]
+                            sl_wts = sub_wts[s_off:s_end]
+                            if s_off == 0 and s_end == n_tok:
+                                s_counts = batch_counts
+                            else:
+                                s_counts = []
+                                cursor = 0
+                                for n in batch_counts:
+                                    s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
+                                    cursor += n
+                            x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(
+                                head_x_i8,
+                                head_x_sc,
+                                sl_toks,
+                                dst_i8=self._moe_x_i8_scratch,
+                                dst_scales=self._moe_x_sc_scratch,
+                            )
+                            tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
+                            h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
+                                x_i8,
+                                x_sc,
+                                w_gu_i8,
+                                gu_sc,
+                                e_ids,
+                                tile_table,
+                                out_h_i8=self._moe_h_i8_scratch,
+                                out_h_scales=self._moe_h_sc_scratch,
+                                tmp_h_bf16=self._moe_hrot_scratch,
+                            )
+                            dn_out = sm80_ext.moe_down_i8_blk256_cpp(
+                                h_i8,
+                                h_sc,
+                                w_dn_i8,
+                                dn_sc,
+                                e_ids,
+                                tile_table,
+                                out_bf16=self._moe_x_scratch,
+                            )
+                            sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sl_toks, sl_wts, out_h_f32)
         else:
             head_x_rot = sm80_ext.fwht256_cpp(x_sd, out_buf=self._moe_head_rot_scratch)
             if self._ev_counts is not None:
@@ -1389,19 +1740,9 @@ class DistributedW4A8Magi2:
             rows, H, G, D = x.shape[0], attn.num_heads_q, attn.num_heads_kv, attn.head_dim
             mode = attn_mod.backend.get()
             x_n = attn.pre_norm(x, ctx.sizes)
-            qkv = attn.linear_qkv(x_n, ctx.sizes)
             # Kick off 2-part BF16-TC linear_g on aux stream, overlapped with S2H + Attention!
             aux_s = self._aux_stream
             main_s = torch.cuda.current_stream(self.device) if x.is_cuda else None
-            g_pre = getattr(attn, "_sm80_g_whi", None) is not None
-            if g_pre and aux_s is not None and x.is_cuda:
-                x_n.record_stream(aux_s)
-                aux_s.wait_stream(main_s)
-                with torch.cuda.stream(aux_s):
-                    g = self._linear_g_2part(attn, x_n, ctx.sizes)
-                    g.record_stream(main_s)
-            else:
-                g = self._linear_g_2part(attn, x_n, ctx.sizes)
 
             use_sage_v4 = (mode == "Sage H8") and sm80_ext.sm80_sage_v4_enabled()
             # Keep leading dense input layers (layer_idx < _moe_first, i.e., layers 0 & 1) dense:
@@ -1425,6 +1766,205 @@ class DistributedW4A8Magi2:
                 and aux_s is not None
                 and x.is_cuda
             )
+            split_pair = getattr(attn.linear_qkv, "_fwd_split_pair", None)
+            if (
+                use_pipe
+                and use_sage_v4
+                and sm80_ext.sm80_attn_4chunk_enabled()
+                and split_pair is not None
+            ):
+                # v0.4 Track D3: split W_qkv part0 (Q chunk0 + K0 + V0, 3072 rows) -> enqueue
+                # Chunk 0 S2H DMA immediately, then compute part1 (7168 rows) while Chunk 0
+                # crosses PCIe, hiding the W_qkv startup bubble with zero extra VRAM.
+                rope_f = rope.float().contiguous()
+                qw = attn.q_norm.weight.contiguous()
+                kw = attn.k_norm.weight.contiguous()
+                chunks = ((0, 4, 0, 1), (4, 4, 0, 0), (8, 4, 1, 1), (12, 4, 0, 0))
+                rest_chunks = {2: (4, 4, 0, 1), 3: (8, 4, 0, 0)}
+                qkv6_elems = 4 * rows * 6 * D
+                o4_elems = 4 * rows * 4 * D
+                pool = self._ensure_a2a_pool(5 * qkv6_elems + 4 * o4_elems)
+                s_qkv_pool = [
+                    pool[i * qkv6_elems : (i + 1) * qkv6_elems].view(4, rows, 6, D)
+                    for i in range(2)
+                ]
+                r_qkv_pool = [
+                    pool[(2 + i) * qkv6_elems : (3 + i) * qkv6_elems].view(4, rows, 6, D)
+                    for i in range(3)
+                ]
+                o_base = 5 * qkv6_elems
+                s_o_pool = [
+                    pool[o_base + i * o4_elems : o_base + (i + 1) * o4_elems].view(4, rows, 4, D)
+                    for i in range(2)
+                ]
+                r_o_pool = [
+                    pool[o_base + (2 + i) * o4_elems : o_base + (3 + i) * o4_elems].view(4, rows, 4, D)
+                    for i in range(2)
+                ]
+
+                # Kick off linear_g on aux_s (wait main_s after x_n only) overlapped with qkv_c0/rest.
+                g_pre = getattr(attn, "_sm80_g_whi", None) is not None
+                if g_pre and aux_s is not None and x.is_cuda:
+                    x_n.record_stream(aux_s)
+                    aux_s.wait_stream(main_s)
+                    with torch.cuda.stream(aux_s):
+                        g = self._linear_g_2part(attn, x_n, ctx.sizes)
+                        g.record_stream(main_s)
+                else:
+                    g = self._linear_g_2part(attn, x_n, ctx.sizes)
+
+                qkv_c0 = split_pair[0](x_n, ctx.sizes)
+                sm80_ext.qkv_norm_rope_pack_s2h_chunk_cpp(
+                    qkv_c0,
+                    qw,
+                    kw,
+                    ctx.inv_perm,
+                    rope_f,
+                    s_qkv_pool[0],
+                    4,
+                    1,
+                    0,
+                    4,
+                    0,
+                    1,
+                    ctx.sizes,
+                    attn.q_norm.eps,
+                    attn.k_norm.eps,
+                )
+                if not self._a2a_async(r_qkv_pool[0], s_qkv_pool[0], 0):
+                    raise RuntimeError("Dual-Island async A2A unavailable (attn S2H slot 0)")
+                qkv_c0 = None
+
+                qkv_rest = split_pair[1](x_n, ctx.sizes)
+                # Chunk 1 has q_cnt=4, kv_cnt=0 -> 4-head S2H slice (not the full 6-head slot).
+                sb1 = s_qkv_pool[1].reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
+                rb1 = r_qkv_pool[1].reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
+                sm80_ext.qkv_norm_rope_pack_s2h_chunk_cpp(
+                    qkv_rest,
+                    qw,
+                    kw,
+                    ctx.inv_perm,
+                    rope_f,
+                    sb1,
+                    12,
+                    1,
+                    0,
+                    4,
+                    0,
+                    0,
+                    ctx.sizes,
+                    attn.q_norm.eps,
+                    attn.k_norm.eps,
+                )
+                if not self._a2a_async(rb1, sb1, 1):
+                    raise RuntimeError("Dual-Island async A2A unavailable (attn S2H slot 1)")
+
+                def _pack_enqueue(ci: int, drop_qkv: bool = False) -> None:
+                    nonlocal qkv_rest
+                    q_lo, q_cnt, kv_lo, kv_cnt = rest_chunks[ci]
+                    sb = s_qkv_pool[ci & 1]
+                    rb = r_qkv_pool[ci % 3]
+                    if kv_cnt == 0:
+                        sb = sb.reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
+                        rb = rb.reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
+                    sm80_ext.qkv_norm_rope_pack_s2h_chunk_cpp(
+                        qkv_rest,
+                        qw,
+                        kw,
+                        ctx.inv_perm,
+                        rope_f,
+                        sb,
+                        12,
+                        1,
+                        q_lo,
+                        q_cnt,
+                        kv_lo,
+                        kv_cnt,
+                        ctx.sizes,
+                        attn.q_norm.eps,
+                        attn.k_norm.eps,
+                    )
+                    if drop_qkv:
+                        qkv_rest = None
+                    if not self._a2a_async(rb, sb, ci):
+                        raise RuntimeError(f"Dual-Island async A2A unavailable (attn S2H slot {ci})")
+
+                s_tot = 4 * rows
+                self._ensure_sage_v4_ws(ctx.valid, 4, 1, sparse_on)
+                out: Optional[Tensor] = None
+                for ci in range(4):
+                    q_lo, q_cnt, kv_lo, kv_cnt = chunks[ci]
+                    sm80_ext.dual_island_all_to_all_wait(ci, self.device)
+                    if ci + 2 < 4:
+                        _pack_enqueue(ci + 2, drop_qkv=(ci + 2 == 3))
+                    if ci >= 2:
+                        sm80_ext.dual_island_all_to_all_wait(4 + (ci - 2), self.device)
+                        if g_pre and aux_s is not None and x.is_cuda:
+                            main_s.wait_stream(aux_s)
+                            g_pre = False
+                        if out is None:
+                            out = torch.empty(
+                                (rows, 4 * hq * D), dtype=torch.bfloat16, device=x.device
+                            )
+                        sm80_ext.h2s_perm_sigmoid_gate_chunk_cpp(
+                            r_o_pool[(ci - 2) & 1],
+                            ctx.perm,
+                            g,
+                            out,
+                            h_loc_tot=hq,
+                            h_lo=chunks[ci - 2][0],
+                        )
+                    rb_full = r_qkv_pool[ci % 3]
+                    if kv_cnt == 0:
+                        recv_c = rb_full.reshape(-1)[: 4 * rows * 4 * D].view(4 * rows, 4, D)
+                    else:
+                        recv_c = rb_full.view(4 * rows, q_cnt + 2 * kv_cnt, D)
+                    sinks_c = sinks_local[q_lo : q_lo + q_cnt].contiguous()
+                    out_c = s_o_pool[ci & 1].view(s_tot, q_cnt, D)
+                    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+                        recv_c,
+                        sinks_c,
+                        out_c,
+                        self._sage_ws,
+                        ctx.valid,
+                        q_cnt,
+                        kv_cnt,
+                        kv_shared_reuse=(kv_cnt == 0),
+                        out_h_lo=0,
+                        sparse_top_p=top_p,
+                        sparse_local_radius=loc_rad,
+                        sparse_protected_tail=prot_tail,
+                    )
+                    if ctx.valid < s_tot:
+                        out_c[ctx.valid:].zero_()
+                    if not self._a2a_async(r_o_pool[ci & 1], s_o_pool[ci & 1], 4 + ci, is_h2s=True):
+                        raise RuntimeError(
+                            f"Dual-Island async A2A unavailable (attn H2S slot {4 + ci})"
+                        )
+
+                if g_pre and aux_s is not None and x.is_cuda:
+                    main_s.wait_stream(aux_s)
+                if out is None:
+                    out = torch.empty((rows, 4 * hq * D), dtype=torch.bfloat16, device=x.device)
+                for ci in (2, 3):
+                    sm80_ext.dual_island_all_to_all_wait(4 + ci, self.device)
+                    sm80_ext.h2s_perm_sigmoid_gate_chunk_cpp(
+                        r_o_pool[ci & 1], ctx.perm, g, out, h_loc_tot=hq, h_lo=chunks[ci][0]
+                    )
+                del x_n, g, rope_f
+                return attn.linear_proj(out, ctx.sizes)
+
+            qkv = attn.linear_qkv(x_n, ctx.sizes)
+            g_pre = getattr(attn, "_sm80_g_whi", None) is not None
+            if g_pre and aux_s is not None and x.is_cuda:
+                x_n.record_stream(aux_s)
+                aux_s.wait_stream(main_s)
+                with torch.cuda.stream(aux_s):
+                    g = self._linear_g_2part(attn, x_n, ctx.sizes)
+                    g.record_stream(main_s)
+            else:
+                g = self._linear_g_2part(attn, x_n, ctx.sizes)
+
             if use_pipe and use_sage_v4 and sm80_ext.sm80_attn_4chunk_enabled():
                 # v0.3 Track C1/C4a: 4-chunk pipeline with direct packed-QKV SageAttention v4.
                 # Zero-hazard pool: 2 s_qkv + 3 r_qkv (ci%3) + 2 s_o + 2 r_o slots.
@@ -2500,6 +3040,7 @@ class DistributedW4A8Magi2:
         self._moe_plan_eids = None
         self._moe_plan_tiles = None
         self._moe_plan_ntiles = None
+        self._moe_plan_meta = None
         self._sage_ws = None
         self._a2a_pool = None
         self._eids_pin_ring = None
