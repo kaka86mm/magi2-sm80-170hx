@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tier-1 Bit-Exactness & Microbenchmark Verification for libmagi2_sm80.so on CMP 170HX."""
+import os
 import sys
 from pathlib import Path
 import numpy as np
@@ -82,7 +83,7 @@ def _plan_v2_ref(counts, base, lo, hi, bm, slice_off, slice_cap, max_tiles):
             slice_cursor = r_end
             m0 = r_start
             while m0 < r_end:
-                entries.append((m0, r_end, local_e))
+                entries.append((m0, min(m0 + bm, r_end), local_e))
                 m0 += bm
     tab = np.asarray(entries, dtype=np.int32).reshape(-1, 3) if entries else np.empty((0, 3), dtype=np.int32)
     num_tiles = min(int(tab.shape[0]), int(max_tiles))
@@ -1436,7 +1437,8 @@ def main():
     M_31 = S_31 * top_k_31
     lE_31 = 32
     cb_31 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
-    e_ids_31 = torch.randperm(lE_31, dtype=torch.int32, device=dev)[:E_31]
+    base_31 = 8
+    e_ids_31 = torch.arange(base_31, base_31 + E_31, dtype=torch.int32, device=dev)
     gu_q_31 = torch.randint(0, 256, (lE_31, 2 * D_exp_31, D_in_31 // 2), dtype=torch.uint8, device=dev)
     gu_sr_31 = torch.randn((lE_31, 2 * D_exp_31, D_in_31 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
     gu_sc_31 = torch.randn((lE_31, 2 * D_exp_31), dtype=torch.float32, device=dev) * 0.02
@@ -1485,13 +1487,14 @@ def main():
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32_31
 
-    # v0.2 INT8 MoE reference (separate gather + gate_up + down + scatter)
+    # v0.2 INT8 MoE reference (separate gather + gate_up + down + scatter; v0.2 uses BM=128 tiles!)
+    tab_128_31 = build_tile_table_bm64_fast(counts_31, dev, bm=128)
     rows_i8_31, rows_sc_31 = sm80_ext.gather_rows_i8_blk256_cpp(head_x_i8_31, head_x_sc_31, sorted_toks_31)
     h_i8_v02_31, h_sc_v02_31 = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
-        rows_i8_31, rows_sc_31, w_gu_i8_31, gu_sc_31, e_ids_31, tab_64_31
+        rows_i8_31, rows_sc_31, w_gu_i8_31, gu_sc_31, e_ids_31, tab_128_31
     )
     dn_v02_31 = sm80_ext.moe_down_i8_blk256_cpp(
-        h_i8_v02_31, h_sc_v02_31, w_dn_i8_31, dn_sc_31, e_ids_31, tab_64_31
+        h_i8_v02_31, h_sc_v02_31, w_dn_i8_31, dn_sc_31, e_ids_31, tab_128_31
     )
     out_v02_31 = torch.zeros((S_31, D_out_31), dtype=torch.float32, device=dev)
     out_v02_31.index_add_(0, sorted_toks_31.long(), dn_v02_31.float() * sorted_wts_31.unsqueeze(1))
@@ -1538,7 +1541,7 @@ def main():
         nt_out_31 = torch.empty((1,), dtype=torch.int32, device=dev)
         sm_out_31 = torch.empty((2,), dtype=torch.int32, device=dev)
         sm80_ext.moe_build_batch_plan_gpu_v2_cpp(
-            counts_256_31, 0, 0, E_31, 64, s_off_31, M_31 // 2,
+            counts_256_31, base_31, 0, E_31, 64, s_off_31, M_31 // 2,
             e_out_31, tab_out_31, nt_out_31, sm_out_31,
         )
         tok_off_31 = sm_out_31[:1].contiguous()
@@ -1592,9 +1595,10 @@ def main():
     counts_31e = [int(1010 + ((e * 137) % 41) - 20) for e in range(E_31e)]
     counts_31e[-1] += M_31e - sum(counts_31e)
     tab_64_31e = build_tile_table_bm64_fast(counts_31e, dev, bm=64)
+    tab_128_31e = build_tile_table_bm64_fast(counts_31e, dev, bm=128)
     e_ids_31e = torch.arange(E_31e, dtype=torch.int32, device=dev)
     head_x_i8_31e = torch.randint(-127, 128, (S_31e, D_in_31e), dtype=torch.int8, device=dev)
-    head_x_sc_31e = torch.rand((S_31e, D_in_31e // 256), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    head_x_sc_31e = torch.rand((S_31e,), dtype=torch.float32, device=dev) * 0.02 + 0.001
     sorted_toks_31e = torch.randint(0, S_31e, (M_31e,), dtype=torch.int32, device=dev)
     sorted_wts_31e = torch.rand((M_31e,), dtype=torch.float32, device=dev) / E_31e
     gu_sc_31e = torch.randn((E_31e, 2 * D_exp_31e), dtype=torch.float32, device=dev) * 0.02
@@ -1606,9 +1610,9 @@ def main():
     def _v02_bench_31e():
         x_i8, x_sc = sm80_ext.gather_rows_i8_blk256_cpp(head_x_i8_31e, head_x_sc_31e, sorted_toks_31e)
         h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
-            x_i8, x_sc, w_gu_i8_31e, gu_sc_31e, e_ids_31e, tab_64_31e
+            x_i8, x_sc, w_gu_i8_31e, gu_sc_31e, e_ids_31e, tab_128_31e
         )
-        dn = sm80_ext.moe_down_i8_blk256_cpp(h_i8, h_sc, w_dn_i8_31e, dn_sc_31e, e_ids_31e, tab_64_31e)
+        dn = sm80_ext.moe_down_i8_blk256_cpp(h_i8, h_sc, w_dn_i8_31e, dn_sc_31e, e_ids_31e, tab_128_31e)
         sm80_ext.weighted_scatter_add_i32_cpp(dn, sorted_toks_31e, sorted_wts_31e, out_f32_31e)
 
     def _v3_bench_31e(mode_tile):
@@ -1656,11 +1660,11 @@ def main():
     out_pack_32 = torch.empty_like(out_hnd_32)
     sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
         recv6_32, sinks_32[:4].contiguous(), out_pack_32, ws_32, valid_32, 4, 1,
-        kv_shared_reuse=False, out_h_lo=0, out_h_tot=8, sm_scale=sm_scale_32, sparse_top_p=1.0,
+        kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_32, sparse_top_p=1.0,
     )
     sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
         recv4_32, sinks_32[4:8].contiguous(), out_pack_32, ws_32, valid_32, 4, 0,
-        kv_shared_reuse=True, out_h_lo=4, out_h_tot=8, sm_scale=sm_scale_32, sparse_top_p=1.0,
+        kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_32, sparse_top_p=1.0,
     )
     assert torch.equal(out_pack_32, out_hnd_32), "[32] packed kv_shared_reuse != HND dense (V_min/V_max identity broken!)"
     cos_32 = F.cosine_similarity(out_hnd_32.float().flatten(), ref_32.flatten(), dim=0).item()
