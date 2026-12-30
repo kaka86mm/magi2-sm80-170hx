@@ -348,7 +348,7 @@ class DistributedW4A8Magi2:
         self._use_split_proj = self._split_proj_mode != "off"
         self._use_dual_island_a2a = False
         # v0.6 Track F1 modality-aware mixed-precision cross-island A2A spans
-        self._a2a_video_ctx_id: Optional[int] = None
+        self._a2a_span_key: Optional[tuple[int, int, int]] = None
         self._a2a_moe_v_span: Optional[tuple[list[int], list[int]]] = None
         self._a2a_attn_v_span: Optional[tuple[list[int], list[int]]] = None
         self._a2a_cur_rows: int = 0
@@ -517,7 +517,13 @@ class DistributedW4A8Magi2:
         ):
             return
         rows = int(rows)
-        if self._a2a_video_ctx_id == id(ctx) and self._a2a_cur_rows == rows:
+        valid = int(getattr(ctx, "valid", -1))
+        step_idx = getattr(self, "_step_idx", None)
+        # CRITICAL: Never gate dist.all_gather on id(ctx) or rank-local memory addresses;
+        # pymalloc address reuse across steps can match on one rank and miss on another (deadlock!).
+        # All three fields of span_key are strictly identical across all SP/EP ranks.
+        span_key = (int(step_idx), rows, valid) if step_idx is not None else None
+        if span_key is not None and getattr(self, "_a2a_span_key", None) == span_key:
             return
         sizes = getattr(ctx, "sizes", None)
         if sizes:
@@ -562,7 +568,7 @@ class DistributedW4A8Magi2:
         else:
             self._a2a_moe_v_span = ([moe_lo], [moe_hi])
             self._a2a_attn_v_span = ([attn_lo], [attn_hi])
-        self._a2a_video_ctx_id = id(ctx)
+        self._a2a_span_key = span_key
         self._a2a_cur_rows = rows
 
     def _a2a_mixed_params(self, recv: Tensor, send: Tensor, is_h2s: bool, order: str):
@@ -965,7 +971,7 @@ class DistributedW4A8Magi2:
         self._prefetched_gpu = None
         # v0.6 F2/F4/F5b: keep _offload_slot_gpu allocated for reuse; just reset slot state.
         self._offload_slot_layer = None
-        self._a2a_video_ctx_id = None
+        self._a2a_span_key = None
         self._a2a_moe_v_span = None
         self._a2a_attn_v_span = None
         self._a2a_cur_rows = 0
@@ -4108,7 +4114,7 @@ class DistributedW4A8Magi2:
             def _make_wrapped(idx: int, fn: Callable):
                 def _wrapped(*args, **kwargs):
                     ctx_arg = args[2] if len(args) >= 3 else kwargs.get("ctx")
-                    if ctx_arg is not None:
+                    if ctx_arg is not None and (idx == 0 or self._a2a_moe_v_span is None):
                         self._refresh_a2a_video_spans(ctx_arg, int(args[0].shape[0]))
 
                     if cache_on and idx == self._moe_first:
@@ -4373,7 +4379,7 @@ class DistributedW4A8Magi2:
         self._offload_slot_layer = None
         self._ev_offload_free = None
         self._ev_offload_ready = None
-        self._a2a_video_ctx_id = None
+        self._a2a_span_key = None
         self._a2a_moe_v_span = None
         self._a2a_attn_v_span = None
         self._a2a_cur_rows = 0

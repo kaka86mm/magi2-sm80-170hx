@@ -3241,13 +3241,17 @@ def main():
                 v_len_44 = int(sizes_case_44[0])
                 obj_44 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
                 obj_44._use_dual_island_a2a = True
-                obj_44._a2a_video_ctx_id = None
+                obj_44._a2a_span_key = None
+                obj_44._step_idx = 0
                 obj_44._a2a_cur_rows = 0
                 obj_44._a2a_moe_v_span = None
                 obj_44._a2a_attn_v_span = None
                 obj_44.device = torch.device("cpu")
-                ctx_44 = _types_44.SimpleNamespace(sizes=sizes_case_44, inv_perm=inv_case_44)
+                ctx_44 = _types_44.SimpleNamespace(sizes=sizes_case_44, inv_perm=inv_case_44, valid=rows_44 * 4)
                 obj_44._refresh_a2a_video_spans(ctx_44, rows_44)
+                assert obj_44._a2a_span_key == (0, rows_44, rows_44 * 4), (
+                    f"[44a] {tag_44} unexpected span key {obj_44._a2a_span_key}"
+                )
                 assert obj_44._a2a_moe_v_span == ([0], [v_len_44]), (
                     f"[44a] {tag_44} moe span {obj_44._a2a_moe_v_span} != ([0],[{v_len_44}])"
                 )
