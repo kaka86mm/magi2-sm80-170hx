@@ -1,131 +1,140 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560">
-  <rect width="1200" height="560" rx="12" fill="#0f172a"/>
-  <rect x="1" y="1" width="1198" height="558" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 590" width="1200" height="590">
+  <rect width="1200" height="590" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="588" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="32" y="40" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="20" font-weight="700">MAGI-2 W4A8 Optimization Breakdown on 4× NVIDIA CMP 170HX 80GB (270 W PL)</text>
-  <text x="32" y="62" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="12">Same-boot ABBA verified · Gray = Triton + NCCL baseline · Color = Zero-Spill SM80 C++ + Dual-Island NV12/DMA (v0.1.0)</text>
+  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="20" font-weight="700">MAGI-2 W4A8 Optimization Progression on 4× NVIDIA CMP 170HX 80GB (270 W PL)</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="12">Same-boot ABBA verified · Gray = Triton + NCCL baseline · Slate = v0.1.0 · Bright = v0.2.0 (Default 4D: Pipe A2A + INT8 MoE + u8×s8 Sage-2)</text>
 
-  <!-- Left Panel: E2E & Step Times -->
-  <g transform="translate(32,84)">
-    <rect width="556" height="444" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="15" font-weight="700">End-to-End Denoise &amp; Step Latency (Lower is Better)</text>
+  <!-- Left Panel: E2E & Step Latency (Baseline -> v0.1 -> v0.2) -->
+  <g transform="translate(32,80)">
+    <rect width="556" height="478" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="15" font-weight="700">End-to-End 16-Step Denoise &amp; Step Latency (Lower is Better)</text>
 
-    <!-- 540p Lossless -->
-    <g transform="translate(20,56)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">540p T2V Pure Lossless (16 steps, Flash H8, cache=Off)</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="12" font-weight="700">141.7s → 97.6s (1.45×)</text>
-      <rect x="0" y="22" width="218" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="150" height="14" rx="3" fill="#10b981"/>
+    <!-- 1. 540p T2V 16-step -->
+    <g transform="translate(20,52)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">540p T2V 16-Step (cache=Off)</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="11" font-weight="700">141.7s → 97.6s → 79.7s (1.78×)</text>
+      <rect x="0" y="20" width="218" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="150" height="9" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="42" width="123" height="11" rx="2" fill="#10b981"/>
     </g>
 
-    <!-- 720p I2V -->
-    <g transform="translate(20,124)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">720p I2V (1280×720, 63,319 tok, 16 steps, cache=Fast)</text>
-      <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">335.0s → 216.1s (1.55×)</text>
-      <rect x="0" y="22" width="516" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="333" height="14" rx="3" fill="#38bdf8"/>
+    <!-- 2. 720p I2V 16-step -->
+    <g transform="translate(20,122)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p I2V 16-Step (cache=Fast)</text>
+      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">335.0s → 216.1s → 184.2s (1.82×)</text>
+      <rect x="0" y="20" width="516" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="333" height="9" rx="2" fill="#0284c7" opacity="0.75"/>
+      <rect x="0" y="42" width="284" height="11" rx="2" fill="#38bdf8"/>
     </g>
 
-    <!-- 540p Steady Step -->
+    <!-- 3. 540p Steady Step -->
     <g transform="translate(20,192)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">540p Steady Step (uninstrumented, 32,344 tok)</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="12" font-weight="700">8.40s → 5.86s (1.43×)</text>
-      <rect x="0" y="22" width="193" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="134" height="14" rx="3" fill="#10b981"/>
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">540p Steady Step (32,344 tok)</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.40s → 5.86s → 4.80s (1.75×)</text>
+      <rect x="0" y="20" width="193" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="134" height="9" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="42" width="110" height="11" rx="2" fill="#10b981"/>
     </g>
 
-    <!-- 720p Steady Step -->
-    <g transform="translate(20,260)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">720p Steady Full Step (63,319 tok)</text>
-      <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">22.50s → 14.70s (1.53×)</text>
-      <rect x="0" y="22" width="516" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="337" height="14" rx="3" fill="#38bdf8"/>
+    <!-- 4. 720p Steady Full Step -->
+    <g transform="translate(20,262)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p Full Step (63,319 tok · 75.9 GiB)</text>
+      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">22.50s → 14.70s → 12.48s (1.80×)</text>
+      <rect x="0" y="20" width="516" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="337" height="9" rx="2" fill="#0284c7" opacity="0.75"/>
+      <rect x="0" y="42" width="286" height="11" rx="2" fill="#38bdf8"/>
     </g>
 
-    <!-- 720p Cache HIT -->
-    <g transform="translate(20,328)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">720p First-Block Cache HIT Step (chunked GPU L1+res)</text>
-      <text x="516" y="14" text-anchor="end" fill="#a78bfa" font-family="ui-monospace,monospace" font-size="12" font-weight="700">4.35s → 1.22s (3.57×)</text>
-      <rect x="0" y="22" width="100" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="28" height="14" rx="3" fill="#a78bfa"/>
+    <!-- 5. 720p Cache HIT -->
+    <g transform="translate(20,332)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p Cache HIT Step (chunked GPU)</text>
+      <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-family="ui-monospace,monospace" font-size="11" font-weight="700">4.35s → 1.22s → 1.17s (3.72×)</text>
+      <rect x="0" y="20" width="100" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="28" height="9" rx="2" fill="#7c3aed" opacity="0.75"/>
+      <rect x="0" y="42" width="27" height="11" rx="2" fill="#a78bfa"/>
     </g>
 
-    <!-- Warmup Step 1 -->
-    <g transform="translate(20,390)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="13" font-weight="600">540p Cold Step 1 Warmup (C++ .so vs Triton JIT)</text>
-      <text x="516" y="14" text-anchor="end" fill="#f59e0b" font-family="ui-monospace,monospace" font-size="12" font-weight="700">23.64s → 8.27s (2.86×)</text>
-      <rect x="0" y="22" width="460" height="10" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="35" width="161" height="12" rx="3" fill="#f59e0b"/>
+    <!-- 6. 540p Cold Step 1 -->
+    <g transform="translate(20,402)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">540p Cold Step 1 (3-TU C++ .so)</text>
+      <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-family="ui-monospace,monospace" font-size="11" font-weight="700">23.64s → 8.27s → 6.72s (3.52×)</text>
+      <rect x="0" y="20" width="460" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="161" height="9" rx="2" fill="#d97706" opacity="0.75"/>
+      <rect x="0" y="42" width="131" height="11" rx="2" fill="#f59e0b"/>
     </g>
   </g>
 
-  <!-- Right Panel: 40-Layer Per-Operator & DMA -->
-  <g transform="translate(612,84)">
-    <rect width="556" height="444" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="15" font-weight="700">40-Layer Per-Operator Speedup (540p, 8,373 → 5,952 ms)</text>
+  <!-- Right Panel: 40-Layer Per-Operator & v0.2 Track Breakdown -->
+  <g transform="translate(612,80)">
+    <rect width="556" height="478" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="15" font-weight="700">40-Layer Breakdown: 8,373 → 5,866 (v0.1) → 4,817–4,885 ms (v0.2)</text>
 
-    <!-- Operator Bars (scaled to 1,800 ms max = 380px) -->
-    <g transform="translate(20,52)" font-family="ui-monospace,monospace" font-size="11.5">
-      <!-- 1. SwiGLU7+FWHT256 -->
-      <text x="0" y="14" fill="#e2e8f0">SwiGLU7+FWHT256 (H4⁴)</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">745 → 278 ms (2.68×)</text>
-      <rect x="0" y="20" width="213" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-      <rect x="0" y="30" width="80" height="9" rx="2" fill="#10b981"/>
+    <g transform="translate(20,52)" font-family="ui-monospace,monospace" font-size="11">
+      <!-- 1. MoE MLP Total -->
+      <text x="0" y="13" fill="#e2e8f0">MoE MLP Total (36L, INT8+Pipe)</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">4,210 → 2,991 → 2,079 ms (2.03×)</text>
+      <rect x="0" y="19" width="480" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="28" width="341" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="37" width="237" height="9" rx="2" fill="#10b981"/>
 
-      <!-- 2. MoE Glue -->
-      <g transform="translate(0,48)">
-        <text x="0" y="14" fill="#e2e8f0">MoE Gather/Scatter/Glue</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">767 → 331 ms (2.32×)</text>
-        <rect x="0" y="20" width="220" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="95" height="9" rx="2" fill="#10b981"/>
+      <!-- 2. MoE Core Compute -->
+      <g transform="translate(0,54)">
+        <text x="0" y="13" fill="#e2e8f0">MoE GEMM+SwiGLU7 (m16n8k32)</text>
+        <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-weight="700">2,270 → 1,677 → 1,193 ms (258 TOPS)</text>
+        <rect x="0" y="19" width="259" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="191" height="7" rx="2" fill="#0284c7" opacity="0.75"/>
+        <rect x="0" y="37" width="136" height="9" rx="2" fill="#38bdf8"/>
       </g>
 
-      <!-- 3. mHC pre -->
-      <g transform="translate(0,96)">
-        <text x="0" y="14" fill="#e2e8f0">mHC RMSNorm + Proj (80×)</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">343 → 59.5 ms (5.77×)</text>
-        <rect x="0" y="20" width="98" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="17" height="9" rx="2" fill="#10b981"/>
+      <!-- 3. W4A8 Unpack -->
+      <g transform="translate(0,108)">
+        <text x="0" y="13" fill="#e2e8f0">W4A8 Unpack (uint4 → INT8)</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">415 → 197 → 136 ms (1,466 GB/s)</text>
+        <rect x="0" y="19" width="142" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="67" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="46" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <!-- 4. W4A8 Unpack -->
-      <g transform="translate(0,144)">
-        <text x="0" y="14" fill="#e2e8f0">W4A8 Indexed Unpack</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">415 → 206 ms (2.01×)</text>
-        <rect x="0" y="20" width="119" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="59" height="9" rx="2" fill="#10b981"/>
+      <!-- 4. MoE Glue -->
+      <g transform="translate(0,162)">
+        <text x="0" y="13" fill="#e2e8f0">MoE Gather/Scatter/Sort</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">767 → 331 → 152 ms (5.05×)</text>
+        <rect x="0" y="19" width="262" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="113" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="52" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <!-- 5. MoE Router -->
-      <g transform="translate(0,192)">
-        <text x="0" y="14" fill="#e2e8f0">MoE Router E=256 (36×)</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">181 → 39.2 ms (4.62×)</text>
-        <rect x="0" y="20" width="52" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="11" height="9" rx="2" fill="#10b981"/>
+      <!-- 5. mHC + Router -->
+      <g transform="translate(0,216)">
+        <text x="0" y="13" fill="#e2e8f0">mHC (All-C++) + Router E=256</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">524 → 103 → 108 ms (4.85×)</text>
+        <rect x="0" y="19" width="179" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="35" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="37" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <!-- 6. Shared+Mod FFN -->
-      <g transform="translate(0,240)">
-        <text x="0" y="14" fill="#e2e8f0">Shared + Modality FFN</text>
-        <text x="516" y="14" text-anchor="end" fill="#a78bfa" font-weight="700">137 → ~0 ms (Overlapped)</text>
-        <rect x="0" y="20" width="40" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="3" height="9" rx="2" fill="#a78bfa"/>
+      <!-- 6. Dual-Island Async A2A -->
+      <g transform="translate(0,270)">
+        <text x="0" y="13" fill="#e2e8f0">Dual-Island Async A2A Wait</text>
+        <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-weight="700">1,454 → 736 ms (~50% Hidden)</text>
+        <rect x="0" y="19" width="330" height="8" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="30" width="167" height="10" rx="2" fill="#f59e0b"/>
       </g>
 
-      <!-- 7. Dual-Island A2A -->
-      <g transform="translate(0,288)">
-        <text x="0" y="14" fill="#e2e8f0">Dual-Island DMA A2A (247MiB)</text>
-        <text x="516" y="14" text-anchor="end" fill="#f59e0b" font-weight="700">18.54 → 12.98 ms (1.43×)</text>
-        <rect x="0" y="20" width="320" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="224" height="9" rx="2" fill="#f59e0b"/>
+      <!-- 7. VRAM First-Block Cache -->
+      <g transform="translate(0,324)">
+        <text x="0" y="13" fill="#e2e8f0">540p cache=Fast Miss Overhead</text>
+        <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-weight="700">+1,030 → +50 ms/step (20.6×)</text>
+        <rect x="0" y="19" width="300" height="8" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="30" width="15" height="10" rx="2" fill="#a78bfa"/>
       </g>
 
-      <!-- 8. MoE GEMM -->
-      <g transform="translate(0,336)">
-        <text x="0" y="14" fill="#e2e8f0">MoE Grouped GEMM (4s LPT)</text>
-        <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-weight="700">1,525 → 1,386 ms (198 TF)</text>
-        <rect x="0" y="20" width="437" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="397" height="9" rx="2" fill="#38bdf8"/>
+      <!-- 8. Parity Box -->
+      <g transform="translate(0,378)">
+        <rect width="516" height="38" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="16" fill="#34d399" font-size="10.5" font-weight="700">40L Parity (4D vs v0.1): v_video cos=0.99954 · v_audio cos=0.99972</text>
+        <text x="12" y="31" fill="#94a3b8" font-size="10">E2E: 540p SSIM 0.974 / 36.4dB / Aud 0.9995 · 720p SSIM 0.958 / Aud 0.996</text>
       </g>
     </g>
   </g>

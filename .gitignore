@@ -1,5 +1,6 @@
 # Compiled shared library & Python caches
 magi2_4gpu/libmagi2_sm80.so
+magi2_4gpu/csrc/build_obj/
 __pycache__/
 *.py[cod]
 *.so

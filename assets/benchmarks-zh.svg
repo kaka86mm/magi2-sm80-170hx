@@ -1,116 +1,126 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560">
-  <rect width="1200" height="560" rx="12" fill="#0f172a"/>
-  <rect x="1" y="1" width="1198" height="558" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 590" width="1200" height="590">
+  <rect width="1200" height="590" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="588" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="32" y="40" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="20" font-weight="700">MAGI-2 W4A8 在 4× NVIDIA CMP 170HX 80GB 上的实测优化全览（270 W 功耗墙）</text>
-  <text x="32" y="62" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="12">同机同启动 ABBA 实测 · 灰色 = Triton + NCCL 基线 · 彩色 = 零溢出 SM80 CUDA C++ + 双岛 NV12/DMA (v0.1.0)</text>
+  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="20" font-weight="700">MAGI-2 W4A8 在 4× NVIDIA CMP 170HX 80GB 上的两代演进实测（270 W 功耗墙）</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="12">同机同启动 ABBA 实测 · 灰 = Triton+NCCL 基线 · 暗青 = v0.1.0 · 亮色 = v0.2.0（默认 4D：异步双岛流水 + INT8 MoE + u8×s8 Sage-2）</text>
 
   <!-- Left Panel -->
-  <g transform="translate(32,84)">
-    <rect width="556" height="444" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,PingFang SC,sans-serif" font-size="15" font-weight="700">端到端去噪 &amp; 单步耗时对比（越低越快）</text>
+  <g transform="translate(32,80)">
+    <rect width="556" height="478" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,PingFang SC,sans-serif" font-size="15" font-weight="700">端到端 16 步去噪 &amp; 单步耗时对比（越低越快）</text>
 
-    <g transform="translate(20,56)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">540p T2V 纯无损（16 步，Flash H8，cache=Off）</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="12" font-weight="700">141.7s → 97.6s (1.45×)</text>
-      <rect x="0" y="22" width="218" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="150" height="14" rx="3" fill="#10b981"/>
+    <g transform="translate(20,52)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">540p T2V 16 步（cache=Off）</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="11" font-weight="700">141.7s → 97.6s → 79.7s (1.78×)</text>
+      <rect x="0" y="20" width="218" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="150" height="9" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="42" width="123" height="11" rx="2" fill="#10b981"/>
     </g>
 
-    <g transform="translate(20,124)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">720p I2V（1280×720，63,319 tok，cache=Fast）</text>
-      <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">335.0s → 216.1s (1.55×)</text>
-      <rect x="0" y="22" width="516" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="333" height="14" rx="3" fill="#38bdf8"/>
+    <g transform="translate(20,122)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">720p I2V 16 步（cache=Fast）</text>
+      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">335.0s → 216.1s → 184.2s (1.82×)</text>
+      <rect x="0" y="20" width="516" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="333" height="9" rx="2" fill="#0284c7" opacity="0.75"/>
+      <rect x="0" y="42" width="284" height="11" rx="2" fill="#38bdf8"/>
     </g>
 
     <g transform="translate(20,192)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">540p 稳态单步耗时（无剖析开销）</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="12" font-weight="700">8.40s → 5.86s (1.43×)</text>
-      <rect x="0" y="22" width="193" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="134" height="14" rx="3" fill="#10b981"/>
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">540p 稳态单步（32,344 tok）</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.40s → 5.86s → 4.80s (1.75×)</text>
+      <rect x="0" y="20" width="193" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="134" height="9" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="42" width="110" height="11" rx="2" fill="#10b981"/>
     </g>
 
-    <g transform="translate(20,260)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">720p 稳态全算单步耗时</text>
-      <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">22.50s → 14.70s (1.53×)</text>
-      <rect x="0" y="22" width="516" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="337" height="14" rx="3" fill="#38bdf8"/>
+    <g transform="translate(20,262)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">720p 全算单步（63,319 tok · 75.9 GiB）</text>
+      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">22.50s → 14.70s → 12.48s (1.80×)</text>
+      <rect x="0" y="20" width="516" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="337" height="9" rx="2" fill="#0284c7" opacity="0.75"/>
+      <rect x="0" y="42" width="286" height="11" rx="2" fill="#38bdf8"/>
     </g>
 
-    <g transform="translate(20,328)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">720p 首块缓存命中步（GPU 分块 L1+残差）</text>
-      <text x="516" y="14" text-anchor="end" fill="#a78bfa" font-family="ui-monospace,monospace" font-size="12" font-weight="700">4.35s → 1.22s (3.57×)</text>
-      <rect x="0" y="22" width="100" height="12" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="37" width="28" height="14" rx="3" fill="#a78bfa"/>
+    <g transform="translate(20,332)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">720p 缓存命中步（GPU 分块）</text>
+      <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-family="ui-monospace,monospace" font-size="11" font-weight="700">4.35s → 1.22s → 1.17s (3.72×)</text>
+      <rect x="0" y="20" width="100" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="28" height="9" rx="2" fill="#7c3aed" opacity="0.75"/>
+      <rect x="0" y="42" width="27" height="11" rx="2" fill="#a78bfa"/>
     </g>
 
-    <g transform="translate(20,390)">
-      <text x="0" y="14" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="600">540p 冷启第 1 步（C++ 预编译 vs Triton JIT）</text>
-      <text x="516" y="14" text-anchor="end" fill="#f59e0b" font-family="ui-monospace,monospace" font-size="12" font-weight="700">23.64s → 8.27s (2.86×)</text>
-      <rect x="0" y="22" width="460" height="10" rx="3" fill="#64748b" opacity="0.65"/>
-      <rect x="0" y="35" width="161" height="12" rx="3" fill="#f59e0b"/>
+    <g transform="translate(20,402)">
+      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="600">540p 冷启第 1 步（预编译 .so）</text>
+      <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-family="ui-monospace,monospace" font-size="11" font-weight="700">23.64s → 8.27s → 6.72s (3.52×)</text>
+      <rect x="0" y="20" width="460" height="9" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="31" width="161" height="9" rx="2" fill="#d97706" opacity="0.75"/>
+      <rect x="0" y="42" width="131" height="11" rx="2" fill="#f59e0b"/>
     </g>
   </g>
 
   <!-- Right Panel -->
-  <g transform="translate(612,84)">
-    <rect width="556" height="444" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,PingFang SC,sans-serif" font-size="15" font-weight="700">40 层逐算子实测加速（540p，8,373 → 5,952 ms）</text>
+  <g transform="translate(612,80)">
+    <rect width="556" height="478" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,PingFang SC,sans-serif" font-size="15" font-weight="700">40 层逐项拆解：8,373 → 5,866 (v0.1) → 4,817–4,885 ms (v0.2)</text>
 
-    <g transform="translate(20,52)" font-family="ui-monospace,PingFang SC,monospace" font-size="11.5">
-      <text x="0" y="14" fill="#e2e8f0">SwiGLU7+FWHT256 (零 SMEM H4⁴)</text>
-      <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">745 → 278 ms (2.68×)</text>
-      <rect x="0" y="20" width="213" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-      <rect x="0" y="30" width="80" height="9" rx="2" fill="#10b981"/>
+    <g transform="translate(20,52)" font-family="ui-monospace,PingFang SC,monospace" font-size="11">
+      <text x="0" y="13" fill="#e2e8f0">MoE MLP 总计（36层 INT8+流水）</text>
+      <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">4,210 → 2,991 → 2,079 ms (2.03×)</text>
+      <rect x="0" y="19" width="480" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+      <rect x="0" y="28" width="341" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+      <rect x="0" y="37" width="237" height="9" rx="2" fill="#10b981"/>
 
-      <g transform="translate(0,48)">
-        <text x="0" y="14" fill="#e2e8f0">MoE 胶水（Gather/Scatter/排序）</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">767 → 331 ms (2.32×)</text>
-        <rect x="0" y="20" width="220" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="95" height="9" rx="2" fill="#10b981"/>
+      <g transform="translate(0,54)">
+        <text x="0" y="13" fill="#e2e8f0">MoE 核心计算（m16n8k32）</text>
+        <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-weight="700">2,270 → 1,677 → 1,193 ms (258 TOPS)</text>
+        <rect x="0" y="19" width="259" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="191" height="7" rx="2" fill="#0284c7" opacity="0.75"/>
+        <rect x="0" y="37" width="136" height="9" rx="2" fill="#38bdf8"/>
       </g>
 
-      <g transform="translate(0,96)">
-        <text x="0" y="14" fill="#e2e8f0">mHC RMSNorm+投影 (80 次)</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">343 → 59.5 ms (5.77×)</text>
-        <rect x="0" y="20" width="98" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="17" height="9" rx="2" fill="#10b981"/>
+      <g transform="translate(0,108)">
+        <text x="0" y="13" fill="#e2e8f0">W4A8 反量化（uint4→INT8）</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">415 → 197 → 136 ms (1,466 GB/s)</text>
+        <rect x="0" y="19" width="142" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="67" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="46" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <g transform="translate(0,144)">
-        <text x="0" y="14" fill="#e2e8f0">W4A8 索引反量化 (uint4+LUT)</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">415 → 206 ms (2.01×)</text>
-        <rect x="0" y="20" width="119" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="59" height="9" rx="2" fill="#10b981"/>
+      <g transform="translate(0,162)">
+        <text x="0" y="13" fill="#e2e8f0">MoE 胶水（Gather/Scatter/排序）</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">767 → 331 → 152 ms (5.05×)</text>
+        <rect x="0" y="19" width="262" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="113" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="52" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <g transform="translate(0,192)">
-        <text x="0" y="14" fill="#e2e8f0">MoE 精确路由 E=256 (36 次)</text>
-        <text x="516" y="14" text-anchor="end" fill="#10b981" font-weight="700">181 → 39.2 ms (4.62×)</text>
-        <rect x="0" y="20" width="52" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="11" height="9" rx="2" fill="#10b981"/>
+      <g transform="translate(0,216)">
+        <text x="0" y="13" fill="#e2e8f0">全 C++ mHC + 精确路由</text>
+        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">524 → 103 → 108 ms (4.85×)</text>
+        <rect x="0" y="19" width="179" height="7" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="28" width="35" height="7" rx="2" fill="#0d9488" opacity="0.75"/>
+        <rect x="0" y="37" width="37" height="9" rx="2" fill="#10b981"/>
       </g>
 
-      <g transform="translate(0,240)">
-        <text x="0" y="14" fill="#e2e8f0">Shared + Modality FFN (并发掩盖)</text>
-        <text x="516" y="14" text-anchor="end" fill="#a78bfa" font-weight="700">137 → ~0 ms (完全隐藏)</text>
-        <rect x="0" y="20" width="40" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="3" height="9" rx="2" fill="#a78bfa"/>
+      <g transform="translate(0,270)">
+        <text x="0" y="13" fill="#e2e8f0">双岛异步 A2A 暴露等待</text>
+        <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-weight="700">1,454 → 736 ms (~50% 隐藏)</text>
+        <rect x="0" y="19" width="330" height="8" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="30" width="167" height="10" rx="2" fill="#f59e0b"/>
       </g>
 
-      <g transform="translate(0,288)">
-        <text x="0" y="14" fill="#e2e8f0">双岛 DMA All-to-All (247 MiB)</text>
-        <text x="516" y="14" text-anchor="end" fill="#f59e0b" font-weight="700">18.54 → 12.98 ms (1.43×)</text>
-        <rect x="0" y="20" width="320" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="224" height="9" rx="2" fill="#f59e0b"/>
+      <g transform="translate(0,324)">
+        <text x="0" y="13" fill="#e2e8f0">540p cache=Fast 未命中开销</text>
+        <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-weight="700">+1,030 → +50 ms/步 (20.6×)</text>
+        <rect x="0" y="19" width="300" height="8" rx="2" fill="#64748b" opacity="0.55"/>
+        <rect x="0" y="30" width="15" height="10" rx="2" fill="#a78bfa"/>
       </g>
 
-      <g transform="translate(0,336)">
-        <text x="0" y="14" fill="#e2e8f0">MoE 分组 GEMM (4流 LPT cuBLAS)</text>
-        <text x="516" y="14" text-anchor="end" fill="#38bdf8" font-weight="700">1,525 → 1,386 ms (198 TF)</text>
-        <rect x="0" y="20" width="437" height="8" rx="2" fill="#64748b" opacity="0.6"/>
-        <rect x="0" y="30" width="397" height="9" rx="2" fill="#38bdf8"/>
+      <g transform="translate(0,378)">
+        <rect width="516" height="38" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="16" fill="#34d399" font-size="10.5" font-weight="700">40层对齐（4D vs v0.1）：v_video cos=0.99954 · v_audio cos=0.99972</text>
+        <text x="12" y="31" fill="#94a3b8" font-size="10">端到端：540p SSIM 0.974 / 36.4dB / 音频 0.9995 · 720p SSIM 0.958 / 0.996</text>
       </g>
     </g>
   </g>

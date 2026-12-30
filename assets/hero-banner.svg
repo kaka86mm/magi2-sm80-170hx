@@ -15,33 +15,33 @@
   <rect x="0" y="0" width="1200" height="4" fill="url(#accent)"/>
   <rect x="1" y="1" width="1198" height="288" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="48" y="64" fill="#10b981" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" letter-spacing="2">4× NVIDIA CMP 170HX 80GB · ZERO-SPILL SM80 CUDA C++ · DUAL-ISLAND DMA</text>
+  <text x="48" y="64" fill="#10b981" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" letter-spacing="2">4× NVIDIA CMP 170HX 80GB · ZERO-SPILL SM80 CUDA C++ · ASYNC DUAL-ISLAND DMA · v0.2.0</text>
   <text x="48" y="114" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="40" font-weight="800" letter-spacing="-0.5">magi2-sm80-170hx</text>
-  <text x="48" y="148" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="16">MAGI-2 (482B / 27B Active Audio-Video DiT, W4A8) · Ulysses SP=4 + MoE EP=4 All-VRAM Inference Engine</text>
+  <text x="48" y="148" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="16">MAGI-2 (482B / 27B Active Audio-Video DiT, W4A8) · Ulysses SP=4 + MoE EP=4 · Default 4D Stack (Pipe A2A + INT8 MoE + u8×s8 Sage-2)</text>
 
   <!-- KPI Cards -->
   <g transform="translate(48,176)">
     <rect width="260" height="84" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">540p LOSSLESS (16 STEPS)</text>
-    <text x="16" y="56" fill="#10b981" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">97.6s <tspan font-size="15" fill="#34d399">1.45×</tspan></text>
-    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">5.86s/step (was 141.7s)</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">540p T2V (16 STEPS · 4D DEFAULT)</text>
+    <text x="16" y="56" fill="#10b981" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">79.7s <tspan font-size="15" fill="#34d399">1.78×</tspan></text>
+    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">4.80s/st · 36.4dB · Audio 0.9995</text>
   </g>
   <g transform="translate(328,176)">
     <rect width="260" height="84" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">720p I2V (cache=Fast)</text>
-    <text x="16" y="56" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">216.1s <tspan font-size="15" fill="#7dd3fc">1.55×</tspan></text>
-    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">14.7s full · 1.22s HIT (3.57×)</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">720p I2V (cache=Fast · 4D DEFAULT)</text>
+    <text x="16" y="56" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">184.2s <tspan font-size="15" fill="#7dd3fc">1.82×</tspan></text>
+    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">12.5s full · 1.17s HIT · 75.9 GiB</text>
   </g>
   <g transform="translate(608,176)">
     <rect width="260" height="84" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">DUAL-ISLAND DMA A2A</text>
-    <text x="16" y="56" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">9.53 GB/s <tspan font-size="15" fill="#fcd34d">1.43×</tspan></text>
-    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">NV12 P2P + 4-slot full-duplex</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">INT8 MoE + u8×s8 SAGE-2</text>
+    <text x="16" y="56" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">258 TOPS <tspan font-size="15" fill="#fcd34d">1.33×</tspan></text>
+    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">m16n8k32 PTX · cos 0.9995 (40L)</text>
   </g>
   <g transform="translate(888,176)">
     <rect width="264" height="84" rx="10" fill="#1e293b" stroke="#334155"/>
     <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">SM80 ZERO-SPILL GATE</text>
-    <text x="16" y="56" fill="#a78bfa" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">17 / 17 <tspan font-size="15" fill="#c4b5fd">0B spill</tspan></text>
-    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">36/36 MoE VRAM · 76.2 GiB peak</text>
+    <text x="16" y="56" fill="#a78bfa" font-family="-apple-system,sans-serif" font-size="28" font-weight="800">51 / 51 <tspan font-size="15" fill="#c4b5fd">0B spill</tspan></text>
+    <text x="16" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="11">3 TUs · 47 C ABI · 0B stack/lmem</text>
   </g>
 </svg>

@@ -43,13 +43,13 @@ def sm80_pipe_a2a_enabled() -> bool:
 
 
 def sm80_moe_int8_enabled() -> bool:
-    """Runtime switch: Track B1 Fused W4A8 INT8 block-256 MoE engine."""
-    return _env_flag("MAGI2_MOE_INT8", "0")
+    """Runtime switch: Track B1 fused W4A8 INT8 MoE engine (default ON in v0.2; set MAGI2_MOE_INT8=0 for BF16 MoE)."""
+    return _env_flag("MAGI2_MOE_INT8", "1")
 
 
 def sm80_sage_attn_enabled() -> bool:
-    """Runtime switch: Track B2 SM80 SageAttention H8 backend."""
-    return _env_flag("MAGI2_SAGE_ATTN", "0")
+    """Runtime switch: Track B2 SM80 u8xs8 SageAttention-2 H8 backend (default ON in v0.2; set MAGI2_SAGE_ATTN=0 for Flash H8)."""
+    return _env_flag("MAGI2_SAGE_ATTN", "1")
 
 
 def sm80_vram_cache_enabled() -> bool:

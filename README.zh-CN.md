@@ -9,31 +9,32 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
-  <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-3%20TU%20%2F%2047%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
+  <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-51%2F51%20%7C%2047%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Model" src="https://img.shields.io/badge/model-MAGI--2%20(482B%2F27B%20W4A8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
 </p>
 
 <p align="center">
-  面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>47 个 C ABI 导出</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> 硬门禁）与 <b>双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b> 通信后端。<br/>
-  <b>v0.2</b> 将 <b>540p 单步从 <code>5,869.7 ms</code> 压至 <code>5,426.8 ms</code>（Track A 无损，<code>1.08×</code>）→ <code>4,798.3 ms</code>（Track A + B1 <code>--moe-int8</code>，<b>较 v0.1 <code>1.22×</code></b>，<b>较 PyTorch 基线 <code>~8.76 s</code> <code>1.83×</code></b>，峰值显存 <code>74.79 GiB</code>）</b>，<b>16 步去噪从 <code>97.6 s</code> 压至 <code>79.5 s</code>（<code>-18.1 s</code>，<b><code>1.23×</code></b>，<code>74.77 GiB</code>，<code>SSIM 0.9557 / PSNR 30.62 dB / 音频波形 cos 0.9488</code>）</b>；<b>显存首块缓存（<code>cache=Fast</code>）</b>将每步未命中开销从 <code>+1.03 s/步</code>（PCIe pinned RAM）降至 <code>+0.05 s/步</code>（<code>81.2 s</code> 去噪，<code>SSIM 0.9567 / PSNR 31.39 dB</code>）。
+  面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>51/51 内核 · 47 个 C ABI 导出</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> 硬门禁）与 <b>异步双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b> 通信后端。<br/>
+  <b>v0.2.0（默认 4D 全栈：Track A 异步双岛流水 + Track B1 INT8 MoE + Track B2 <code>u8×s8</code> Sage-2 含前 2 步 Flash 预热）</b>将 <b>540p 16 步去噪从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（<b>较基线 <code>1.78×</code></b>，<code>4.80 s/步</code>，<code>74.77 GiB</code>，<code>SSIM 0.9740 / PSNR 36.40 dB / 音频 cos 0.9995</code>）</b>，<b>720p I2V（<code>cache=Fast</code>）从 <code>335.0 s</code> → <code>216.1 s</code>（v0.1）→ <code>184.2 s</code>（<b>较基线 <code>1.82×</code></b>，全算 <code>12.5 s</code> / HIT <code>1.17 s</code>，<code>75.89 GiB</code>，<code>SSIM 0.9580 / PSNR 30.89 dB / 音频 cos 0.9957</code>）</b>。
 </p>
 
 ---
 
 ## 核心技术亮点
 
-### v0.2：3 编译单元零溢出 C++ 引擎与 Track A/B1/B2
+### v0.2.0：默认 4D 全栈（Track A + B1 + B2）与 3-TU 零溢出 SM80 引擎
 
-- **3-TU 零溢出 SM80 C++ 引擎（`47` 个 C ABI 导出，`0 bytes stack / 0 bytes spill / 0 bytes lmem`）**：
-  - `magi2_sm80_ext.cu`（v0.1 融合算子 + 双岛 A2A）、`magi2_moe_int8.cu`（Track B1 INT8 MoE）、`magi2_sage_attn.cu`（Track B2 实验性 SageAttention-2）统一编译为 `libmagi2_sm80.so`；`build_sm80_ext.sh` 遇任何非零栈/溢出/lmem 自动失败。
-- **Track A — 2-Chunk Attention + 4-Head MoE 异步双岛 A2A 流水（无损，`1.08×` 单步）**：
-  - 将注意力拆为 2 块、MoE 拆为 4 头，通过 `dual_island_all_to_all_async` / `dual_island_all_to_all_wait` 与计算重叠，零同步运行时复用 `_a2a_pool`、`_sage_ws` 显存暂存。
-  - **显存首块缓存（VRAM First-Block Cache）**：首块缓存由 PCIe pinned RAM 移入显存，`cache=Fast` 未命中开销从 `+1.03 s/步` 降至 `+0.05 s/步`（16 步去噪 `81.2 s`，`SSIM 0.9567 / PSNR 31.39 dB`）。
-- **Track B1 — `--moe-int8` 融合 W4A8 INT8 MoE（单步 `1.22×`，16 步 `1.23×`）**：
-  - 基于 SM80 PTX `m16n8k32` 的 INT8 MoE（`fwht256_to_i8_blk256`、`moe_gate_up_swiglu_fwht_i8`、`moe_down_i8_blk256`），block-256 激活/权重缩放；4 卡 270 W TDP 推荐默认（单步 `4,798.3 ms`、去噪 `79.5 s`、峰值 `74.79 GiB`）。
-- **Track B2 — `--attention-backend "Sage H8"`（实验性）**：
-  - SM80 `u8×s8` SageAttention-2（`sage_attn_d128_cpp`），配合 `--sage-dense-steps` 保留前若干步精确 Flash H8 以保护语音与构图。实验特性：**4 卡 270 W TDP 仍推荐 Flash H8 + `--moe-int8` 作为默认组合**。
-- **Stage 4 多片段并行解码**：`--samples` 在 NCCL 进程组销毁后将 TurboVAED + EAR_VAE 解码分发至 4 卡并行，避免长短不一解码期间的 NCCL watchdog barrier。
+- **3-TU 零溢出 SM80 C++ 引擎（`51/51` `__global__` 内核 · `47` 个 C ABI 导出 · `0 bytes stack / 0 bytes spill / 0 bytes lmem`）**：
+  - `magi2_sm80_ext.cu`（Track A 异步双岛 A2A + 融合归一化/mHC/路由/计数排序）、`magi2_moe_int8.cu`（Track B1 INT8 MoE）、`magi2_sage_attn.cu`（Track B2 `u8×s8` SageAttention-2）并行编译并原子链接为 `libmagi2_sm80.so`；`build_sm80_ext.sh` 遇任何非零栈/溢出/lmem 自动失败。
+- **Track A — 2-Chunk Attention + 4-Head MoE 异步双岛 A2A 流水（无损，`1.087×` 单步）**：
+  - 将注意力拆为 2 块（`8 Q + 1 KV` 保住 GQA 8:1 L2 复用）、MoE 拆为 4 头，通过 `dual_island_all_to_all_async` / `dual_island_all_to_all_wait` 掩盖约 50% 跨卡通信，配合零同步运行时（64 槽事件围栏 tile/`e_ids` 环形缓冲、零分配共享 `_a2a_pool`、异步 `counts_pin` 重叠）。
+  - **显存首块缓存（VRAM First-Block Cache）**：4 卡 `MIN` 共识决定放置位置，540p 常驻显存将 `cache=Fast` 未命中额外开销降 **20.6×**（`+1.03 s/步 → +0.05 s/步`），720p 自动稳妥回落 pinned CPU 内存（峰值显存 `75.89 GiB`，比 v0.1 低 `0.27 GiB`）。
+- **Track B1 — 融合 W4A8 INT8 MoE（默认开启；`--no-moe-int8` 可关闭）**：
+  - 基于 SM80 PTX `m16n8k32`（`BM=128×BN=128` 3-stage 1-sync 融合 Gate/Up+SwiGLU7、`BM=64×BN=256` Down 减半 `H_i8` HBM 访存达 **258 TOPS**、`uint4` 16 元素组向量化 W4A8→INT8 解包达 **1,466 GB/s**），逐 token INT8 激活 + 逐通道权重缩放（Tier-1 较 cuBLAS BF16 快 **`1.33×`**）。
+- **Track B2 — SM80 `u8×s8` SageAttention-2（`Sage H8`，默认开启且 `--sage-dense-steps 2`；`--attention-backend "Flash H8"` 切 `4C`）**：
+  - 全 INT8 `QK^T` + SM80 原生无符号×有符号 `mma.sync.m16n8k32.s32.u8.s8.s32`（`P ∈ [0,255]`、`V ∈ [-127,127]`），精确 sink + `K_mean` + `V_mean` 补偿、尾部精确 padding 掩码及 64-CTA 并行统计（`0.09 ms`）。
+  - 720p 下速度追平并微幅反超 `Flash H8`（`184.2 s` vs `184.5 s`），40 层全网对齐达 **`v_video cos=0.99954 / v_audio cos=0.99972`**，540p 16 步端到端达 **`SSIM 0.9740 / PSNR 36.40 dB / 音频 cos 0.9995`**。
+- **Stage 4 多片段并行解码**：`--samples` 校验输出路径去重，并在 NCCL 进程组销毁后将 TurboVAED + EAR_VAE 解码分发至 4 卡并行，避免长短不一解码期间的 NCCL watchdog barrier。
 
 ### v0.1 基础能力
 
@@ -68,24 +69,23 @@
 > [!NOTE]
 > **测试平台与方法论**：双路 Intel Xeon E5-2687W v4（48 线程，512 GiB 内存）+ **4× NVIDIA CMP 170HX 80GB**（`122/128/128/124` SMs，`79.30 GiB` 可用 HBM2e 实测带宽 `1,949 GB/s`，`270 W` 功耗墙，双 NV12 岛 `{0,1}` 挂 NUMA 0、`{2,3}` 挂 NUMA 1，`4× PCIe Gen3 x16`）。强制 `CUDA_DEVICE_ORDER=PCI_BUS_ID`，PyTorch `2.14.0+cu126`，`nvcc 12.4`，`36/36` 层 MoE 全部常驻显存。以下均为同提示词、`seed=42` 的四卡端到端实机实测值。
 
-### 0. v0.2 实测结果（540p，`Flash H8`，`cache=Off`）
+### 0. v0.2.0 同机四卡 ABBA 实测矩阵（`540p`，`valid=32,344`）
 
-| 配置 | 单步（`Step 2`） | 相对 v0.1 | 16 步去噪 | 峰值显存/卡 | 质量 |
-|---|---:|---:|---:|---:|---|
-| PyTorch 基线 | `~8,760 ms` | `0.67×` | — | — | 参考 |
-| v0.1（`SM80_CPP=1`，无流水） | `5,869.7 ms` | `1.00×` | `97.6 s`（`5.86–6.08 s/步`） | `75.09 GiB` | `SSIM 0.9557 / PSNR 30.62 dB / 音频 cos 0.9488` |
-| v0.2 Track A 无损 | `5,426.8 ms` | `1.08×` | — | — | 无损对齐 |
-| **v0.2 Track A + B1（`--moe-int8`）** | **`4,798.3 ms`** | **`1.22×`**（**较 PyTorch `1.83×`**） | **`79.5 s`**（`4.74–4.93 s/步`，**`-18.1 s`，`1.23×`**） | **`74.77–74.79 GiB`** | `SSIM 0.9557 / PSNR 30.62 dB / 音频波形 cos 0.9488` |
-| v0.2 + 显存首块缓存（`cache=Fast`） | — | — | **`81.2 s`**（未命中开销 `+0.05 s/步` vs pinned RAM `+1.03 s/步`） | — | `SSIM 0.9567 / PSNR 31.39 dB` |
+| 配置 | Step 2 单步耗时 | 相对 v0.1 | 峰值显存/卡 | 40 层全网对齐（`v_video` / `v_audio` cos） |
+|---|---:|---:|---:|---|
+| `4A` v0.1 参考基线（`SM80_CPP=1`，无流水） | `5,865.8 ms` | `1.000×` | `74.99 GiB` | 参考（重跑基底抖动 `0.9998 / 0.9997`） |
+| `4B` + Track A 无损流水（`Pipe A2A`） | `5,395.6 ms` | `1.087×`（`-470 ms`） | `75.15 GiB` | `0.999425` / `0.999644` |
+| `4C` + Track A + B1（`Flash H8 + INT8 MoE`） | **`4,817.2 ms`** | **`1.218×`**（`-1,049 ms`） | **`74.74 GiB`** | `0.999136` / `0.999625` |
+| **`4D` 默认全栈（`u8×s8 Sage H8 + INT8 MoE`）** ⭐ | **`4,884.8 ms`** | **`1.201×`**（`-981 ms`） | **`74.78 GiB`** | **`0.999536` / `0.999719`** |
 
 ### 1. 端到端音视频生成（16 步去噪，12.5 fps，5 秒立体声）
 
-| 测试场景 | 优化前（Triton + NCCL） | **优化后（`v0.1.0`）** | **加速比** | 峰值显存/卡 |
-|---|---:|---:|---:|---:|
-| **540p T2V 纯无损**（`896×512`，`Flash H8`，`cache=Off`） | `141.7 s`（`8.24–8.54 s/步`） | **`97.6 s`**（**`5.86–6.08 s/步`**）/ **v0.2 `--moe-int8`：`79.5 s`**（**`4.74–4.93 s/步`**） | **`1.45×`**（`-44.1 s`）/ **v0.2 `1.78×`**（`-62.2 s`） | `75.09 GiB` / **v0.2 `74.77 GiB`** |
-| **540p 冷启第 1 步**（JIT 编译/内核预热） | `23.64 s` | **`8.27 s`** | **`2.86×`** | `75.09 GiB` |
-| **720p I2V**（`1280×720`，`63,319 tok`，`cache=Fast`） | `335.0 s`（全算 `22.5 s` / HIT `4.35 s`） | **`216.1 s`**（**全算 `14.7 s` / HIT `1.22 s`**） | **`1.55×`**（`-118.9 s`） | `76.16 GiB` |
-| **双片批处理总耗时**（`540p + 720p I2V`，单次加载 DiT） | `~545 s`（`9分05秒`） | **`360.3 s`**（`6分00秒`） | **`1.51×`**（`-3分05秒`） | `36/36` 常驻 |
+| 测试场景 | 优化前（Triton + NCCL） | `v0.1.0`（`Flash H8`） | **`v0.2.0`（`4C` Flash / `4D` 默认）** | **相对基线加速** | 峰值显存/卡 | 相对 v0.1 音画保真 |
+|---|---:|---:|---:|---:|---:|---|
+| **540p T2V**（`896×512`，`cache=Off`） | `141.7 s`（`8.40 s/步`） | `97.6 s`（`5.86–6.08 s/步`） | **`79.5 s` (`4C`) / `79.7 s` (`4D`)**（`4.74–4.94 s/步`） | **`1.78×`**（`-62.0 s`） | **`74.77 GiB`** | **`4D`: SSIM `0.9740` · PSNR `36.40 dB` · 音频 `0.9995`** |
+| **540p T2V**（`cache=Fast`，显存缓存） | `~150 s` | `103.7 s`（未命中 `+1.03 s/步`） | **`81.2 s`**（未命中 `+0.05 s/步`，降 **20.6×**） | **`~1.85×`** | `75.88 GiB` | SSIM `0.9567` · PSNR `31.39 dB` |
+| **540p 冷启第 1 步**（JIT/预热） | `23.64 s` | `8.27 s` | **`6.72 s`** (`4C`) / **`6.81 s`** (`4D`) | **`3.52×`** | `74.72 GiB` | 3-TU 预编译 `.so` |
+| **720p I2V**（`1280×720`，`63,319 tok`，`cache=Fast`） | `335.0 s`（`22.5 s` / `4.35 s` HIT） | `216.1 s`（`14.7 s` / `1.22 s` HIT） | **`184.5 s` (`4C`) / `184.2 s` (`4D`)**（`12.5 s` / **`1.17 s` HIT**） | **`1.82×`**（`-150.8 s`） | **`75.81–75.89 GiB`** | **`4D`: SSIM `0.9580` · PSNR `30.89 dB` · 音频 `0.9957`** |
 
 ### 2. 40 层逐算子实测账本（`540p`，`valid=32,344`，同启动 ABBA；v0.2 = 3 TU / 47 C ABI 导出，0 B 溢出）
 
@@ -122,8 +122,8 @@
   <img src="assets/architecture.svg" alt="4× CMP 170HX 双岛 NV12 + 4 槽全双工 DMA 通信与重叠架构" width="100%"/>
 </p>
 
-- **物理屋顶盘点**：v0.1 的 `5.86 s/步`（540p）中，`Flash H8`（`1.66 s`，~87% BF16 算力峰值）、双岛 DMA（`1.23–1.41 s`，~94% PCIe Gen3 + QPI 线速）与 4 流 `cuBLAS` MoE GEMM（`1.39 s`，`174–198 TFLOPS`）三项已占单步总耗时 **75%**，其余全部算子合计仅 `~1.4 s`。v0.2 Track A 以 2 块注意力 / 4 头 MoE 异步 A2A 流水重叠通信与计算（`5,426.8 ms`），Track B1 `--moe-int8` 以 SM80 `m16n8k32` INT8 替代 BF16-TC MoE GEMM（`4,798.3 ms`）。
-- **精度与画质验证**：Layer 0/1/2 逐层对齐 `cosine = 1.0000`, `rel_L2 = 0.009`（单 BF16 ULP 量级）；40 层全网输出 `v_video cosine = 0.99949`, `v_audio cosine = 0.99954`；540p / 720p MP4 关键帧目视及 44.1 kHz 立体声音频 RMS 与基线完全一致。v0.2 16 步 `--moe-int8` 输出：`SSIM 0.9557 / PSNR 30.62 dB / 音频波形 cos 0.9488`；`cache=Fast`：`SSIM 0.9567 / PSNR 31.39 dB`。
+- **物理屋顶盘点**：v0.2 的 `4.82–4.88 s/步`（540p）下，全部核心算子已触及 CMP 170HX 270 W 物理屋顶：`Flash H8`（`214.7 TFLOPS` vs cuBLAS `216.3 TF`）、INT8 `W_down`（`258 TOPS`）、`W4A8→INT8` 解包（`1,466 GB/s` HBM2e）、`FWHT-256→INT8`（`1,338 GB/s`）与异步双岛 A2A（~50% 重叠隐藏）。720p（`63,319` tokens）下 `u8×s8` Sage-2（`184.2 s`）正式反超 `Flash H8`（`184.5 s`）。
+- **精度与画质验证**：默认 `4D` 相对 v0.1 的 40 层全网对齐达 **`v_video cos = 0.99954`、`v_audio cos = 0.99972`**；16 步端到端实测 **540p `SSIM 0.9740 / PSNR 36.40 dB / 音频 cos 0.9995`**、**720p I2V `SSIM 0.9580 / PSNR 30.89 dB / 音频 cos 0.9957`**，关键帧目检与基线肉眼一致。
 
 ---
 
@@ -133,32 +133,32 @@
 # 1. 编译零溢出 SM80 CUDA C++ 动态库（自动检测并拒绝任何非零栈/寄存器溢出）
 cd magi2_4gpu && bash build_sm80_ext.sh
 
-# 2. 单卡 Tier-1 算子精度与速度自检
+# 2. 单卡 Tier-1 算子精度与速度自检（20/20 项）
 CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
 
-# 3. 4 卡 v0.2 推荐默认：540p + Track A + B1 INT8 MoE（~79.5s 去噪）
+# 3. 4 卡 v0.2.0 默认 4D 全栈（Track A 流水 + INT8 MoE + u8xs8 Sage H8 前2步Flash预热）：
+#    540p T2V（~79.7s 去噪，SSIM 0.974 / PSNR 36.4 dB / 音频 cos 0.9995）
 export MAGI2_ROOT=/path/to/workspace
 export MAGI2_MODELS_DIR=/path/to/magi2-w4a8
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_enhanced_t2v.json" \
   --no-enhance --resolution 540p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
-  --attention-backend "Flash H8" --moe-int8 --cache-mode Off \
-  --output ./outputs/out_540p.mp4
+  --cache-mode Off --output ./outputs/out_540p.mp4
 
-# 可选 v0.2 参数：
-#   --no-pipe-a2a                       关闭 Track A 异步 A2A 流水（回退 v0.1 无损路径）
-#   --attention-backend "Sage H8"       实验性 Track B2 SM80 u8xs8 SageAttention-2
-#   --sage-dense-steps 2                前若干步保留精确 Flash H8
-#   --samples samples.json              多片段批处理 + Stage 4 多卡并行解码
-#   --min-cosine 0.998                  profile_step.py 对齐门禁（NaN / 低于阈值即退出码 1）
-
-# 4. 4 卡 720p I2V（启用修复版 GPU 分块首块缓存，~216.1s 去噪）
+# 4. 4 卡 720p I2V 默认 4D + 首块缓存（~184.2s 去噪，峰值显存 75.89 GiB）
 bash magi2_4gpu/run_4gpu.sh \
   --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
   --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \
   --no-enhance --resolution 720p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
-  --attention-backend "Flash H8" --cache-mode Fast \
-  --output ./outputs/out_720p_i2v.mp4
+  --cache-mode Fast --output ./outputs/out_720p_i2v.mp4
+
+# 可选回退/调优参数：
+#   --attention-backend "Flash H8"      切换精确 BF16 FlashAttention（4C 模式，540p ~79.5s / 720p ~184.5s）
+#   --sage-dense-steps 2                Sage H8 前置精确 Flash 步数（默认 2）
+#   --no-moe-int8                       关闭 INT8 MoE（回退 BF16 cuBLAS MoE；或 MAGI2_MOE_INT8=0）
+#   --no-pipe-a2a                       关闭 Track A 异步 A2A 流水（回退 v0.1 无损路径）
+#   --samples samples.json              多片段批处理 + Stage 4 多卡并行解码
+#   --min-cosine 0.995                  profile_step.py 对齐门禁（NaN / 低于阈值即退出码 1）
 ```
 
 详细踩坑记录与证伪实验清单请参阅 [docs/PITFALLS.md](docs/PITFALLS.md)。

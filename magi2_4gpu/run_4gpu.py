@@ -476,10 +476,16 @@ def main() -> int:
     ap.add_argument("--experts-per-batch", type=int, default=32, help="32 (default, zero-slice 128 MiB scratch), 64, or 128")
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--linear-mode", default="hybrid", choices=["hybrid", "triton_w4a16"])
-    ap.add_argument("--attention-backend", default=None, choices=["Default", "Flash H8", "Sol Sparse", "Sage H8"])
+    ap.add_argument(
+        "--attention-backend",
+        default=None,
+        choices=["Default", "Flash H8", "Sol Sparse", "Sage H8"],
+        help="Default: Sage H8 (v0.2 4D) when MAGI2_SAGE_ATTN!=0, else Flash H8",
+    )
     ap.add_argument("--sol-dense-steps", type=int, default=3, help="Leading dense Flash H8 steps before Sol Sparse kicks in")
     ap.add_argument("--sage-dense-steps", type=int, default=2, help="Leading exact Flash H8 steps before Sage H8 kicks in")
-    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine (also MAGI2_MOE_INT8=1)")
+    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine (default ON in v0.2)")
+    ap.add_argument("--no-moe-int8", action="store_true", help="Disable Track B1 INT8 MoE (use BF16 MoE; sets MAGI2_MOE_INT8=0)")
     ap.add_argument("--no-pipe-a2a", action="store_true", help="Disable Track A pipelined A2A (sets MAGI2_PIPE_A2A=0 before DiT load)")
     ap.add_argument("--cache-mode", default="Off", choices=["Off", "Fast", "Turbo"])
     ap.add_argument("--decode-tile-size", type=int, default=0, help="0 = full frame with OOM auto-tiling fallback")
@@ -493,10 +499,12 @@ def main() -> int:
     ap.add_argument("--save-enhanced-prompt", action="store_true", help="Save enhanced Markdown prompt alongside output mp4")
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
-    if args.attention_backend is None:
-        args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
+    if args.no_moe_int8:
+        os.environ["MAGI2_MOE_INT8"] = "0"
+    if args.attention_backend is None:
+        args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
 
     setup_import_paths(args.magi2_dir, args.comfy_dir, enable_fused_mhc=not args.no_fused_mhc)
 
@@ -518,7 +526,8 @@ def main() -> int:
             print("[magi2-4gpu] No jobs to run (all skipped).", flush=True)
         return 0
 
-    moe_int8_eff = (bool(args.moe_int8) or sm80_ext.sm80_moe_int8_enabled()) and sm80_ext.sm80_cpp_enabled()
+    moe_int8_arg = False if args.no_moe_int8 else (True if args.moe_int8 else None)
+    moe_int8_eff = (not args.no_moe_int8) and (bool(args.moe_int8) or sm80_ext.sm80_moe_int8_enabled()) and sm80_ext.sm80_cpp_enabled()
     pipe_a2a_eff = sm80_ext.sm80_pipe_a2a_enabled() and sm80_ext.sm80_cpp_enabled()
     if parallel.is_main():
         _, pe_url, pe_mdl, pe_eff = resolve_pe_config(
@@ -604,7 +613,7 @@ def main() -> int:
         linear_mode=args.linear_mode,
         cache_mode=args.cache_mode,
         total_steps=args.steps,
-        moe_int8=(True if args.moe_int8 else None),
+        moe_int8=moe_int8_arg,
     )
 
     _, attn_mod, _, _ = _import_comfy_backend(args.comfy_dir)

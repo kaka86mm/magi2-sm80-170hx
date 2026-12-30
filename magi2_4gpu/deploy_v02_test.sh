@@ -56,7 +56,7 @@ _remote "MAGI2_SAGE_ATTN=0 MAGI2_PIPE_A2A=1 MAGI2_MOE_INT8=0 torchrun --standalo
 echo "[deploy_v02_test] Step 4C: +Track A + B1 W4A8 INT8 MoE"
 _remote "MAGI2_SAGE_ATTN=0 MAGI2_PIPE_A2A=1 MAGI2_MOE_INT8=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --moe-int8 --compare-out '$PARITY_REF' --min-cosine 0.995"
 
-echo "[deploy_v02_test] Step 4D: +Track A + B1 + B2 Full Stack"
-_remote "MAGI2_PIPE_A2A=1 MAGI2_MOE_INT8=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --moe-int8 --sage-attn --compare-out '$PARITY_REF' --min-cosine 0.985"
+echo "[deploy_v02_test] Step 4D: +Track A + B1 + B2 Full Stack (v0.2 default 4D)"
+_remote "MAGI2_SAGE_ATTN=1 MAGI2_PIPE_A2A=1 MAGI2_MOE_INT8=1 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --moe-int8 --sage-attn --compare-out '$PARITY_REF' --min-cosine 0.995"
 
 echo "[deploy_v02_test] ALL v0.2 GATES PASSED!"

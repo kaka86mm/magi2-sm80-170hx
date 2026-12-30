@@ -37,8 +37,10 @@ def main() -> int:
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--save-out", default="")
     ap.add_argument("--compare-out", default="")
-    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine")
-    ap.add_argument("--sage-attn", action="store_true", help="Enable Track B2 SageAttention H8 backend")
+    ap.add_argument("--moe-int8", action="store_true", help="Enable Track B1 fused W4A8 INT8 MoE engine (default ON in v0.2)")
+    ap.add_argument("--no-moe-int8", action="store_true", help="Disable Track B1 INT8 MoE (use BF16 MoE; sets MAGI2_MOE_INT8=0)")
+    ap.add_argument("--sage-attn", action="store_true", help="Enable Track B2 SM80 u8xs8 SageAttention H8 (default ON in v0.2)")
+    ap.add_argument("--flash-attn", action="store_true", help="Force Flash H8 BF16 attention (sets MAGI2_SAGE_ATTN=0)")
     ap.add_argument("--no-pipe-a2a", action="store_true", help="Disable Track A pipelined A2A (MAGI2_PIPE_A2A=0)")
     ap.add_argument(
         "--min-cosine", type=float, default=0.0,
@@ -47,6 +49,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
+    if args.no_moe_int8:
+        os.environ["MAGI2_MOE_INT8"] = "0"
+    if args.flash_attn:
+        os.environ["MAGI2_SAGE_ATTN"] = "0"
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -69,8 +75,8 @@ def main() -> int:
         return bool(fn()) if callable(fn) else False
 
     pipe_a2a = _v02_flag("sm80_pipe_a2a_enabled")
-    moe_int8 = bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled")
-    sage_attn = bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled")
+    moe_int8 = (not args.no_moe_int8) and (bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled"))
+    sage_attn = (not args.flash_attn) and (bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled"))
     vram_cache = _v02_flag("sm80_vram_cache_enabled")
 
     if is_main:
@@ -97,7 +103,7 @@ def main() -> int:
         linear_mode="hybrid",
         cache_mode="Off",
         total_steps=2,
-        moe_int8=(True if args.moe_int8 else None),
+        moe_int8=(False if args.no_moe_int8 else (True if args.moe_int8 else None)),
     )
 
     prof_on = [False]
