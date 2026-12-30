@@ -88,7 +88,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
-        help="Overlap W_down unpack on copy stream on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+        help="Overlap W_down unpack on dedicated unpack stream on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
     )
     ap.add_argument(
         "--sage-step-schedule", action="store_true",

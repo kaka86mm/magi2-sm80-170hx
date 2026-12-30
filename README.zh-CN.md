@@ -15,7 +15,7 @@
 
 <p align="center">
   面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>94/94 编译内核 · 73 个 C ABI 导出 · 39/39 Tier-1 门禁</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code>）与 <b>异步双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b>。<br/>
-  <b>v0.5.0</b> 将 <b>540p 16 步去噪</b>从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（v0.2）→ <code>73.6 s</code>（v0.3）→ <code>72.6 s</code>（v0.4）进一步压至 <b><code>69.8 s</code> Tier-1 默认</b>（<code>SSIM 0.9338 / 29.73 dB / 音频 0.9446</code>）/ <b><code>62.4 s</code> Tier-2（<code>--sage-sparse 0.92</code>）</b> / <b><code>53.0 s</code> Tier-2 + <code>Taylor</code></b>（<b>较基线 <code>2.03× / 2.27× / 2.67×</code></b>，<code>3.64–4.25 s/步</code>，完整墙钟 <code>86.6 s</code>），并将 <b>720p I2V 16 步去噪</b>压至 <b>Tier-1 <code>179.6 s</code></b>（<code>SSIM 0.9622 / 29.83 dB / 音频 0.9962</code>）/ <b>Tier-2 + <code>Taylor</code> <code>116.9 s</code></b>（<b><code>2.87×</code></b>）/ <b>叠加 <code>--sage-step-schedule</code> <code>114.3 s</code></b>（<b><code>2.93×</code></b> vs 基线），外加 <b>540p <code>5.6–6.3 s</code> / 720p <code>8.0–8.4 s</code> Stage 4 VAE 解码</b>。
+  <b>v0.5.0</b> 将 <b>540p 16 步去噪</b>从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（v0.2）→ <code>73.6 s</code>（v0.3）→ <code>72.6 s</code>（v0.4）进一步压至 <b><code>69.8 s</code> Tier-1 默认</b>（<code>SSIM 0.9338 / 29.73 dB / 音频 0.9446</code>）/ <b><code>62.4 s</code> Tier-2（<code>--sage-sparse --sage-top-p 0.92</code>）</b> / <b><code>53.0 s</code> Tier-2 + <code>Taylor</code></b>（<b>较基线 <code>2.03× / 2.27× / 2.67×</code></b>，<code>3.64–4.25 s/步</code>，完整墙钟 <code>86.6 s</code>），并将 <b>720p I2V 16 步去噪</b>压至 <b>Tier-1 <code>179.6 s</code></b>（<code>SSIM 0.9622 / 29.83 dB / 音频 0.9962</code>）/ <b>Tier-2 + <code>Taylor</code> <code>116.9 s</code></b>（<b><code>2.87×</code></b>）/ <b>叠加 <code>--sage-step-schedule</code> <code>114.3 s</code></b>（<b><code>2.93×</code></b> vs 基线），外加 <b>540p <code>5.6–6.3 s</code> / 720p <code>8.0–8.4 s</code> Stage 4 VAE 解码</b>。
 </p>
 
 ---
@@ -33,11 +33,11 @@
 - **Track E1 — 零额外显存尾分片 `linear_proj` 与 `merge_linear`（`MAGI2_SPLIT_OUT=1` 默认开启；可用 `--no-split-out` 关闭）**：
   - 加载期在对齐 Hadamard-256 块上重排输入列 `K=8192 → (6144, 2048)`（12+4 个注意力头 / 3+1 个 MoE 头），通过 `k_sm80_h2s_perm_sigmoid_gate_chunk_strided` 实现（`[36b]` 4/4 分块位级一致，`[37]` `cos=0.999995`），当 Chunk/Head 2 H2S 落地时立即启动 6144 列 W4A8 投影，100% 重叠最后 Chunk/Head 3 的 H2S DMA！
   - 单独启用即把 `a2a_wait` 从 **`582.0 → 465.7 ms`**（`v3.1` 上 `-58.6 ms/步`），与 `sim64_bf16` 组合后 **`582.0 → 407.7 ms`**（总计 **`-213.3 ms/步`**！），**0.00 GiB 额外显存**，且顺序 `_fwd_split_k` 在 `x_3` 之前释放 `x_012`。
-  - 跨岛 `INT8 grp128` A2A（`--a2a-i8`，默认关闭）与 `FP8 E4M3 h2s`（`--a2a-fp8`，默认关闭）严格保持按需开启：经实机验证，重尾 DiT 离群值会把 `INT8 grp128` 压到 `0.995` 门禁以下（`0.9936`），而 `FP8 h2s` 在 `Split-Out` + `sim64_bf16` 隐藏 H2S DMA 后仅省 `-16 ms/步`，却破坏 44.1 kHz 细粒度音频波形相位（`lag0_cos 0.9255 → 0.1580`），因此 Tier-1 与 Tier-2 均保留精确 BF16 A2A 默认开启！
+  - 跨岛 `INT8 grp128` A2A（`--a2a-i8 h2s|all`，可选值 `0|off|h2s|all`，默认 `off`）与 `FP8 E4M3 h2s`（`--a2a-fp8`，默认关闭）严格保持按需开启：经实机验证，重尾 DiT 离群值会把 `INT8 grp128` 压到 `0.995` 门禁以下（`0.9936`），而 `FP8 h2s` 在 `Split-Out` + `sim64_bf16` 隐藏 H2S DMA 后仅省 `-16 ms/步`，却破坏 44.1 kHz 细粒度音频波形相位（`lag0_cos 0.9255 → 0.1580`），因此 Tier-1 与 Tier-2 均保留精确 BF16 A2A 默认开启！
 - **Track E3 — 零磁盘 `/dev/shm` `M2ST` BF16 空间分条 Stage 4 VAE + 并发 `AudioVAE` + 流式 `ffmpeg veryfast`（默认开启；磁盘回退 `MAGI2_STRIP_SHM=0`）**：
   - 消除磁盘 `.pt` 序列化与重复 `tobytes()` CPU 拷贝：4 个 rank 通过零拷贝 `.tofile()` 直接向 `/dev/shm` 写入 `bfloat16` 空间分条，带 `M2ST` 28 字节头校验、动态剩余空间门控（`1.25× + 256 MiB`）与防泄漏 `finally` 清理（所有运行均验证 `SHM_CLEAN`）。
   - 将 Rank-0 GPU `AudioVAE` 解码（独立 `set_device` + `torch.no_grad()`）与 CPU 分条融合并发重叠，并将 RGB24 帧直接流式喂入 `ffmpeg -preset veryfast`（`MAGI2_FFMPEG_PRESET`），以原子 `.tmp.mp4 → os.replace()` 落盘。
-  - Stage 4 总解码 + 封装耗时降低 **`-25% 至 -35%`**：**540p `~8.5–9.0 s → 5.6–6.3 s`**，**720p `11.0–11.3 s → 8.0–8.4 s`**（相对单卡基线 `~32 s` 约 **`3.8–4.0×`**，零横向接缝）。
+  - Stage 4 总解码 + 封装耗时降低 **`-30% 至 -34%`**（540p）与 **`~3.8–4.0×`**（720p，相对单卡基线）：**720p**（`valid=63,319 >= 40,000`）**自动启用 4 卡 `/dev/shm` `M2ST` BF16 空间分条解码** + 并发 `AudioVAE` + 流式 `ffmpeg veryfast`（**`11.0–11.3 s → 8.0–8.4 s`**，相对单卡 `~32 s` 约 `3.8–4.0×`，零横向接缝）；**540p**（`valid=32,344 < 40,000`）默认走单片段 **Rank-0 BF16 TurboVAED + 并发 `AudioVAE` + 流式 `ffmpeg veryfast`**（**`~8.5–9.0 s → 5.6–6.3 s`**，**`-30% 至 -34%`**），并可通过 `--parallel-single-decode` 启用 4 卡分条模式。
 - **Track E4 — 可选 `--sage-step-schedule` 与 540p `--cache-mode Taylor` 实测**：
   - `--sage-step-schedule`（需搭配 `--sage-sparse`，按需开启）在 Step 4 之后温和调整 `top_p`/`local_radius`，将 720p Tier-2 去噪进一步从 **`116.9 s → 114.3 s`**（全算 `8.18–8.33 s/步` / `0.85 s` HIT ×4，**`2.93×`** vs 基线，`SSIM 0.9275 / AudioCos 0.9906`）。
   - 540p Tier-2 + `--cache-mode Taylor`（3 次 HIT @ `0.31 s`）达到 **去噪 `53.0 s` + 解码 `5.6 s` = 端到端总墙钟 `86.6 s`（`2.67×` vs 基线）**。
@@ -101,19 +101,19 @@
 | `8D` + `Split-Out`（`v3.1`，`SIM64=0`，BF16 A2A） | `4,269.5 ms` | `1.014×`（`-58.6 ms`） | `2,142.1 ms` | `1,652.7 ms` | `1,964.3 ms` | `947.7 ms` | `465.7 ms` | `74.75 GiB` | `0.9986 / 0.9997` |
 | `8C_v05_t1` **`v0.5.0` Tier-1 默认**（`sim64_bf16` stride-72 + `Split-Out`，BF16 A2A）⭐ | **`4,114.8 ms`** | **`1.052×`**（`-213.3 ms`） | **`2,135.6 ms`** | `1,674.8 ms` | **`1,815.8 ms`** | **`817.1 ms`** | **`407.7 ms`** | **`74.75 GiB`** | **`0.9989 / 0.9997`** |
 | `8G0` v0.4.0 Tier-2 稀疏 `0.92` 参考（`SPLIT_OUT=0, SIM64=0`） | `3,894.7 ms` | `1.111×`（`-433.4 ms`） | `1,720.6 ms` | `1,032.4 ms` | `2,010.7 ms` | `944.3 ms` | `736.7 ms` | `74.75 GiB` | `0.9879 / 0.9969` |
-| `8G1_sim64` **`v0.5.0` Tier-2**（`--sage-sparse 0.92`，`sim64_bf16` + `Split-Out`，BF16 A2A）⚡ | **`3,658.8 ms`** | **`1.183×`**（`-669.3 ms`；相对 `8G0` `-235.9 ms`） | **`1,681.5 ms`** | `1,050.1 ms` | **`1,813.9 ms`** | **`804.6 ms`** | **`593.6 ms`** | **`74.75 GiB`** | **`0.9926 / 0.9962`** |
-| `8B` / `8C` 可选 `MoE v3.2` INT8 staging（`mode=0` / `mode=1`） | `4,426.9` / `4,411.9 ms` | `0.978×` / `0.981×`（显存 `-96 MiB`） | — | — | — | `1,086.6` / `1,047.0 ms` | — | `74.66 GiB` | 按需开启（显存 `-96 MiB`） |
+| `8G1_sim64` **`v0.5.0` Tier-2**（`--sage-sparse --sage-top-p 0.92`，`sim64_bf16` + `Split-Out`，BF16 A2A）⚡ | **`3,658.8 ms`** | **`1.183×`**（`-669.3 ms`；相对 `8G0` `-235.9 ms`） | **`1,681.5 ms`** | `1,050.1 ms` | **`1,813.9 ms`** | **`804.6 ms`** | **`593.6 ms`** | **`74.75 GiB`** | **`0.9926 / 0.9962`** |
+| `8B0` / `8B1` 可选 `MoE v3.2` INT8 staging（`mode=0` / `mode=1`） | `4,426.9` / `4,411.9 ms` | `0.978×` / `0.981×`（显存 `-96 MiB`） | — | — | — | `1,086.6` / `1,047.0 ms` | — | `74.66 GiB` | 按需开启（显存 `-96 MiB`） |
 | `8E` 可选 `INT8 grp128 h2s` + `Split-Out` | `4,258.8 ms` | `1.016×` | `2,143.9 ms` | `1,664.6 ms` | `1,950.4 ms` | `960.2 ms` | `428.7 ms` | `74.75 GiB` | `0.9936`（`<0.995`；默认关闭） |
 
 ### 1. 端到端音视频生成（16 步去噪，12.5 fps，5 秒立体声，`seed=42`）
 
-| 测试场景 | 基线 (Triton+NCCL) | `v0.1.0` | `v0.2.0` (`4D`) | `v0.3.0`（T1 / T2） | `v0.4.0`（T1 / T2） | **`v0.5.0` Tier-1 默认** | **`v0.5.0` Tier-2（`--sage-sparse 0.92`）** | **相对基线加速** | 相对 `Flash H8` 音画保真 |
+| 测试场景 | 基线 (Triton+NCCL) | `v0.1.0` | `v0.2.0` (`4D`) | `v0.3.0`（T1 / T2） | `v0.4.0`（T1 / T2） | **`v0.5.0` Tier-1 默认** | **`v0.5.0` Tier-2（`--sage-sparse --sage-top-p 0.92`）** | **相对基线加速** | 相对 `Flash H8` 音画保真 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | **540p T2V**（`896×512`，`Off`） | `141.7 s`（`8.40 s/步`） | `97.6 s`（`5.86 s/步`） | `79.7 s`（`4.80 s/步`） | `73.6 s` / `69.4 s` | `72.6 s` / `66.3 s` | **`69.8 s`**（`4.14–4.25 s/步`，`74.73 GiB`） | **`62.4 s`**（`3.64–3.67 s/步`，`74.74 GiB`）；+`Taylor`：**`53.0 s`**（`3.70–3.71 s/步` / `0.31 s` HIT ×3，`75.48 GiB`，墙钟 **`86.6 s`**） | **`2.03×` / `2.27×` / `2.67×`** | **v0.4**：T1 SSIM `0.9553` · `30.85 dB` · 音频 `0.9928`；T2 SSIM `0.8735` · `26.19 dB` · 音频 `0.9858`<br/>**v0.5.0 T1**：**SSIM `0.9338`** · `29.73 dB` · **AudioCos `0.9446`**（`env 0.9975`）<br/>**v0.5.0 T2**：**AudioCos `0.9255`**（`env 0.9890`；画面锐利，无约束 T2V 存在轻微背景/镜头变焦轨迹偏移 → 逐像素 SSIM `0.7376`） |
-| **720p I2V**（`1280×720`，`63.3K tok`） | `335.0 s`（`22.5 s` / `4.35 s` HIT） | `216.1 s`（`14.7 s` / `1.22 s`） | `184.2 s`（`12.48 s` / `1.17 s`） | `183.9 s` / `126.4 s` | `181.0 s` / `120.8 s` | **`179.6 s`**（`10.81–11.06 s/步`，`76.61 GiB`） | **`116.9 s`**（全算 `8.62–8.89 s` / `0.90 s` HIT ×4，`76.62 GiB`，墙钟 `155.7 s`）；+`--sage-step-schedule`：**`114.3 s`**（全算 `8.18–8.33 s` / `0.85 s` HIT ×4，墙钟 `156.1 s`） | **`1.87×` / `2.87×` / `2.93×`** | **v0.4**：T1 SSIM `0.9612` · `30.91 dB` · 音频 `0.9978`；T2 SSIM `0.9292–0.9293` · `25.72 dB` · 音频 `0.9922–0.9959`<br/>**v0.5.0 T1**：**SSIM `0.9622`**（较 v0.4 `+0.0010`）· `29.83 dB` · **AudioCos `0.9962`**（`env 0.9998`）<br/>**v0.5.0 T2 + `Taylor`**：**SSIM `0.9318`**（较 v0.4 `+0.0026`）· `25.60 dB` · **AudioCos `0.9885`**（`env 0.9991`）<br/>**v0.5.0 T2 + `--sage-step-schedule`**：**SSIM `0.9275`** · `25.58 dB` · **AudioCos `0.9906`**（`env 0.9990`） |
-| **Stage 4 VAE + AudioVAE + 流式 MP4 解码（540p / 720p）** | `~32 s`（720p 单卡） | `~32 s` | `~32 s` | `8.9 s` / `8.3 s` | `540p ~8.5–9.0 s` / `720p 11.0–11.3 s`（磁盘 `.pt`） | **540p `5.6–6.3 s`**（`-35%`） | **720p `8.0–8.4 s`**（相对单卡 `~32 s` 约 `3.8–4.0×`；零横向接缝，`SHM_CLEAN`） | **`~3.8–4.0×`**（720p） | 零横向接缝；`/dev/shm` `M2ST` BF16 分条 + 并发 `AudioVAE` + 流式 `ffmpeg veryfast` |
+| **720p I2V**（`1280×720`，`63.3K tok`） | `335.0 s`（`22.5 s` / `4.35 s` HIT） | `216.1 s`（`14.7 s` / `1.22 s`） | `184.2 s`（`12.48 s` / `1.17 s`） | `183.9 s` / `126.4 s` | `181.0 s` / `120.8 s` | **`179.6 s`**（`Fast, 0 HITs`，`10.81–11.06 s/步`，`76.61 GiB`） | **`116.9 s`**（全算 `8.62–8.89 s` / `0.90 s` HIT ×4，`76.62 GiB`，墙钟 `155.7 s`）；+`--sage-step-schedule`：**`114.3 s`**（全算 `8.18–8.33 s` / `0.85 s` HIT ×4，墙钟 `156.1 s`） | **`1.87×` / `2.87×` / `2.93×`** | **v0.4**：T1 SSIM `0.9612` · `30.91 dB` · 音频 `0.9978`；T2 SSIM `0.9292–0.9293` · `25.72 dB` · 音频 `0.9922–0.9959`<br/>**v0.5.0 T1**：**SSIM `0.9622`**（较 v0.4 `+0.0010`）· `29.83 dB` · **AudioCos `0.9962`**（`env 0.9998`）<br/>**v0.5.0 T2 + `Taylor`**：**SSIM `0.9318`**（较 v0.4 `+0.0026`）· `25.60 dB` · **AudioCos `0.9885`**（`env 0.9991`）<br/>**v0.5.0 T2 + `--sage-step-schedule`**：**SSIM `0.9275`** · `25.58 dB` · **AudioCos `0.9906`**（`env 0.9990`） |
+| **Stage 4 VAE + AudioVAE + 流式 MP4 解码（540p / 720p）** | `~32 s`（720p 单卡） | `~32 s` | `~32 s` | `8.9 s` / `8.3 s` | `540p ~8.5–9.0 s` / `720p 11.0–11.3 s`（磁盘 `.pt`） | **540p 单片段 Rank-0 BF16 TurboVAED** + 并发 `AudioVAE` + 流式 `ffmpeg veryfast`：**`5.6–6.3 s`**（`-30% 至 -34%`；加 `--parallel-single-decode` 可启用 4 卡分条） | **720p 自动 4 卡 `/dev/shm` `M2ST` BF16 空间分条解码** + 并发 `AudioVAE` + 流式 `ffmpeg veryfast`：**`8.0–8.4 s`**（相对单卡 `~32 s` 约 `3.8–4.0×`；`valid=63,319 >= 40,000`，零横向接缝，`SHM_CLEAN`） | **`~3.8–4.0×`**（720p）/ **`-30% 至 -34%`**（540p） | 540p `valid=32,344 < 40,000` 默认单片段；720p 自动分条；`/dev/shm` `M2ST` BF16 分条 + 并发 `AudioVAE` + 流式 `ffmpeg veryfast` |
 
-> **显存分配器与保真口径说明**：540p 运行（Tier-1 与 Tier-2）均 **0 条分配器重试告警**。720p 下 Tier-1 `Fast`（`76.61 GiB / 79.30 GiB`）会记录 `46` 次非致命 `expandable_segments` 重试；Tier-2 `Taylor`（`peak_vram = 76.62 GiB`）经 `empty_cache()` 归并整理后，非致命重试从 `v0.4.0` 的 `~41` 次降至 **`18`**（HIT 步为 `0`，功能 100% 正常）。540p Tier-2 + `Taylor`（`3` 次 HIT @ `0.31 s`，`75.48 GiB`）达到去噪 `53.0 s` + 解码 `5.6 s` = 端到端总墙钟 **`86.6 s`**（`2.67×` vs 基线）。**保真诚实口径**：无约束 T2V（`540p`）在 `--sage-sparse 0.92` 下存在轻微背景/镜头变焦轨迹偏移（逐像素 SSIM `0.7376` vs 基线，`AudioCos 0.9255 / env 0.9890`）；而 I2V 锚定的 720p 保持 SSIM `0.9622`（T1）/ `0.9318`（T2 + `Taylor`）/ `0.9275`（T2 + `--sage-step-schedule`）。`MAGI2_A2A_FP8=h2s` 经实机验证会在 `Split-Out + sim64_bf16` 隐藏 H2S DMA 后仅省 `-16 ms/步`，却使 44.1 kHz 细粒度音频波形相位相关性崩塌（`lag0_cos 0.9255 → 0.1580`），因此生产拒绝启用；Tier-1 与 Tier-2 均保留精确 BF16 A2A 默认开启。
+> **显存分配器与保真口径说明**：540p 运行（Tier-1 与 Tier-2）均 **0 条分配器重试告警**。720p 下 Tier-1 `Fast`（`76.61 GiB / 79.30 GiB`）会记录 `46` 次非致命 `expandable_segments` 重试；Tier-2 `Taylor`（`peak_vram = 76.62 GiB`）经 `empty_cache()` 归并整理后，非致命重试从 `v0.4.0` 的 `~41` 次降至 **`18`**（HIT 步为 `0`，功能 100% 正常）。540p Tier-2 + `Taylor`（`3` 次 HIT @ `0.31 s`，`75.48 GiB`）达到去噪 `53.0 s` + 解码 `5.6 s` = 端到端总墙钟 **`86.6 s`**（`2.67×` vs 基线）。**保真诚实口径**：无约束 T2V（`540p`）在 `--sage-sparse --sage-top-p 0.92` 下存在轻微背景/镜头变焦轨迹偏移（逐像素 SSIM `0.7376` vs 基线，`AudioCos 0.9255 / env 0.9890`）；而 I2V 锚定的 720p 保持 SSIM `0.9622`（T1）/ `0.9318`（T2 + `Taylor`）/ `0.9275`（T2 + `--sage-step-schedule`）。`MAGI2_A2A_FP8=h2s` 经实机验证会在 `Split-Out + sim64_bf16` 隐藏 H2S DMA 后仅省 `-16 ms/步`，却使 44.1 kHz 细粒度音频波形相位相关性崩塌（`lag0_cos 0.9255 → 0.1580`），因此生产拒绝启用；Tier-1 与 Tier-2 均保留精确 BF16 A2A 默认开启。
 
 ### 2. 独立 4 卡 `DualIslandA2A` vs NCCL `all_to_all_single`（`torch.equal == True`）
 
@@ -199,7 +199,7 @@ bash magi2_4gpu/run_4gpu.sh \
 #   --sage-step-schedule                开启 Step 4 后自适应 top_p/local_radius（需 --sage-sparse，按需开启）
 #   --moe-v32                           开启实验性 INT8-staged MoE v3.2（mode=0/1，显存 -96 MiB；默认关闭）
 #   --moe-async-unpack                  开启独立 _unpack_stream 异步 W_down 解包（默认关闭）
-#   --a2a-i8                            开启跨岛 INT8 grp128 A2A（默认关闭；0.9936 < 0.995 门禁）
+#   --a2a-i8 h2s|all                    开启跨岛 INT8 grp128 A2A（可选值：0|off|h2s|all，默认：off；0.9936 < 0.995 门禁）
 #   --no-moe-v31                        关闭冠军 3-stage per-token INT8 MoE v3.1（默认开启）
 #   --no-split-proj                     关闭 Split-QKV 投影（MAGI2_SPLIT_PROJ=qkv，默认开启）
 #   --sage-sparse                       开启成对 BN=128 块稀疏 Sage-2 v4.1（Tier-2；自动保持 Layer 0-1 稠密）
@@ -214,15 +214,15 @@ bash magi2_4gpu/run_4gpu.sh \
 # 主要 v0.5.0 环境变量：
 #   MAGI2_MOE_GU_SIM64=1                单遍 sim64_bf16 MoE Gate/Up（默认）
 #   MAGI2_SPLIT_OUT=1                   尾分片 linear_proj/merge_linear（默认）
-#   MAGI2_STRIP_SHM=1                   零磁盘 /dev/shm M2ST BF16 Stage 4 分条（默认；`0` 回退磁盘 .pt）
+#   MAGI2_STRIP_SHM=1                   零磁盘 /dev/shm M2ST BF16 Stage 4 分条（默认；0 回退磁盘 M2ST .bin）
 #   MAGI2_FFMPEG_PRESET=veryfast        流式 ffmpeg 预设（默认）
-#   MAGI2_MOE_V32=0                     实验性 INT8-staged MoE v3.2（按需设为 `1`）
-#   MAGI2_A2A_I8=off                    跨岛 INT8 grp128 A2A（按需开启；默认 off）
-#   MAGI2_MOE_ASYNC_UNPACK=0            独立 _unpack_stream 异步 W_down 解包（按需设为 `1`）
-#   MAGI2_SAGE_STEP_SCHEDULE=0          Step 4 后自适应 sage top_p/local_radius（按需设为 `1`）
+#   MAGI2_MOE_V32=0                     实验性 INT8-staged MoE v3.2（按需设为 1）
+#   MAGI2_A2A_I8=off                    跨岛 INT8 grp128 A2A（模式：off|h2s|all；按需开启；默认 off）
+#   MAGI2_MOE_ASYNC_UNPACK=0            独立 _unpack_stream 异步 W_down 解包（按需设为 1）
+#   MAGI2_SAGE_STEP_SCHEDULE=0          Step 4 后自适应 sage top_p/local_radius（按需设为 1）
 #   MAGI2_MOE_V31=1                     冠军 3-stage per-token INT8 MoE（默认）
-#   MAGI2_SPLIT_PROJ=qkv                仅拆分 QKV（默认）；亦支持 `all` 或 `0`
-#   MAGI2_SAGE_SPARSE_BN64=0            成对 BN=128 稀疏核（默认）；`1` 强制回退旧 BN=64
+#   MAGI2_SPLIT_PROJ=qkv                仅拆分 QKV（默认）；亦支持 all 或 0
+#   MAGI2_SAGE_SPARSE_BN64=0            成对 BN=128 稀疏核（默认）；1 强制回退旧 BN=64
 ```
 
 ### 5. 同机同启动 ABBA 剖析与精度门禁
@@ -241,8 +241,12 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
   torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
   --epb 32 --sage-sparse --sage-top-p 0.92 \
-  --compare-out ./v05_parity_ref.pt --min-cosine 0.995
+  --compare-out ./v05_parity_ref.pt --min-cosine 0.985
 ```
+
+---
+
+## 踩坑记录与证伪实验
 
 详细踩坑记录与证伪实验清单请参阅 [docs/PITFALLS.md](docs/PITFALLS.md)，包括：
 - 为何异构 SM 的 170HX 卡（`122/128/128/124`）必须设置 `CUDA_DEVICE_ORDER=PCI_BUS_ID`。

@@ -330,6 +330,7 @@ class DistributedW4A8Magi2:
             self.moe_int8
             and self._use_sm80_cpp
             and sm80_ext.sm80_moe_async_unpack_enabled()
+            and (self._use_moe_v31 or self._use_moe_v32)
         )
         # v0.4 Track D3: zero-extra-VRAM split W_qkv ('qkv' default) / W_split ('all') startup-bubble hiding.
         self._split_proj_mode = (
@@ -591,8 +592,9 @@ class DistributedW4A8Magi2:
             if self._moe_w_i8_scratch is None or self._moe_w_i8_scratch.numel() < need_w:
                 self._moe_w_i8_scratch = torch.empty((need_w,), dtype=torch.int8, device=dev)
             if self._use_moe_async_unpack:
-                # Pre-allocate the async W_down unpack destination up front so VRAM is accounted
-                # for BEFORE _decide_cache_vram() runs at layer 2 (avoids late OOM / cache demotion).
+                # Pre-allocate the async W_down unpack destination on first MoE use so steady-state
+                # VRAM is stable; _decide_cache_vram() reserves the same bytes via wdn_reserve when
+                # this scratch is still None at the initial cache decision.
                 need_wdn_pre = epb * d_head * d_expert
                 if (
                     self._moe_wdn_i8_scratch is None
@@ -1032,6 +1034,7 @@ class DistributedW4A8Magi2:
             and gs == 16
             and rot == 256
             and q.is_cuda
+            and sr.element_size() == 1
         ):
             d_h = 0
             heads_012: list[int] = []
@@ -1059,9 +1062,9 @@ class DistributedW4A8Magi2:
                 idx_x3 = (t_h3 * d_h + offs_x).reshape(-1).contiguous()
                 assert int(idx_x012.numel()) + int(idx_x3.numel()) == int(q.shape[1]) * 2
                 q_012 = q.index_select(1, idx_q012).contiguous()
-                sr_012 = sr.view(torch.uint8).index_select(1, idx_sr012).view(sr.dtype).contiguous()
+                sr_012 = sr.contiguous().view(torch.uint8).index_select(1, idx_sr012).view(sr.dtype).contiguous()
                 q_3 = q.index_select(1, idx_q3).contiguous()
-                sr_3 = sr.view(torch.uint8).index_select(1, idx_sr3).view(sr.dtype).contiguous()
+                sr_3 = sr.contiguous().view(torch.uint8).index_select(1, idx_sr3).view(sr.dtype).contiguous()
                 # Immediately drop full-weight references so 0.00 MiB extra VRAM is held.
                 del q, sr
 
@@ -3230,13 +3233,18 @@ class DistributedW4A8Magi2:
         sage_reserve = 0 if self._sage_ws is not None else (
             int(0.8 * (1024 ** 3)) if nbytes >= 500 * (1024 ** 2) else int(0.4 * (1024 ** 3))
         )
+        wdn_reserve = (
+            (self.experts_per_batch * 512 * 2048)
+            if (self._use_moe_async_unpack and self._moe_wdn_i8_scratch is None)
+            else 0
+        )
         i8_buf = nbytes // 2
         # Full 4-buf INT8 VRAM (h2 + r0 + r1 + r2) vs tight 2-buf INT8 VRAM (h2 + r0 in VRAM, r1/r2 pinned CPU).
         # Reserve 3.2 GiB for full 4-buf so 720p (~5.2 GiB free at Step 0 before peak activations) cleanly uses
         # 2-buf VRAM + pinned CPU history spill without allocator retries, while 540p keeps all 4 buffers in VRAM.
-        i8_full_need = (2 if taylor_order == 0 else 4) * i8_buf + int(3.2 * (1024 ** 3)) + sage_reserve
-        i8_min_need = 2 * i8_buf + int(1.8 * (1024 ** 3)) + sage_reserve
-        bf16_need = 3 * nbytes + int(3.5 * (1024 ** 3)) + sage_reserve
+        i8_full_need = (2 if taylor_order == 0 else 4) * i8_buf + int(3.2 * (1024 ** 3)) + sage_reserve + wdn_reserve
+        i8_min_need = 2 * i8_buf + int(1.8 * (1024 ** 3)) + sage_reserve + wdn_reserve
+        bf16_need = 3 * nbytes + int(3.5 * (1024 ** 3)) + sage_reserve + wdn_reserve
         i8_tier = 2 if (i8_cap and avail >= i8_full_need) else (1 if (i8_cap and avail >= i8_min_need) else 0)
         ok = torch.tensor(
             [

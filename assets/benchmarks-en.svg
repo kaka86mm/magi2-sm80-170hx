@@ -45,7 +45,7 @@
       <rect x="0" y="211" width="147.8" height="7" rx="2" fill="#10b981"/>
 
       <!-- v0.5.0 Tier-2 -->
-      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-2 (--sage-sparse 0.92, Off / Taylor)</text>
+      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-2 (--sage-sparse, top_p=0.92, Off / Taylor)</text>
       <text x="516" y="243" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">62.4 s (2.27×) / 53.0 s (2.67×)</text>
       <rect x="0" y="249" width="132.1" height="6" rx="2" fill="#f59e0b" opacity="0.75"/>
       <rect x="0" y="258" width="112.2" height="7" rx="2" fill="#fbbf24"/>
@@ -55,10 +55,10 @@
         <rect x="0" y="0" width="516" height="132" rx="6" fill="#0f172a" stroke="#334155"/>
         <text x="12" y="21" fill="#34d399" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-1 Default (1-Pass sim64_bf16 + Split-Out A2A):</text>
         <text x="12" y="37" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 69.8 s (2.03×) · SSIM 0.934 · 720p 179.6 s (1.87×) · SSIM 0.962</text>
-        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2 (--sage-sparse 0.92, Off / Taylor + StepSched):</text>
+        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2 (--sage-sparse, top_p=0.92, Off / Taylor + StepSched):</text>
         <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 62.4 s (2.27×) / 53.0 s (2.67×) · 720p 116.9 s (2.87×) / 114.3 s (2.93×)</text>
         <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">Gate: 94/94 SM80 Kernels (0B spill) · 73 C ABI · 39/39 Tier-1 · 40L cos 0.9989</text>
-        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">All metrics vs Flash H8 (seed=42); Stage 4 VAE + AudioVAE + MP4 included</text>
+        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">Fidelity vs Flash H8 (seed=42); bars = 16-step denoise only (Stage 4 VAE separate)</text>
       </g>
     </g>
   </g>
@@ -92,7 +92,7 @@
 
       <!-- v0.4.0 dual -->
       <text x="0" y="159" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.4.0 (T1 / T2+Taylor)</text>
-      <text x="516" y="159" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">181.0 s / 120.8 s</text>
+      <text x="516" y="159" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">181.0 s / 120.8 s</text>
       <rect x="0" y="165" width="162.1" height="6" rx="2" fill="#0284c7" opacity="0.60"/>
       <rect x="0" y="174" width="108.2" height="6" rx="2" fill="#38bdf8" opacity="0.95"/>
 
@@ -116,7 +116,7 @@
         <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2 (Taylor / +StepSched, 4-Chunk Sage-2 v4.1):</text>
         <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">720p 116.9 s (2.87×, SSIM 0.932) / 114.3 s (2.93×) · 540p 62.4 s / 53.0 s</text>
         <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">Stage 4: /dev/shm M2ST BF16 4-GPU Strip VAE ∥ AudioVAE + ffmpeg (5.6–8.4 s)</text>
-        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">MoE GU + Step 2 ABBA: 4.11 s / 3.66 s · sim64_bf16 -132 ms · Split-Out -213 ms</text>
+        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">MoE GU + Step 2 ABBA: 4.11 s / 3.66 s · moe_gu -132 ms · Combined -213 ms</text>
       </g>
     </g>
   </g>
@@ -148,8 +148,8 @@
 
     <!-- Stage 4 Decode -->
     <text x="672" y="22" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">Stage 4 VAE + AudioVAE + MP4 (4-GPU Strip)</text>
-    <text x="672" y="50" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">540p: 8.5 → 5.6 s (-35%) · 720p: 32 → 11.0 → 8.0 s (4.0×)</text>
-    <text x="672" y="72" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">/dev/shm M2ST BF16 4-GPU Strip VAE ∥ AudioVAE</text>
+    <text x="672" y="50" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">540p: 8.5 → 5.6 s (-34%) · 720p: 32 → 11.0 → 8.0 s (4.0×)</text>
+    <text x="672" y="72" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">720p auto 4-GPU /dev/shm M2ST; 540p BF16 VAE ∥ AudioVAE</text>
     <text x="672" y="90" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">+ Streaming ffmpeg veryfast (5.6–8.4 s)</text>
   </g>
 </svg>

@@ -34,7 +34,8 @@ def sm80_a2a_enabled() -> bool:
 def _env_flag(name: str, default: str) -> bool:
     if not sm80_cpp_enabled():
         return False
-    val = os.environ.get(name, default).strip().lower()
+    raw = os.environ.get(name)
+    val = (raw if (raw is not None and raw.strip() != "") else default).strip().lower()
     return val not in ("0", "false", "no", "off")
 
 
@@ -209,7 +210,7 @@ def sm80_moe_gu_sim64_enabled() -> bool:
 
 
 def sm80_moe_async_unpack_enabled() -> bool:
-    """Runtime switch: v0.5 overlap W_down unpack on _copy_stream with W_gu compute (default OFF)."""
+    """Runtime switch: v0.5 overlap W_down unpack on dedicated _unpack_stream with W_gu compute (default OFF)."""
     return _env_flag("MAGI2_MOE_ASYNC_UNPACK", "0")
 
 

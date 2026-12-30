@@ -107,26 +107,33 @@ def _save_mp4(frames_u8: np.ndarray, audio_f32: np.ndarray, fps: float, sample_r
             "-c:a", "aac", "-b:a", "192k", "-shortest",
             str(tmp_mp4),
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        stdin = proc.stdin
-        assert stdin is not None
-        try:
-            for frame in frames_u8:
-                if not frame.flags.c_contiguous:
-                    frame = np.ascontiguousarray(frame)
-                stdin.write(memoryview(frame).cast("B"))
-        except BaseException:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+            stdin = proc.stdin
+            assert stdin is not None
+            pipe_broken = False
+            try:
+                for frame in frames_u8:
+                    if not frame.flags.c_contiguous:
+                        frame = np.ascontiguousarray(frame)
+                    stdin.write(memoryview(frame).cast("B"))
+            except BrokenPipeError:
+                pipe_broken = True
+            except BaseException:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+                proc.terminate()
+                raise
             try:
                 stdin.close()
-            except OSError:
-                pass
-            proc.wait()
-            raise
-        else:
-            stdin.close()
-        rc = proc.wait()
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, cmd)
+            except BrokenPipeError:
+                pipe_broken = True
+            rc = proc.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
+            if pipe_broken:
+                raise BrokenPipeError("ffmpeg closed stdin unexpectedly before all frames were written")
         os.replace(tmp_mp4, out_path)
     except BaseException:
         tmp_mp4.unlink(missing_ok=True)
@@ -393,6 +400,13 @@ def _read_strip_bin(strip_path: Path) -> tuple[int, int, torch.Tensor, torch.Ten
             )
         if tw <= 0:
             raise RuntimeError(f"Invalid strip width in {strip_path}: tw={tw}")
+        expected_bytes = _STRIP_HEADER_BYTES + th * 4 + C * F_out * th * tw * 2
+        actual_bytes = os.fstat(f.fileno()).st_size
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"Strip size mismatch in {strip_path}: file has {actual_bytes} bytes, "
+                f"expected {expected_bytes} (C={C}, F_out={F_out}, th={th}, tw={tw})"
+            )
         wy_np = np.fromfile(f, dtype=np.float32, count=th)
         dec_u16_np = np.fromfile(f, dtype=np.uint16, count=C * F_out * th * tw)
         extra = f.read(1)
@@ -510,7 +524,11 @@ def _blend_and_save_single_clip(
             C = int(meta[0][2])
             F_out = int(meta[0][3])
             tw = int(meta[0][5])
-            W_lat = tw // 16
+            if not (H_lat > 0 and C == 3 and F_out > 0 and tw > 0):
+                raise RuntimeError(
+                    f"Invalid strip metadata in {ipc_dir}: H_lat={H_lat}, C={C}, "
+                    f"F_out={F_out}, tw={tw}"
+                )
             H_out, W_out = H_lat * 16, tw
             acc = torch.zeros((C, F_out, H_out, W_out), dtype=torch.float32)
             wsum = torch.zeros((1, 1, H_out, W_out), dtype=torch.float32)
@@ -1041,7 +1059,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
-        help="Overlap W_down unpack on copy stream during W_gate_up on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+        help="Overlap W_down unpack on dedicated unpack stream during W_gate_up on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
     )
     ap.add_argument(
         "--sage-step-schedule", action="store_true",
@@ -1200,9 +1218,13 @@ def main() -> int:
         )
         and sage_sparse_eff
     )
-    if args.sage_step_schedule and not args.sage_sparse and parallel.is_main():
+    step_sched_req = args.sage_step_schedule or _v03_flag(
+        "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))
+    )
+    if step_sched_req and (not sage_step_sched_eff or args.attention_backend != "Sage H8") and parallel.is_main():
         print(
-            "[magi2-4gpu] WARNING: --sage-step-schedule requires --sage-sparse; step-adaptive sparsity disabled",
+            "[magi2-4gpu] WARNING: --sage-step-schedule requires --attention-backend 'Sage H8', Sage v4, "
+            "and --sage-sparse (or MAGI2_SAGE_SPARSE=1); step-adaptive sparsity disabled",
             flush=True,
         )
     if args.experts_per_batch <= 0:

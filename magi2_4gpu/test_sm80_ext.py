@@ -2016,7 +2016,7 @@ def main():
     i8_u8_36a, sc_i8_36a = sm80_ext.bf16_to_i8_grp128_cpp(x_i8q_36a)
     assert i8_u8_36a.dtype == torch.int8 and sc_i8_36a.dtype == torch.float16
     out_i8_36a = sm80_ext.i8_to_bf16_grp128_cpp(i8_u8_36a, sc_i8_36a)
-    q_dec_i8 = out_i8_36a
+    q_dec_i8 = out_i8_36a.reshape(rows_36a, cols_36a)
     assert q_dec_i8[0:8].abs().max().item() == 0.0, "[36a] zero input rows must stay exact 0.0"
     assert torch.isfinite(out_i8_36a.float()).all(), "[36a] INT8 pack/unpack produced NaN/Inf"
     fp8_u8_36a, sc_fp8_36a = sm80_ext.bf16_to_fp8_grp128_cpp(x_i8q_36a)
@@ -2490,11 +2490,14 @@ def main():
     D_in_39b, D_exp_39b, D_out_39b = 512, 2048, 512
     cb_39b = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
     e_ids_39b = torch.arange(E_39b, dtype=torch.int32, device=dev)
+    e_ids_alt_39b = torch.roll(e_ids_39b, shifts=1).contiguous()
     gu_q_39b = torch.randint(0, 256, (E_39b, 2 * D_exp_39b, D_in_39b // 2), dtype=torch.uint8, device=dev)
     gu_sr_39b = torch.randn((E_39b, 2 * D_exp_39b, D_in_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
     gu_sc_39b = torch.randn((E_39b, 2 * D_exp_39b), dtype=torch.float32, device=dev) * 0.02
     dn_q_39b = torch.randint(0, 256, (E_39b, D_out_39b, D_exp_39b // 2), dtype=torch.uint8, device=dev)
     dn_sr_39b = torch.randn((E_39b, D_out_39b, D_exp_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_q_alt_39b = torch.randint(0, 256, (E_39b, D_out_39b, D_exp_39b // 2), dtype=torch.uint8, device=dev)
+    dn_sr_alt_39b = torch.randn((E_39b, D_out_39b, D_exp_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
     dn_sc_39b = torch.randn((E_39b, D_out_39b), dtype=torch.float32, device=dev) * 0.02
     counts_39b = [int(12 + (e * 7) % 9) for e in range(E_39b)]
     counts_39b[-1] += M_39b - sum(counts_39b)
@@ -2510,8 +2513,8 @@ def main():
     w_gu_buf_39b = torch.empty((E_39b, 2 * D_exp_39b, D_in_39b), dtype=torch.int8, device=dev)
     w_dn_buf_39b = torch.empty((E_39b, D_out_39b, D_exp_39b), dtype=torch.int8, device=dev)
     out_sync_39b = torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev)
-    out_async_39b = torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev)
-    # Synchronous reference (no unpack-stream overlap)
+    out_sync_alt_39b = torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev)
+    # Synchronous references (no unpack-stream overlap), one per alternating weight set
     w_gu_sync_39b = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_39b, gu_sr_39b, cb_39b, e_ids_39b, out_buf=w_gu_buf_39b)
     w_dn_sync_39b = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_39b, dn_sr_39b, cb_39b, e_ids_39b, out_buf=w_dn_buf_39b)
     hi8_sync_39b, hsc_sync_39b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
@@ -2523,50 +2526,77 @@ def main():
         hi8_sync_39b, hsc_sync_39b, w_dn_sync_39b, dn_sc_39b, e_ids_39b, tab_39b,
         out_buf=out_sync_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
     )
-    w_dn_sync_ref_39b = w_dn_sync_39b.clone()
-    hi8_sync_ref_39b = hi8_sync_39b.clone()
+    w_gu_sync_alt_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
+        gu_q_39b, gu_sr_39b, cb_39b, e_ids_alt_39b, out_buf=w_gu_buf_39b
+    )
+    w_dn_sync_alt_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
+        dn_q_alt_39b, dn_sr_alt_39b, cb_39b, e_ids_alt_39b, out_buf=w_dn_buf_39b
+    )
+    hi8_sync_alt_39b, hsc_sync_alt_39b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+        head_x_i8_39b, head_x_sc_39b, w_gu_sync_alt_39b, gu_sc_39b, e_ids_alt_39b, tab_39b,
+        tok_idx=sorted_toks_39b, tmp_h_bf16=tmp_h_bf16_39b,
+        out_h_i8=h_i8_39b, out_h_scales=h_sc_39b, max_rows=M_39b, mode=2,
+    )
+    sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+        hi8_sync_alt_39b, hsc_sync_alt_39b, w_dn_sync_alt_39b, dn_sc_39b, e_ids_alt_39b, tab_39b,
+        out_buf=out_sync_alt_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
+    )
     main_s_39b = torch.cuda.current_stream(dev)
     unpack_s_39b = torch.cuda.Stream(device=dev)
-    ev_start_39b = torch.cuda.Event(enable_timing=False)
-    ev_done_39b = torch.cuda.Event(enable_timing=False)
-    max_diff_39b = 0.0
+    ev_start_list_39b = [torch.cuda.Event(enable_timing=False) for _ in range(16)]
+    ev_done_list_39b = [torch.cuda.Event(enable_timing=False) for _ in range(16)]
+    out_async_list_39b = [
+        torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev) for _ in range(16)
+    ]
+    # True back-to-back unsynchronized stress: alternate two distinct weight sets every
+    # iteration with NO device sync inside the loop, writing to 16 distinct output buffers.
     for it_39b in range(16):
-        out_async_39b.zero_()
+        use_alt_39b = (it_39b % 2) == 1
+        dn_q_cur_39b = dn_q_alt_39b if use_alt_39b else dn_q_39b
+        dn_sr_cur_39b = dn_sr_alt_39b if use_alt_39b else dn_sr_39b
+        e_ids_cur_39b = e_ids_alt_39b if use_alt_39b else e_ids_39b
+        ev_start_39b = ev_start_list_39b[it_39b]
+        ev_done_39b = ev_done_list_39b[it_39b]
         w_gu_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
-            gu_q_39b, gu_sr_39b, cb_39b, e_ids_39b, out_buf=w_gu_buf_39b
+            gu_q_39b, gu_sr_39b, cb_39b, e_ids_cur_39b, out_buf=w_gu_buf_39b
         )
         ev_start_39b.record(main_s_39b)
         unpack_s_39b.wait_event(ev_start_39b)
-        e_ids_39b.record_stream(unpack_s_39b)
+        e_ids_cur_39b.record_stream(unpack_s_39b)
         w_dn_buf_39b.record_stream(unpack_s_39b)
         with torch.cuda.stream(unpack_s_39b):
             w_dn_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
-                dn_q_39b, dn_sr_39b, cb_39b, e_ids_39b, out_buf=w_dn_buf_39b
+                dn_q_cur_39b, dn_sr_cur_39b, cb_39b, e_ids_cur_39b, out_buf=w_dn_buf_39b
             )
             ev_done_39b.record(unpack_s_39b)
         hi8_39b, hsc_39b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-            head_x_i8_39b, head_x_sc_39b, w_gu_39b, gu_sc_39b, e_ids_39b, tab_39b,
+            head_x_i8_39b, head_x_sc_39b, w_gu_39b, gu_sc_39b, e_ids_cur_39b, tab_39b,
             tok_idx=sorted_toks_39b, tmp_h_bf16=tmp_h_bf16_39b,
             out_h_i8=h_i8_39b, out_h_scales=h_sc_39b, max_rows=M_39b, mode=2,
         )
         main_s_39b.wait_event(ev_done_39b)
         sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
-            hi8_39b, hsc_39b, w_dn_39b, dn_sc_39b, e_ids_39b, tab_39b,
-            out_buf=out_async_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
+            hi8_39b, hsc_39b, w_dn_39b, dn_sc_39b, e_ids_cur_39b, tab_39b,
+            out_buf=out_async_list_39b[it_39b], tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
         )
-        torch.cuda.synchronize(dev)
+    torch.cuda.synchronize(dev)
+    max_diff_39b = 0.0
+    min_cos_39b = 1.0
+    for it_39b in range(16):
+        out_async_39b = out_async_list_39b[it_39b]
+        ref_39b = out_sync_alt_39b if (it_39b % 2) == 1 else out_sync_39b
         assert torch.isfinite(out_async_39b).all(), f"[39b] iter={it_39b} async output non-finite"
-        assert torch.equal(w_dn_39b, w_dn_sync_ref_39b), f"[39b] iter={it_39b} w_dn_39b race vs sync"
-        assert torch.equal(hi8_39b, hi8_sync_ref_39b), f"[39b] iter={it_39b} hi8_39b race vs sync"
-        d_39b = (out_async_39b - out_sync_39b).abs().max().item()
+        d_39b = (out_async_39b - ref_39b).abs().max().item()
         max_diff_39b = max(max_diff_39b, d_39b)
-        cos_39b = F.cosine_similarity(out_async_39b.flatten(), out_sync_39b.flatten(), dim=0).item()
+        cos_39b = F.cosine_similarity(out_async_39b.flatten(), ref_39b.flatten(), dim=0).item()
+        min_cos_39b = min(min_cos_39b, cos_39b)
         assert d_39b <= 1e-4 and cos_39b >= 0.999999, (
             f"[39b] iter={it_39b} 2-stream async W_down unpack diverged: max_diff={d_39b} cos={cos_39b}"
         )
     print(
         f"[39b] dedicated unpack stream + mode=2 sim64_bf16 async W_down: "
-        f"16/16 iters bit-exact w_dn/hi8, atomicAdd max_diff={max_diff_39b:.2e}",
+        f"16/16 back-to-back alternating-weight outputs matched sync refs, "
+        f"max_diff={max_diff_39b:.2e}, min_cos={min_cos_39b:.7f}",
         flush=True,
     )
 
