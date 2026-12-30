@@ -769,8 +769,8 @@ def main() -> int:
     ap.add_argument("--save-enhanced-prompt", action="store_true", help="Save enhanced Markdown prompt alongside output mp4")
     # v0.3 feature flags (synchronized to env BEFORE DiT load)
     ap.add_argument("--sage-sparse", action="store_true", help="Enable native block-sparse Sage-2 v4 (sets MAGI2_SAGE_SPARSE=1)")
-    ap.add_argument("--sage-top-p", type=float, default=0.92, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
-    ap.add_argument("--sage-local-radius", type=int, default=16, help="Block-sparse local block radius (sets MAGI2_SAGE_LOCAL_RADIUS)")
+    ap.add_argument("--sage-top-p", type=float, default=None, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
+    ap.add_argument("--sage-local-radius", type=int, default=None, help="Block-sparse local block radius (sets MAGI2_SAGE_LOCAL_RADIUS)")
     ap.add_argument("--no-sage-v4", action="store_true", help="Disable 2-CTA Sage-2 v4 (sets MAGI2_SAGE_V4=0)")
     ap.add_argument("--no-moe-v2", action="store_true", help="Disable single-pass fused MoE INT8 v2 (sets MAGI2_MOE_V2=0)")
     ap.add_argument("--no-attn-4chunk", action="store_true", help="Disable 4-chunk attention pipeline (sets MAGI2_ATTN_4CHUNK=0)")
@@ -792,8 +792,10 @@ def main() -> int:
     # v0.3 env synchronization BEFORE DiT load
     if args.sage_sparse:
         os.environ["MAGI2_SAGE_SPARSE"] = "1"
-    os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
-    os.environ["MAGI2_SAGE_LOCAL_RADIUS"] = str(args.sage_local_radius)
+    if args.sage_top_p is not None:
+        os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
+    if args.sage_local_radius is not None:
+        os.environ["MAGI2_SAGE_LOCAL_RADIUS"] = str(args.sage_local_radius)
     if args.no_sage_v4:
         os.environ["MAGI2_SAGE_V4"] = "0"
     if args.no_moe_v2:
@@ -942,6 +944,9 @@ def main() -> int:
 
     if args.resident_moe_layers == "auto":
         res_layers = _auto_resident_layers(max_valid, moe_int8=moe_int8_eff, cache_mode=args.cache_mode)
+        if serve_mode:
+            # Reserve ~10.5 GiB on Rank 0 so Qwen3-14B W4A8 + tiled TurboVAED never OOM alongside resident DiT.
+            res_layers = min(res_layers, 30)
     else:
         res_layers = max(0, min(36, int(args.resident_moe_layers)))
 
@@ -1135,7 +1140,7 @@ def main() -> int:
                             )
                         except Exception as exc:
                             blend_err = f"{type(exc).__name__}: {exc}"
-                    parallel.barrier()
+                    blend_err = parallel.broadcast_object(blend_err)
                     if blend_err is not None:
                         raise RuntimeError(f"blend failed: {blend_err}")
                 else:
@@ -1171,7 +1176,7 @@ def main() -> int:
                             )
                         except Exception as exc:
                             dec_err = f"{type(exc).__name__}: {exc}"
-                    parallel.barrier()
+                    dec_err = parallel.broadcast_object(dec_err)
                     if dec_err is not None:
                         raise RuntimeError(f"decode failed: {dec_err}")
                 job_ok = True

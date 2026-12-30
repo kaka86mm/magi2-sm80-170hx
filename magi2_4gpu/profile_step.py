@@ -48,7 +48,7 @@ def main() -> int:
     )
     # v0.3 feature flags (synchronized to env BEFORE loading DiT)
     ap.add_argument("--sage-sparse", action="store_true", help="Enable native block-sparse Sage-2 v4 (sets MAGI2_SAGE_SPARSE=1)")
-    ap.add_argument("--sage-top-p", type=float, default=0.92, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
+    ap.add_argument("--sage-top-p", type=float, default=None, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
     ap.add_argument("--no-sage-v4", action="store_true", help="Disable 2-CTA Sage-2 v4 (sets MAGI2_SAGE_V4=0)")
     ap.add_argument("--no-moe-v2", action="store_true", help="Disable single-pass fused MoE INT8 v2 (sets MAGI2_MOE_V2=0)")
     ap.add_argument("--no-attn-4chunk", action="store_true", help="Disable 4-chunk attention pipeline (sets MAGI2_ATTN_4CHUNK=0)")
@@ -64,7 +64,8 @@ def main() -> int:
     # v0.3 env synchronization BEFORE DiT load
     if args.sage_sparse:
         os.environ["MAGI2_SAGE_SPARSE"] = "1"
-    os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
+    if args.sage_top_p is not None:
+        os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
     if args.no_sage_v4:
         os.environ["MAGI2_SAGE_V4"] = "0"
     if args.no_moe_v2:

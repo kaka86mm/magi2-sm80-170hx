@@ -898,10 +898,10 @@ def main():
             out_pack_23 = torch.zeros((valid_23, 8, 128), dtype=torch.bfloat16, device=dev)
             ws_pack_23 = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
             sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-                recv6_23, sinks_23, out_pack_23, ws_pack_23, valid_23, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
+                recv6_23, sinks_23[:4].contiguous(), out_pack_23, ws_pack_23, valid_23, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
             )
             sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-                recv4_23, sinks_23, out_pack_23, ws_pack_23, valid_23, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
+                recv4_23, sinks_23[4:8].contiguous(), out_pack_23, ws_pack_23, valid_23, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
             )
             cos_pack_23 = F.cosine_similarity(out_pack_23.float().flatten(), ref_23.flatten(), dim=0).item()
             print(f"[23b] sage_v4 packed 4-chunk reuse valid={valid_23}: cosine={cos_pack_23:.6f}", flush=True)
@@ -925,10 +925,10 @@ def main():
     out_4c_23b = torch.zeros((valid_23b, 8, 128), dtype=torch.bfloat16, device=dev)
     ws_4c_23b = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23b, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
     sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-        recv6_23b, sinks_23b, out_4c_23b, ws_4c_23b, valid_23b, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
+        recv6_23b, sinks_23b[:4].contiguous(), out_4c_23b, ws_4c_23b, valid_23b, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
     )
     sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-        recv4_23b, sinks_23b, out_4c_23b, ws_4c_23b, valid_23b, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
+        recv4_23b, sinks_23b[4:8].contiguous(), out_4c_23b, ws_4c_23b, valid_23b, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
     )
     recv_all_23b = torch.cat([q_23b.transpose(0, 1), k_23b.transpose(0, 1), v_23b.transpose(0, 1)], dim=1).contiguous()
     out_8h_23b = torch.empty((valid_23b, 8, 128), dtype=torch.bfloat16, device=dev)
