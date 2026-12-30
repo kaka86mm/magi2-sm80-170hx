@@ -95,3 +95,22 @@ Every item below was hit and measured live on 4× NVIDIA CMP 170HX 80GB (`Dual-N
 ## 20. Adding a Single CTA-Uniform Early Return in a `128/128`-Reg Kernel Triggered `32/80 B` Spill
 - **Symptom**: Adding `if (m0 >= row_end) return;` in `k_sm80_moe_gate_up_swiglu_i8_v31` (already packed at `128` regs for `2 CTAs/SM`) changed ptxas register allocation and caused `32 B` spill stores / `80 B` spill loads.
 - **Fix**: `build_sm80_ext.sh`'s hard zero-spill gate caught it in 9 seconds; reverting that redundant check restored **`81/81` 0-spill**.
+
+## 21. Gaussian Microbenchmarks Invert on Heavy-Tailed DiT Activations — & Always Check Audio Waveform Phase on A2A Quantization
+- **Symptom**: Microbench `[36a]` on `randn()` showed `INT8 grp128` had `2.53×` lower L2 error than `FP8 E4M3`, yet on real 4-GPU MAGI-2 DiT H2S activations (`8E`) linear `INT8 grp128` collapsed `v_video` cosine to **`0.9936 (< 0.995)`** because single-channel outliers crush the other 127 channels, whereas logarithmic `FP8 E4M3` held `0.9989`.
+- **Even Worse**: Once `Split-Out + sim64_bf16` hid H2S DMA, `MAGI2_A2A_FP8=h2s` saved only **`16 ms/step`** on Tier-2 while collapsing 44.1 kHz audio waveform phase correlation (`lag0_cos 0.9255 → 0.1580`)!
+- **Lesson**: Keep exact BF16 A2A default on both Tier-1 and Tier-2, and always gate audio `lag0_cos` alongside video SSIM.
+
+## 22. GA100 XU-Pipe Stall in INT8-Staged MoE v3.2 vs 1-Pass `sim64_bf16` + 2D `G=8` Swizzle + Stride-72 Bank-Conflict Fix (`-132 ms/step`)
+- **Symptom**: Adding per-64/128-col INT8 quantization into the `MoE v3.2` epilogue saturated GA100's 4-wide XU/SFU pipe (`+137 ms`), swamping the `~65 ms` HBM saving (`4,412–4,427 ms` vs `4,328 ms`).
+- **Fix**: Stripping the INT8 epilogue (`mode=2 sim64_bf16`), keeping 1-pass `BM=128×BN=64+64` (`48 KiB` SMEM, FP32 Gate without `sGate` BF16 truncation), adding 2D `G=8` L2-swizzle, and padding `sOut` row stride `64 → 72` `uint16_t` (eliminating an 8-way `STS.32` SMEM bank conflict that alone was worth **`-43.7 ms/step`**!) dropped `moe_gu` from **`949.5 → 817.1 ms` (`-132.4 ms/step`)** and Step 2 wall to **`4,114.8 ms` (`-213.3 ms/step`)**.
+
+## 23. Zero-Copy `/dev/shm` M2ST Strip IPC, Background AudioVAE Thread Context & Streaming FFmpeg (`-25% to -35%` Stage 4)
+- **Pitfall (a) — Thread Context**: `ThreadPoolExecutor` worker threads do NOT inherit PyTorch `no_grad` or CUDA current device. Calling `set_device` + `with torch.no_grad():` is mandatory, and `gc.collect()` inside the background thread stalls CPU blending via the GIL.
+- **Pitfall (b) — Hidden Copies**: `.tobytes()` duplicated `~1.8 GiB` RAM across 4 strips and `~700 MiB` in `_save_mp4`; zero-copy `.tofile(f)` + streaming `ffmpeg` stdin fixed both.
+- **Pitfall (c) — `/dev/shm` Sizing**: A hardcoded `1 GiB` `/dev/shm` check risks `ENOSPC` at 720p 10s; compute `1.25× est_bytes + 256 MiB` dynamically.
+- **Pitfall (d) — Teardown Races**: Wrap the entire decode + barrier + gather + blend in `try/finally` with `is_main_rank` captured pre-teardown, and validate the `M2ST` 28-byte header so leak-proof cleanup (`SHM_CLEAN`) is guaranteed across all runs.
+
+## 24. Dedicated `_unpack_stream` Required for Async `W_down` Unpack (Never Share `_copy_stream` with Inter-Layer H2D Prefetch)
+- **Symptom**: In `--serve-queue` (`30/36` resident) or 720p 25fps offloaded runs, `_acquire_moe_gpu_pack` queues `1.705 GiB` H2D prefetch for `layer+1` onto `_copy_stream`. Sharing `_copy_stream` for `MAGI2_MOE_ASYNC_UNPACK=1` serialized Head 0 Batch 0 behind the entire next-layer PCIe transfer.
+- **Fix**: Use a dedicated `_unpack_stream` + upfront scratch allocation before `_decide_cache_vram()` + `record_stream` + `try/finally: main_s.wait_event()`; `[39b]` verified 16/16 iters bit-exact.

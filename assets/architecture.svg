@@ -42,25 +42,27 @@
     <text x="212" y="68" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">⇄ Dual-Socket QPI Full-Duplex DMA (9.53 GB/s/GPU) ⇄</text>
     <text x="212" y="88" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">4-Slot Ev-Gated Pipeline · 1.41–1.43× vs NCCL (torch.equal)</text>
 
-    <!-- MoE Layer Pipeline -->
-    <text x="24" y="130" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8" font-weight="700">PER-LAYER STREAM TIMELINE (SPLIT-QKV 4-CHUNK ATTN + FUSED MoE v3.1)</text>
-    <rect x="24" y="142" width="124" height="34" rx="5" fill="#0ea5e9"/>
-    <text x="86" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10" font-weight="700">4-Ch Sage v4.1</text>
-    <rect x="152" y="142" width="82" height="34" rx="5" fill="#f59e0b"/>
-    <text x="193" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE s2h</text>
-    <rect x="238" y="142" width="112" height="34" rx="5" fill="#6366f1"/>
-    <text x="294" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE v3.1 Fused</text>
-    <rect x="354" y="142" width="46" height="34" rx="5" fill="#f59e0b"/>
-    <text x="377" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">h2s</text>
+    <!-- Version pill -->
+    <rect x="24" y="116" width="376" height="22" rx="6" fill="#0f172a" stroke="#10b981"/>
+    <text x="212" y="131" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">v0.5.0 · 94/94 0-Spill Kernels · 73 C ABI</text>
 
-    <!-- Aux stream -->
-    <rect x="24" y="184" width="376" height="28" rx="5" fill="#a78bfa"/>
-    <text x="212" y="202" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10" font-weight="700">_aux_stream: linear_g (7.5ms) &amp; Shared+Mod FFN (~0ms)</text>
+    <!-- Attention callout -->
+    <rect x="24" y="144" width="376" height="44" rx="6" fill="#0f172a" stroke="#38bdf8"/>
+    <text x="34" y="158" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="8" font-weight="700">ATTENTION</text>
+    <text x="34" y="172" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="7.8">4-Chunk Sage-2 v4.1 Paired BN=128 + Split-QKV</text>
+    <text x="34" y="184" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="7.8">Split-Out linear_proj (a2a_wait 582→408 ms)</text>
 
-    <!-- Zero-spill box -->
-    <rect x="24" y="226" width="376" height="56" rx="8" fill="#0f172a" stroke="#10b981"/>
-    <text x="212" y="248" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">81/81 SM80 CUDA C++ Kernels · 67 C ABI · 0 B Stack / 0 B Spill</text>
-    <text x="212" y="267" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="9.5" textLength="352" lengthAdjust="spacingAndGlyphs">MoE v3.1 Gather/Scatter · Paired BN=128 Sparse · Split-QKV · Strip VAE</text>
+    <!-- MoE callout -->
+    <rect x="24" y="194" width="376" height="44" rx="6" fill="#0f172a" stroke="#f59e0b"/>
+    <text x="34" y="208" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="8" font-weight="700">MoE</text>
+    <text x="34" y="222" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="7.8">1-Pass sim64_bf16 (48 KiB SMEM, 2D G=8 L2, stride-72 sOut)</text>
+    <text x="34" y="234" fill="#fcd34d" font-family="ui-monospace,monospace" font-size="7.8">+ Split-Out merge_linear (-177 ms/step)</text>
+
+    <!-- Stage 4 callout -->
+    <rect x="24" y="244" width="376" height="44" rx="6" fill="#0f172a" stroke="#a78bfa"/>
+    <text x="34" y="258" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="8" font-weight="700">STAGE 4</text>
+    <text x="34" y="272" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="7.8">/dev/shm M2ST BF16 4-GPU Strip VAE ∥ AudioVAE</text>
+    <text x="34" y="284" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="7.8">+ Streaming ffmpeg veryfast (5.6–8.4 s)</text>
   </g>
 
   <!-- Island 1 -->
