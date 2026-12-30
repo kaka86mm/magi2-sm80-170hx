@@ -1292,10 +1292,11 @@ def main() -> int:
             strip_err = f"{type(exc).__name__}: {exc}"
             print(f"[magi2-4gpu] Rank {parallel.rank()} strip decode failed: {strip_err}", flush=True)
         parallel.barrier()
-        # Tear down NCCL after all strip writes are on disk
+        # Tear down NCCL after all strip writes are on disk (capture rank BEFORE destroy_process_group!)
+        is_main_rank = parallel.is_main()
         if dist.is_initialized():
             dist.destroy_process_group()
-        if parallel.is_main():
+        if is_main_rank:
             try:
                 if strip_err is not None:
                     raise RuntimeError(f"Rank 0 strip decode failed: {strip_err}")
@@ -1314,6 +1315,7 @@ def main() -> int:
         return 0
 
     # Tear down NCCL BEFORE uneven Stage 4 decode; torchrun cleanly joins all worker exits.
+    my_rank = parallel.rank()
     if dist.is_initialized():
         dist.destroy_process_group()
 
@@ -1354,7 +1356,7 @@ def main() -> int:
             torch.cuda.empty_cache()
 
         print(
-            f"[magi2-4gpu] Rank {parallel.rank()} finished {len(decode_items)} clip(s) | "
+            f"[magi2-4gpu] Rank {my_rank} finished {len(decode_items)} clip(s) | "
             f"decode={time.time() - t_dec:.1f}s | wall_total={time.time() - t_total:.1f}s",
             flush=True,
         )

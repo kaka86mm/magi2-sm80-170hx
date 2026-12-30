@@ -394,6 +394,7 @@ class DistributedW4A8Magi2:
         self._vram_cache_decision: Optional[bool] = None
         # v0.3 Track C4b INT8 VRAM cache + TaylorSeer residual history
         self._use_i8_vram_cache: bool = False
+        self._i8_vram_hist_cap: int = 3
         self._h2_i8_buf: Optional[Tensor] = None
         self._h2_sc_buf: Optional[Tensor] = None
         self._r_i8_buf: Optional[Tensor] = None
@@ -650,6 +651,7 @@ class DistributedW4A8Magi2:
         self._pin_h2_idx = 0
         self._vram_cache_decision = None
         self._use_i8_vram_cache = False
+        self._i8_vram_hist_cap = 3
         self._h2_i8_buf = None
         self._h2_sc_buf = None
         self._r_i8_buf = None
@@ -1387,7 +1389,13 @@ class DistributedW4A8Magi2:
                 g = self._linear_g_2part(attn, x_n, ctx.sizes)
 
             use_sage_v4 = (mode == "Sage H8") and sm80_ext.sm80_sage_v4_enabled()
-            sparse_on = use_sage_v4 and sm80_ext.sm80_sage_sparse_enabled()
+            # Keep leading dense input layers (layer_idx < _moe_first, i.e., layers 0 & 1) dense:
+            # protects global layout/audio alignment and eliminates block-mask jitter in First-Block Cache h2.
+            sparse_on = (
+                use_sage_v4
+                and sm80_ext.sm80_sage_sparse_enabled()
+                and (self._moe_first is None or layer_idx >= self._moe_first)
+            )
             top_p = sm80_ext.sm80_sage_top_p() if sparse_on else 1.0
             loc_rad = sm80_ext.sm80_sage_local_radius()
             prot_tail = max(1024, int(ctx.valid * 0.12)) if sparse_on else 0
@@ -1999,7 +2007,7 @@ class DistributedW4A8Magi2:
         self._patched_modules.append((moe, "_experts"))
 
     def _decide_cache_vram(self, nbytes: int, taylor_order: int) -> None:
-        """4-rank MIN consensus on INT8 VRAM cache (and BF16 VRAM fallback) headroom."""
+        """4-rank MIN consensus on INT8 VRAM cache (with hybrid pinned-CPU history spill) headroom."""
         i8_cap = bool(
             sm80_ext.sm80_cache_i8_vram_enabled()
             and self._use_sm80_cpp
@@ -2011,12 +2019,19 @@ class DistributedW4A8Magi2:
             torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device),
         )
         avail = free_b + cached_free
-        # INT8: h2_i8 + r_i8 (+ up to 2 extra Taylor history residuals) + 1.5 GiB headroom.
-        i8_need = (2 if taylor_order == 0 else 4) * (nbytes // 2) + int(1.5 * (1024 ** 3))
-        bf16_need = 3 * nbytes + int(3.5 * (1024 ** 3))
+        # Account for lazy _sage_ws (~0.6 GiB at 720p) if Step 0 is Flash H8 warmup before Sage H8 runs.
+        sage_reserve = 0 if self._sage_ws is not None else (
+            int(0.8 * (1024 ** 3)) if nbytes >= 500 * (1024 ** 2) else int(0.4 * (1024 ** 3))
+        )
+        i8_buf = nbytes // 2
+        # Full 4-buf INT8 VRAM (h2 + r0 + r1 + r2) vs tight 2-buf INT8 VRAM (h2 + r0 in VRAM, r1/r2 pinned CPU).
+        i8_full_need = (2 if taylor_order == 0 else 4) * i8_buf + int(2.0 * (1024 ** 3)) + sage_reserve
+        i8_min_need = 2 * i8_buf + int(1.8 * (1024 ** 3)) + sage_reserve
+        bf16_need = 3 * nbytes + int(3.5 * (1024 ** 3)) + sage_reserve
+        i8_tier = 2 if (i8_cap and avail >= i8_full_need) else (1 if (i8_cap and avail >= i8_min_need) else 0)
         ok = torch.tensor(
             [
-                1 if (i8_cap and avail >= i8_need) else 0,
+                i8_tier,
                 1 if (sm80_ext.sm80_vram_cache_enabled() and avail >= bf16_need) else 0,
             ],
             dtype=torch.int32,
@@ -2024,9 +2039,10 @@ class DistributedW4A8Magi2:
         )
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-        i8_ok, bf16_ok = ok.tolist()
-        self._use_i8_vram_cache = bool(i8_ok)
-        self._vram_cache_decision = bool(bf16_ok or i8_ok)
+        i8_min_tier, bf16_ok = ok.tolist()
+        self._use_i8_vram_cache = i8_min_tier > 0
+        self._i8_vram_hist_cap = 3 if i8_min_tier >= 2 else 1
+        self._vram_cache_decision = bool(bf16_ok or self._use_i8_vram_cache)
 
     def _global_modality_rel_l1(self, cur: Tensor, prev: Tensor, ctx, chunk: int = 1024) -> tuple[float, float]:
         """Compute global (video_rel_l1, audio_rel_l1) across SP ranks."""
@@ -2134,6 +2150,13 @@ class DistributedW4A8Magi2:
         v_delta, a_delta = self._global_modality_rel_l1(x_in, self._prev_h2_cpu, ctx)
         a_thr = thr * 1.15
         if v_delta > thr or a_delta > a_thr:
+            if (not dist.is_initialized() or dist.get_rank() == 0) and os.environ.get("MAGI2_CACHE_DEBUG", "0") == "1":
+                print(
+                    f"[magi2-4gpu]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache MISS "
+                    f"(v_delta={v_delta:.4f} vs {thr:.3f}, a_delta={a_delta:.4f} vs {a_thr:.3f}, "
+                    f"i8_vram={self._use_i8_vram_cache}, hist={len(self._r_hist_i8)})",
+                    flush=True,
+                )
             return None
 
         self._skip_moe_this_step = True
@@ -2147,12 +2170,24 @@ class DistributedW4A8Magi2:
             )
         if self._use_i8_vram_cache and self._r_hist_i8:
             # TaylorSeer damped 1st/2nd-order residual forecast in ONE fused INT8 kernel.
+            # Any older history entries spilled to pinned CPU RAM (at tight 720p VRAM headroom)
+            # are staged transiently on GPU only on an actual Cache HIT (~15 ms vs ~9,400 ms saved).
             w0, w1, w2 = _taylor_weights(step, self._r_hist_i8, taylor_order)
+            dev = x_in.device
             r0_i8, r0_sc = self._r_hist_i8[0][1], self._r_hist_i8[0][2]
+            if not r0_i8.is_cuda:
+                r0_i8 = r0_i8.to(dev, non_blocking=False)
+                r0_sc = r0_sc.to(dev, non_blocking=False)
             r1_i8 = self._r_hist_i8[1][1] if len(self._r_hist_i8) > 1 else None
             r1_sc = self._r_hist_i8[1][2] if len(self._r_hist_i8) > 1 else None
+            if r1_i8 is not None and not r1_i8.is_cuda:
+                r1_i8 = r1_i8.to(dev, non_blocking=False)
+                r1_sc = r1_sc.to(dev, non_blocking=False)
             r2_i8 = self._r_hist_i8[2][1] if len(self._r_hist_i8) > 2 else None
             r2_sc = self._r_hist_i8[2][2] if len(self._r_hist_i8) > 2 else None
+            if r2_i8 is not None and not r2_i8.is_cuda:
+                r2_i8 = r2_i8.to(dev, non_blocking=False)
+                r2_sc = r2_sc.to(dev, non_blocking=False)
             rows_flat, d_flat = int(r0_i8.shape[0]), int(r0_i8.shape[1])
             if x_in.is_contiguous():
                 sm80_ext.cache_taylor_add_i8_inplace_cpp(
@@ -2166,6 +2201,7 @@ class DistributedW4A8Magi2:
                     r0_i8, r0_sc, w0, r1_i8, r1_sc, w1, r2_i8, r2_sc, w2,
                 )
                 x_in.copy_(x_c)
+            del r0_i8, r0_sc, r1_i8, r1_sc, r2_i8, r2_sc
             return x_in
         # In-place chunked FP32 residual add on GPU (<300 MiB peak instead of 4.7 GiB full-tensor FP32 spike at 720p!)
         r_cpu = self._prev_r_cpu
@@ -2284,13 +2320,26 @@ class DistributedW4A8Magi2:
                             rows_f, d_f = int(self._h2_i8_buf.shape[0]), int(self._h2_i8_buf.shape[1])
                             res_2d = res_c.view(rows_f, d_f)
                             max_hist = 1 if taylor_order <= 0 else 3
-                            # Recycle oldest residual slot in-place (zero .clone(), exact VRAM budget!)
+                            # When VRAM headroom is tight (720p), demote older history slots beyond
+                            # _i8_vram_hist_cap to pinned CPU RAM and recycle the freed GPU buffer in-place.
+                            vram_cap = min(max_hist, max(1, int(self._i8_vram_hist_cap)))
+                            r_i8 = r_sc = None
+                            if len(self._r_hist_i8) >= vram_cap and vram_cap < max_hist:
+                                for hi_idx in range(vram_cap - 1, len(self._r_hist_i8)):
+                                    st_h, hi_i8, hi_sc = self._r_hist_i8[hi_idx]
+                                    if hi_i8.is_cuda:
+                                        cpu_i8 = hi_i8.to("cpu", non_blocking=False).pin_memory()
+                                        cpu_sc = hi_sc.to("cpu", non_blocking=False).pin_memory()
+                                        self._r_hist_i8[hi_idx] = (st_h, cpu_i8, cpu_sc)
+                                        if r_i8 is None and hi_i8.shape == (rows_f, d_f):
+                                            r_i8, r_sc = hi_i8, hi_sc
+                                        del hi_i8, hi_sc
+                            # Recycle oldest GPU slot when full on GPU; otherwise allocate new r0 GPU slot.
                             if len(self._r_hist_i8) >= max_hist:
-                                _, r_i8, r_sc = self._r_hist_i8.pop()
-                                if r_i8.shape != (rows_f, d_f):
-                                    r_i8 = torch.empty((rows_f, d_f), dtype=torch.int8, device=self.device)
-                                    r_sc = torch.empty((rows_f,), dtype=torch.float32, device=self.device)
-                            else:
+                                _, old_i8, old_sc = self._r_hist_i8.pop()
+                                if r_i8 is None and old_i8.is_cuda and old_i8.shape == (rows_f, d_f):
+                                    r_i8, r_sc = old_i8, old_sc
+                            if r_i8 is None:
                                 r_i8 = torch.empty((rows_f, d_f), dtype=torch.int8, device=self.device)
                                 r_sc = torch.empty((rows_f,), dtype=torch.float32, device=self.device)
                             sm80_ext.cache_sub_to_i8_cpp(
@@ -2419,6 +2468,7 @@ class DistributedW4A8Magi2:
         self._pin_h2_idx = 0
         self._vram_cache_decision = None
         self._use_i8_vram_cache = False
+        self._i8_vram_hist_cap = 3
         self._h2_i8_buf = None
         self._h2_sc_buf = None
         self._r_i8_buf = None
