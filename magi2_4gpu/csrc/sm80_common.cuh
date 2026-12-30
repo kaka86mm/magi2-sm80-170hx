@@ -164,15 +164,33 @@ __device__ __forceinline__ uint32_t pack_s8x4(int8_t a, int8_t b, int8_t c, int8
 
 // v0.6 Track F3/F4: Zero-XU IEEE-754 magic-FADD round-to-nearest-even -> signed int8 byte in [-127, 127].
 // Bit-exact with float_to_s8_rn(x) for all finite inputs while executing 100% on GA100's 64-wide FP32 pipe
-// (zero 4-wide XU F2I instructions!). Caller guarantees finite inputs (e.g., codebook * E4M3 LUT).
-__device__ __forceinline__ uint32_t float_to_s8_byte_fadd(float x) {
+// (zero 4-wide XU F2I instructions!). Caller guarantees finite inputs (e.g., codebook * E4M3).
+__device__ __forceinline__ uint32_t float_to_s8_magic_bits(float x) {
   const float c = fminf(fmaxf(x, -127.0f), 127.0f);
-  return __float_as_uint(__fadd_rn(c, 12582912.0f)) & 0xFFu;
+  return __float_as_uint(__fadd_rn(c, 12582912.0f));
+}
+
+__device__ __forceinline__ uint32_t float_to_s8_byte_fadd(float x) {
+  return float_to_s8_magic_bits(x) & 0xFFu;
 }
 
 __device__ __forceinline__ uint32_t pack_s8x4_fadd(float a, float b, float c, float d) {
-  return float_to_s8_byte_fadd(a) | (float_to_s8_byte_fadd(b) << 8) |
-         (float_to_s8_byte_fadd(c) << 16) | (float_to_s8_byte_fadd(d) << 24);
+  const uint32_t u0 = float_to_s8_magic_bits(a);
+  const uint32_t u1 = float_to_s8_magic_bits(b);
+  const uint32_t u2 = float_to_s8_magic_bits(c);
+  const uint32_t u3 = float_to_s8_magic_bits(d);
+  const uint32_t ab = __byte_perm(u0, u1, 0x0040u);
+  const uint32_t cd = __byte_perm(u2, u3, 0x0040u);
+  return __byte_perm(ab, cd, 0x5410u);
+}
+
+// 5-instruction pure-ALU E4M3FN -> FP32 (0 __constant__ cache serialization, bit-exact with fill_e4m3_lut_host for all 0..255!)
+__device__ __forceinline__ float e4m3_to_f32_alu(uint32_t b) {
+  const uint32_t s = (b & 0x80u) << 24;
+  const uint32_t u = b & 0x7Fu;
+  const float norm = __uint_as_float(s | ((u << 20) + 0x3C000000u));
+  const float sub = __uint_as_float(s | __float_as_uint(static_cast<float>(u) * 0.001953125f));
+  return (u == 0x7Fu) ? 0.0f : ((u < 8u) ? sub : norm);
 }
 
 // Software round-to-nearest-even FP32 -> FP8 E4M3FN (matching torch.float8_e4m3fn & fill_e4m3_lut_host).

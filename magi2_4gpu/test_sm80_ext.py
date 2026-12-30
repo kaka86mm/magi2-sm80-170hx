@@ -2845,7 +2845,7 @@ def main():
         if ck_42 is not None:
             try:
                 ck_y_42 = ck_42.w4a8_int8_linear(
-                    x_42, q_42, sr_42, sc_42, codebook=cb_42, group_size=16,
+                    x_42, q_42.view(torch.int8), sr_42, sc_42, codebook=cb_42, group_size=16,
                     convrot_groupsize=rot_42, out_dtype=x_42.dtype,
                 )
                 ck_ref_42 = ck_y_42.float() if beta_42 == 0.0 else ck_y_42.float() + base_42.float()
@@ -2908,13 +2908,13 @@ def main():
                 if beta_b42 == 0.0:
                     def _ck_b42():
                         return ck_42.w4a8_int8_linear(
-                            x_b42, q_b42, sr_b42, sc_b42, codebook=cb_42, group_size=16,
+                            x_b42, q_b42.view(torch.int8), sr_b42, sc_b42, codebook=cb_42, group_size=16,
                             convrot_groupsize=256, out_dtype=x_b42.dtype,
                         )
                 else:
                     def _ck_b42():
                         y_b42 = ck_42.w4a8_int8_linear(
-                            x_b42, q_b42, sr_b42, sc_b42, codebook=cb_42, group_size=16,
+                            x_b42, q_b42.view(torch.int8), sr_b42, sc_b42, codebook=cb_42, group_size=16,
                             convrot_groupsize=256, out_dtype=x_b42.dtype,
                         )
                         y_b42.add_(base_b42)
