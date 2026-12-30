@@ -77,6 +77,16 @@ __global__ void k_sm80_fp8_to_bf16_grp128(const uint8_t* __restrict__ In_fp8,
                                           uint16_t* __restrict__ Out_bf16,
                                           int64_t n_groups);
 
+// v0.5 Track E1: INT8 grp128 per-128-elem group pack/unpack (defined below, used by DualIslandA2A::run_i8)
+__global__ void k_sm80_bf16_to_i8_grp128(const uint16_t* __restrict__ In_bf16,
+                                         int8_t* __restrict__ Out_i8,
+                                         __half* __restrict__ Scales_f16,
+                                         int64_t n_groups);
+__global__ void k_sm80_i8_to_bf16_grp128(const int8_t* __restrict__ In_i8,
+                                         const __half* __restrict__ Scales_f16,
+                                         uint16_t* __restrict__ Out_bf16,
+                                         int64_t n_groups);
+
 // =========================================================================
 // 1. Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA all_to_all
 // =========================================================================
@@ -587,19 +597,21 @@ struct DualIslandA2A {
     CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
   }
 
-  // v0.3 Track C3a: cross-island FP8 E4M3 compressed A2A.
+  // v0.3 Track C3a / v0.5 Track E1: cross-island compressed A2A.
   // Intra-island NV12 P2P stays exact BF16; cross-island 2 quarters are packed per-128-elem
-  // group to FP8 E4M3 + fp16 scale (~1.97x fewer PCIe bytes) before the 4-slot DMA loop.
-  void run_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
+  // group to FP8 E4M3 (kInt8=false) or INT8 (kInt8=true) + fp16 scale (~1.97x fewer PCIe
+  // bytes) before the 4-slot DMA loop.
+  template <bool kInt8>
+  void run_compressed(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
     if (q_bytes == 0) return;
     if ((q_bytes & 255u) != 0) {
       run(send, recv, q_bytes, st);
       return;
     }
     const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
-    const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+    const size_t data_bytes = static_cast<size_t>(n_grp) * 128u;
     const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
-    const size_t comp_bytes = fp8_bytes + sc_bytes;
+    const size_t comp_bytes = data_bytes + sc_bytes;
     ensure_comp_bufs(comp_bytes);
     const int pack_grid = static_cast<int>(std::min<int64_t>((n_grp + 7) / 8, 65535));
     const size_t chunk_bytes = (comp_bytes >= (8u << 20)) ? (2u << 20) : (1u << 20);
@@ -632,19 +644,30 @@ struct DualIslandA2A {
     }
     CK_CUDA(cudaEventRecord(ev_nvlink_done, s_nvlink));
 
-    // (3) Pack cross-island send quarters into FP8 + fp16 scales on st
+    // (3) Pack cross-island send quarters into FP8/INT8 + fp16 scales on st
     const uint8_t* send_r0 = send + static_cast<size_t>(rem0) * q_bytes;
     const uint8_t* send_r1 = send + static_cast<size_t>(rem1) * q_bytes;
     uint8_t* recv_r0 = recv + static_cast<size_t>(rem0) * q_bytes;
     uint8_t* recv_r1 = recv + static_cast<size_t>(rem1) * q_bytes;
-    k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
-        reinterpret_cast<const uint16_t*>(send_r0), comp_tx[0],
-        reinterpret_cast<__half*>(comp_tx[0] + fp8_bytes), n_grp);
-    CK_LAUNCH();
-    k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
-        reinterpret_cast<const uint16_t*>(send_r1), comp_tx[1],
-        reinterpret_cast<__half*>(comp_tx[1] + fp8_bytes), n_grp);
-    CK_LAUNCH();
+    if constexpr (kInt8) {
+      k_sm80_bf16_to_i8_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const uint16_t*>(send_r0), reinterpret_cast<int8_t*>(comp_tx[0]),
+          reinterpret_cast<__half*>(comp_tx[0] + data_bytes), n_grp);
+      CK_LAUNCH();
+      k_sm80_bf16_to_i8_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const uint16_t*>(send_r1), reinterpret_cast<int8_t*>(comp_tx[1]),
+          reinterpret_cast<__half*>(comp_tx[1] + data_bytes), n_grp);
+      CK_LAUNCH();
+    } else {
+      k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const uint16_t*>(send_r0), comp_tx[0],
+          reinterpret_cast<__half*>(comp_tx[0] + data_bytes), n_grp);
+      CK_LAUNCH();
+      k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const uint16_t*>(send_r1), comp_tx[1],
+          reinterpret_cast<__half*>(comp_tx[1] + data_bytes), n_grp);
+      CK_LAUNCH();
+    }
 
     // (4) Exact same 4-slot full-duplex Copy-Engine DMA loop over comp_bytes
     int last_dp = -1;
@@ -677,21 +700,42 @@ struct DualIslandA2A {
       last_dp = dp;
     }
 
-    // (5) Unpack received FP8 quarters back to exact BF16 on st
+    // (5) Unpack received FP8/INT8 quarters back to exact BF16 on st
     if (last_dp >= 0) {
       CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[last_dp], 0));
     }
-    k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
-        comp_rx[0], reinterpret_cast<const __half*>(comp_rx[0] + fp8_bytes),
-        reinterpret_cast<uint16_t*>(recv_r0), n_grp);
-    CK_LAUNCH();
-    k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
-        comp_rx[1], reinterpret_cast<const __half*>(comp_rx[1] + fp8_bytes),
-        reinterpret_cast<uint16_t*>(recv_r1), n_grp);
-    CK_LAUNCH();
+    if constexpr (kInt8) {
+      k_sm80_i8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const int8_t*>(comp_rx[0]),
+          reinterpret_cast<const __half*>(comp_rx[0] + data_bytes),
+          reinterpret_cast<uint16_t*>(recv_r0), n_grp);
+      CK_LAUNCH();
+      k_sm80_i8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+          reinterpret_cast<const int8_t*>(comp_rx[1]),
+          reinterpret_cast<const __half*>(comp_rx[1] + data_bytes),
+          reinterpret_cast<uint16_t*>(recv_r1), n_grp);
+      CK_LAUNCH();
+    } else {
+      k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+          comp_rx[0], reinterpret_cast<const __half*>(comp_rx[0] + data_bytes),
+          reinterpret_cast<uint16_t*>(recv_r0), n_grp);
+      CK_LAUNCH();
+      k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
+          comp_rx[1], reinterpret_cast<const __half*>(comp_rx[1] + data_bytes),
+          reinterpret_cast<uint16_t*>(recv_r1), n_grp);
+      CK_LAUNCH();
+    }
 
     // (6) Join intra-island NV12 P2P
     CK_CUDA(cudaStreamWaitEvent(st, ev_nvlink_done, 0));
+  }
+
+  void run_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
+    run_compressed<false>(send, recv, q_bytes, st);
+  }
+
+  void run_i8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
+    run_compressed<true>(send, recv, q_bytes, st);
   }
 
   void run_sync_fp8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t caller_st) {
@@ -702,9 +746,9 @@ struct DualIslandA2A {
     if (q_bytes == 0) return;
     if ((q_bytes & 255u) == 0) {
       const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
-      const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t data_bytes = static_cast<size_t>(n_grp) * 128u;
       const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
-      ensure_comp_bufs(fp8_bytes + sc_bytes);
+      ensure_comp_bufs(data_bytes + sc_bytes);
     }
     CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
@@ -727,13 +771,56 @@ struct DualIslandA2A {
     }
     if ((q_bytes & 255u) == 0) {
       const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
-      const size_t fp8_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t data_bytes = static_cast<size_t>(n_grp) * 128u;
       const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
-      ensure_comp_bufs(fp8_bytes + sc_bytes);
+      ensure_comp_bufs(data_bytes + sc_bytes);
     }
     CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
     run_fp8(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
+  }
+
+  void run_sync_i8(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t caller_st) {
+    if (!ready_ok) {
+      fprintf(stderr, "[magi2_sm80] run_sync_i8 called on unready A2A handle\n");
+      std::abort();
+    }
+    if (q_bytes == 0) return;
+    if ((q_bytes & 255u) == 0) {
+      const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
+      const size_t data_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+      ensure_comp_bufs(data_bytes + sc_bytes);
+    }
+    CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
+    run_i8(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_sync_done, s_comm));
+    CK_CUDA(cudaStreamWaitEvent(caller_st, ev_sync_done, 0));
+  }
+
+  void run_async_i8(const uint8_t* send, uint8_t* recv, size_t q_bytes,
+                    cudaStream_t caller_st, int slot_id) {
+    if (!ready_ok || slot_id < 0 || slot_id >= kAsyncSlots) {
+      fprintf(stderr, "[magi2_sm80] run_async_i8 invalid slot=%d ready=%d\n", slot_id,
+              static_cast<int>(ready_ok));
+      std::abort();
+    }
+    const int slot = slot_id & 7;
+    if (q_bytes == 0) {
+      CK_CUDA(cudaEventRecord(ev_done[slot], caller_st));
+      return;
+    }
+    if ((q_bytes & 255u) == 0) {
+      const int64_t n_grp = static_cast<int64_t>(q_bytes >> 8);
+      const size_t data_bytes = static_cast<size_t>(n_grp) * 128u;
+      const size_t sc_bytes = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+      ensure_comp_bufs(data_bytes + sc_bytes);
+    }
+    CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
+    run_i8(send, recv, q_bytes, s_comm);
     CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
   }
 
@@ -881,6 +968,62 @@ __global__ void __launch_bounds__(256) k_sm80_fp8_to_bf16_grp128(
     const float v1 = c_e4m3_lut[(p >> 8) & 0xFFu] * sc;
     const float v2 = c_e4m3_lut[(p >> 16) & 0xFFu] * sc;
     const float v3 = c_e4m3_lut[(p >> 24) & 0xFFu] * sc;
+    reinterpret_cast<uint2*>(Out_bf16 + grp * 128)[lane] =
+        make_uint2(pack_bf16x2_rn(v0, v1), pack_bf16x2_rn(v2, v3));
+  }
+}
+
+// (2b2) v0.5 Track E1: INT8 grp128 per-128-elem group pack / unpack
+// 8 warps/CTA, 1 warp = 1 group of 128 elements (4 BF16 / 4 INT8 bytes per lane).
+__global__ void __launch_bounds__(256) k_sm80_bf16_to_i8_grp128(
+    const uint16_t* __restrict__ In_bf16,
+    int8_t* __restrict__ Out_i8,
+    __half* __restrict__ Scales_f16,
+    int64_t n_groups) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
+  for (int64_t grp = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_blk;
+       grp < n_groups; grp += stride) {
+    const uint2 v = reinterpret_cast<const uint2*>(In_bf16 + grp * 128)[lane];
+    const float v0 = __uint_as_float(v.x << 16);
+    const float v1 = __uint_as_float(v.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float(v.y << 16);
+    const float v3 = __uint_as_float(v.y & 0xFFFF0000u);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float sc_f = fminf(fmaxf(amax, 1e-12f) / 127.0f, 65504.0f);
+    const __half sc_h = __float2half_rn(sc_f);
+    const float sc_dec = __half2float(sc_h);
+    const float inv_sc = (sc_dec > 0.0f) ? (1.0f / sc_dec) : 0.0f;
+    const uint32_t p = pack_s8x4(float_to_s8_rn(v0 * inv_sc),
+                                 float_to_s8_rn(v1 * inv_sc),
+                                 float_to_s8_rn(v2 * inv_sc),
+                                 float_to_s8_rn(v3 * inv_sc));
+    reinterpret_cast<uint32_t*>(Out_i8 + grp * 128)[lane] = p;
+    if (lane == 0) Scales_f16[grp] = sc_h;
+  }
+}
+
+__global__ void __launch_bounds__(256) k_sm80_i8_to_bf16_grp128(
+    const int8_t* __restrict__ In_i8,
+    const __half* __restrict__ Scales_f16,
+    uint16_t* __restrict__ Out_bf16,
+    int64_t n_groups) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
+  for (int64_t grp = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_blk;
+       grp < n_groups; grp += stride) {
+    const float sc = __half2float(__ldg(Scales_f16 + grp));
+    const uint32_t p = reinterpret_cast<const uint32_t*>(In_i8 + grp * 128)[lane];
+    const float v0 = static_cast<float>(static_cast<int8_t>(p & 0xFFu)) * sc;
+    const float v1 = static_cast<float>(static_cast<int8_t>((p >> 8) & 0xFFu)) * sc;
+    const float v2 = static_cast<float>(static_cast<int8_t>((p >> 16) & 0xFFu)) * sc;
+    const float v3 = static_cast<float>(static_cast<int8_t>((p >> 24) & 0xFFu)) * sc;
     reinterpret_cast<uint2*>(Out_bf16 + grp * 128)[lane] =
         make_uint2(pack_bf16x2_rn(v0, v1), pack_bf16x2_rn(v2, v3));
   }
@@ -2382,6 +2525,49 @@ __global__ void __launch_bounds__(256, 4) k_sm80_h2s_perm_sigmoid_gate_chunk(
   reinterpret_cast<uint4*>(Out)[dst] = make_uint4(o0, o1, o2, o3);
 }
 
+// (7h2s) v0.5 Track E1: Strided chunked H2S perm + sigmoid gate separating Gate head stride
+// (gate_h_loc_tot) from Out head stride (out_h_loc_tot) for zero-copy tail-split linear_proj.
+__global__ void __launch_bounds__(256, 4) k_sm80_h2s_perm_sigmoid_gate_chunk_strided(
+    const uint16_t* __restrict__ Recv_chunk,
+    const int64_t* __restrict__ Perm,
+    const float* __restrict__ Gate,
+    uint16_t* __restrict__ Out,
+    int s, int ws, int gate_h_loc_tot, int gate_h_lo, int out_h_loc_tot, int out_h_lo,
+    int h_cnt, int D) {
+  const int H_gate = ws * gate_h_loc_tot;
+  const int H_out = ws * out_h_loc_tot;
+  const int packs = D >> 3;
+  const int64_t total = static_cast<int64_t>(s) * ws * h_cnt * packs;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       tid < total; tid += stride) {
+    int64_t rem = tid;
+    const int pk = static_cast<int>(rem % packs); rem /= packs;
+    const int lh = static_cast<int>(rem % h_cnt); rem /= h_cnt;
+    const int r = static_cast<int>(rem % s);
+    const int rk = static_cast<int>(rem / s);
+
+    const int gate_h = rk * gate_h_loc_tot + gate_h_lo + lh;
+    const int out_h = rk * out_h_loc_tot + out_h_lo + lh;
+    const int64_t src_row = __ldg(Perm + r);
+    const float g_val = __ldg(Gate + static_cast<int64_t>(r) * H_gate + gate_h);
+    const float sc = 1.0f / (1.0f + __expf(-g_val));
+
+    const int64_t src = ((static_cast<int64_t>(rk) * s + src_row) * h_cnt + lh) * packs + pk;
+    const int64_t dst = (static_cast<int64_t>(r) * H_out + out_h) * packs + pk;
+    const uint4 v = reinterpret_cast<const uint4*>(Recv_chunk)[src];
+    const uint32_t o0 = pack_bf16x2_rn(__uint_as_float(v.x << 16) * sc,
+                                       __uint_as_float(v.x & 0xFFFF0000u) * sc);
+    const uint32_t o1 = pack_bf16x2_rn(__uint_as_float(v.y << 16) * sc,
+                                       __uint_as_float(v.y & 0xFFFF0000u) * sc);
+    const uint32_t o2 = pack_bf16x2_rn(__uint_as_float(v.z << 16) * sc,
+                                       __uint_as_float(v.z & 0xFFFF0000u) * sc);
+    const uint32_t o3 = pack_bf16x2_rn(__uint_as_float(v.w << 16) * sc,
+                                       __uint_as_float(v.w & 0xFFFF0000u) * sc);
+    reinterpret_cast<uint4*>(Out)[dst] = make_uint4(o0, o1, o2, o3);
+  }
+}
+
 // =========================================================================
 // 8. Exact FP32 MoE Router: 1-warp zero-spill top-8 epilogue (E == 128 / E == 256)
 // =========================================================================
@@ -2875,6 +3061,24 @@ void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr,
                      q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
 }
 
+void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
+  if (q_bytes == 0) return;
+  if (!handle) return;
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
+  ctx->run_sync_i8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                   q_bytes, static_cast<cudaStream_t>(stream));
+}
+
+void magi2_a2a_run_async_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                            void* caller_stream, int slot_id) {
+  if (!handle) return;
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
+  ctx->run_async_i8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                    q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
+}
+
 void magi2_bf16_to_fp8_grp128(const void* In_bf16, void* Out_fp8, void* Scales_f16,
                               int64_t n_groups, void* stream) {
   if (n_groups <= 0) return;
@@ -2894,6 +3098,26 @@ void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* 
   const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
   k_sm80_fp8_to_bf16_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint8_t*>(In_fp8), static_cast<const __half*>(Scales_f16),
+      static_cast<uint16_t*>(Out_bf16), n_groups);
+  CK_LAUNCH();
+}
+
+void magi2_bf16_to_i8_grp128(const void* In_bf16, void* Out_i8, void* Scales_f16,
+                             int64_t n_groups, void* stream) {
+  if (n_groups <= 0) return;
+  const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
+  k_sm80_bf16_to_i8_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(In_bf16), static_cast<int8_t*>(Out_i8),
+      static_cast<__half*>(Scales_f16), n_groups);
+  CK_LAUNCH();
+}
+
+void magi2_i8_to_bf16_grp128(const void* In_i8, const void* Scales_f16, void* Out_bf16,
+                             int64_t n_groups, void* stream) {
+  if (n_groups <= 0) return;
+  const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
+  k_sm80_i8_to_bf16_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int8_t*>(In_i8), static_cast<const __half*>(Scales_f16),
       static_cast<uint16_t*>(Out_bf16), n_groups);
   CK_LAUNCH();
 }
@@ -3324,6 +3548,32 @@ void magi2_h2s_perm_sigmoid_gate_chunk(const void* Recv_chunk, const void* Perm,
       static_cast<const uint16_t*>(Recv_chunk), static_cast<const int64_t*>(Perm),
       static_cast<const float*>(Gate), static_cast<uint16_t*>(Out),
       s, ws, h_loc_tot, h_lo, h_cnt, D);
+  CK_LAUNCH();
+}
+
+void magi2_h2s_perm_sigmoid_gate_chunk_strided(const void* Recv_chunk, const void* Perm,
+                                               const void* Gate, void* Out, int s, int ws,
+                                               int gate_h_loc_tot, int gate_h_lo,
+                                               int out_h_loc_tot, int out_h_lo,
+                                               int h_cnt, int D, void* stream) {
+  if (s <= 0 || ws <= 0 || h_cnt <= 0) return;
+  if (D <= 0 || (D & 7) != 0 || gate_h_loc_tot <= 0 || out_h_loc_tot <= 0 ||
+      gate_h_lo < 0 || gate_h_lo + h_cnt > gate_h_loc_tot ||
+      out_h_lo < 0 || out_h_lo + h_cnt > out_h_loc_tot) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_h2s_perm_sigmoid_gate_chunk_strided invalid args: "
+            "s=%d ws=%d gate_h_loc_tot=%d gate_h_lo=%d out_h_loc_tot=%d out_h_lo=%d "
+            "h_cnt=%d D=%d\n",
+            s, ws, gate_h_loc_tot, gate_h_lo, out_h_loc_tot, out_h_lo, h_cnt, D);
+    std::abort();
+  }
+  const int64_t total = static_cast<int64_t>(s) * ws * h_cnt * (D >> 3);
+  const int64_t blocks = (total + 255) / 256;
+  const int grid = static_cast<int>(std::min<int64_t>(blocks, 65535));
+  k_sm80_h2s_perm_sigmoid_gate_chunk_strided<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(Recv_chunk), static_cast<const int64_t*>(Perm),
+      static_cast<const float*>(Gate), static_cast<uint16_t*>(Out),
+      s, ws, gate_h_loc_tot, gate_h_lo, out_h_loc_tot, out_h_lo, h_cnt, D);
   CK_LAUNCH();
 }
 

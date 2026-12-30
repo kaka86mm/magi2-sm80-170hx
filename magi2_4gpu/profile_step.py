@@ -62,6 +62,29 @@ def main() -> int:
     ap.add_argument("--moe-v3-down-tile", type=int, default=-1, help="Force MoE v3 down tile mode (sets MAGI2_MOE_V3_DOWN_TILE if >=0)")
     ap.add_argument("--no-split-proj", action="store_true", help="Disable Track D3 split projections (sets MAGI2_SPLIT_PROJ=0)")
     ap.add_argument("--sage-sparse-bn64", action="store_true", help="Force BN=64 sparse Sage-2 v4.1 (sets MAGI2_SAGE_SPARSE_BN64=1)")
+    # v0.5 feature flags (synchronized to env BEFORE loading DiT)
+    ap.add_argument(
+        "--a2a-i8", default=None, choices=["0", "off", "h2s", "all"],
+        help="Cross-island INT8 grp128 A2A mode (sets MAGI2_A2A_I8)",
+    )
+    ap.add_argument("--no-a2a-i8", action="store_true", help="Disable INT8 grp128 cross-island A2A (sets MAGI2_A2A_I8=0)")
+    ap.add_argument(
+        "--no-split-out", action="store_true",
+        help="Disable tail-split linear_proj/merge_linear (sets MAGI2_SPLIT_OUT=0)",
+    )
+    ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0)")
+    ap.add_argument(
+        "--moe-gu-sim64", action="store_true",
+        help="Enable 1-pass simultaneous Gate+Up 64+64 in MoE v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+    )
+    ap.add_argument(
+        "--moe-async-unpack", action="store_true",
+        help="Overlap W_down unpack on copy stream (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+    )
+    ap.add_argument(
+        "--sage-step-schedule", action="store_true",
+        help="Enable step-adaptive sparse schedule (sets MAGI2_SAGE_STEP_SCHEDULE=1)",
+    )
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
@@ -101,6 +124,21 @@ def main() -> int:
         os.environ["MAGI2_SPLIT_PROJ"] = "0"
     if args.sage_sparse_bn64:
         os.environ["MAGI2_SAGE_SPARSE_BN64"] = "1"
+    # v0.5 env synchronization BEFORE DiT load
+    if args.no_a2a_i8:
+        os.environ["MAGI2_A2A_I8"] = "0"
+    elif args.a2a_i8 is not None:
+        os.environ["MAGI2_A2A_I8"] = str(args.a2a_i8)
+    if args.no_split_out:
+        os.environ["MAGI2_SPLIT_OUT"] = "0"
+    if args.no_moe_v32:
+        os.environ["MAGI2_MOE_V32"] = "0"
+    if args.moe_gu_sim64:
+        os.environ["MAGI2_MOE_GU_SIM64"] = "1"
+    if args.moe_async_unpack:
+        os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
+    if args.sage_step_schedule:
+        os.environ["MAGI2_SAGE_STEP_SCHEDULE"] = "1"
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -154,11 +192,17 @@ def main() -> int:
     cache_i8 = _v02_flag("sm80_cache_i8_vram_enabled")
     w4a16_cpp = _v02_flag("sm80_w4a16_cpp_enabled")
     moe_v3 = _v02_flag("sm80_moe_v3_enabled") and moe_int8 and not moe_v2
-    moe_v31 = _v02_flag("sm80_moe_v31_enabled") and moe_int8 and not moe_v2 and not moe_v3
+    moe_v32 = _v02_flag("sm80_moe_v32_enabled") and moe_int8 and not moe_v2 and not moe_v3
+    moe_v31 = _v02_flag("sm80_moe_v31_enabled") and moe_int8 and not moe_v2 and not moe_v3 and not moe_v32
     moe_v3_gpu_plan = _v02_flag("sm80_moe_v3_gpu_plan_enabled") and moe_v3
     moe_v3_down_tile = _v03_val("sm80_moe_v3_down_tile_mode", 0)
     split_proj = _v03_val("sm80_split_proj_mode", "off")
     sparse_bn64 = os.environ.get("MAGI2_SAGE_SPARSE_BN64", "0").strip() == "1"
+    a2a_i8 = _v03_val("sm80_a2a_i8_mode", "off")
+    split_out = _v02_flag("sm80_split_out_enabled")
+    moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and moe_v32
+    moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and moe_int8
+    sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled")
 
     if is_main:
         print(
@@ -170,7 +214,9 @@ def main() -> int:
             f"local_radius={sage_local_radius} moe_v2={moe_v2} attn_4chunk={attn_4chunk} "
             f"a2a_fp8={a2a_fp8} cache_i8={cache_i8} w4a16_cpp={w4a16_cpp} | "
             f"v0.4: moe_v3={moe_v3} moe_v31={moe_v31} gpu_plan={moe_v3_gpu_plan} "
-            f"down_tile={moe_v3_down_tile} split_proj={split_proj} sparse_bn64={sparse_bn64} ===",
+            f"down_tile={moe_v3_down_tile} split_proj={split_proj} sparse_bn64={sparse_bn64} | "
+            f"v0.5: a2a_i8={a2a_i8} split_out={split_out} moe_v32={moe_v32} "
+            f"sim64={moe_gu_sim64} async_unpack={moe_async_unpack} step_sched={sage_step_sched} ===",
             flush=True,
         )
 
@@ -254,6 +300,20 @@ def main() -> int:
                 for p in orig_qkv_pair
             )
 
+        orig_out_proj_fwd = layer.attention.linear_proj.forward
+        layer.attention.linear_proj.forward = lambda *a, _f=orig_out_proj_fwd, **kw: _rec(
+            "attn_out_proj", lambda: _f(*a, **kw)
+        )
+        orig_out_pair = getattr(layer.attention.linear_proj, "_fwd_split_k_pair", None)
+        if isinstance(orig_out_pair, tuple) and len(orig_out_pair) == 2 and all(
+            callable(p) for p in orig_out_pair
+        ):
+            # v0.5 Track E1 tail-split W_proj is a 2-tuple (part012, part3); wrap BOTH elements.
+            layer.attention.linear_proj._fwd_split_k_pair = tuple(
+                (lambda *a, _f=p, **kw: _rec("attn_out_proj", lambda: _f(*a, **kw)))
+                for p in orig_out_pair
+            )
+
         orig_mlp_fwd = layer.mlp.forward
         is_moe = hasattr(layer.mlp, "moe_mlp")
         def _mk_mlp(f, moe_flag):
@@ -294,6 +354,15 @@ def main() -> int:
                 )
             orig_merge = layer.mlp.merge_linear.forward
             layer.mlp.merge_linear.forward = lambda x, s=None, f=orig_merge: _rec("moe_split_merge", lambda: f(x, s))
+            orig_merge_pair = getattr(layer.mlp.merge_linear, "_fwd_split_k_pair", None)
+            if isinstance(orig_merge_pair, tuple) and len(orig_merge_pair) == 2 and all(
+                callable(p) for p in orig_merge_pair
+            ):
+                # v0.5 Track E1 tail-split W_merge is a 2-tuple (part012, part3); wrap BOTH elements.
+                layer.mlp.merge_linear._fwd_split_k_pair = tuple(
+                    (lambda *a, _f=p, **kw: _rec("moe_split_merge", lambda: _f(*a, **kw)))
+                    for p in orig_merge_pair
+                )
 
     # Instrument C++ and Triton MoE kernels
     import magi2_4gpu.w4a8_ep4 as ep4_mod
@@ -347,6 +416,11 @@ def main() -> int:
         # v0.4.1 MoE v3.1 wrappers (guarded via hasattr)
         ("moe_gate_up_swiglu_fwht_i8_v31_cpp", "moe_gu_v31"),
         ("moe_down_scatter_i8_64x256_pertok_cpp", "moe_dn_scatter_v31"),
+        # v0.5 Track E1/E2 wrappers (guarded via hasattr)
+        ("moe_gate_up_swiglu_fwht_i8_v32_cpp", "moe_gu_v32"),
+        ("h2s_perm_sigmoid_gate_chunk_strided_cpp", "attn_h2s_gate"),
+        ("dual_island_all_to_all_i8", "a2a_i8_sync"),
+        ("dual_island_all_to_all_async_i8", "a2a_i8_enq"),
     ]:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)
