@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Remote v0.5 Tier-1 (38/38) + 4-GPU same-boot ABBA parity matrix (zero-leak, env-driven).
+# Remote v0.5 Tier-1 (39/39) + 4-GPU same-boot ABBA parity matrix (zero-leak, env-driven).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,8 +38,8 @@ _remote() {
 echo "[deploy_v05_test] Step 2: compile libmagi2_sm80.so (zero-spill gate)"
 _remote 'bash magi2_4gpu/build_sm80_ext.sh'
 
-# Step 3: Remote Tier-1 bit-exactness & microbenchmark gate (38/38 tests)
-echo "[deploy_v05_test] Step 3: Tier-1 SM80 C++ kernel gate (tests [1]-[38])"
+# Step 3: Remote Tier-1 bit-exactness & microbenchmark gate (39/39 tests)
+echo "[deploy_v05_test] Step 3: Tier-1 SM80 C++ kernel gate (tests [1]-[39])"
 _remote 'python magi2_4gpu/test_sm80_ext.py'
 
 if [ "$SYNC_AND_BUILD_ONLY" -eq 1 ]; then
@@ -49,27 +49,27 @@ fi
 
 # Step 4: Same-boot 4-GPU 540p ABBA parity matrix (v0.5 ablation sequence 8A-8H)
 echo "[deploy_v05_test] Step 4/8A_v04_ref: v0.4.0 baseline reference (MOE_V31=1 SPLIT_PROJ=qkv, v0.5 off)"
-_remote "MAGI2_A2A_I8=0 MAGI2_SPLIT_OUT=0 MAGI2_MOE_V32=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_MOE_V31=1 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --save-out $Q_PARITY_REF"
+_remote "MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_SPLIT_OUT=0 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_MOE_V31=1 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --save-out $Q_PARITY_REF"
 
-echo "[deploy_v05_test] Step 4/8B_moev32_m0: + MoE v3.2 2-pass INT8 Tmp_h (MOE_V32=1 MOE_GU_SIM64=0)"
-_remote "MAGI2_A2A_I8=0 MAGI2_SPLIT_OUT=0 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8B_split_out: v3.1 + Split-Out (MOE_GU_SIM64=0)"
+_remote "MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_MOE_V31=1 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8C_moev32_sim64: + MoE v3.2 1-pass simultaneous Gate+Up 64+64 (MOE_GU_SIM64=1)"
-_remote "MAGI2_A2A_I8=0 MAGI2_SPLIT_OUT=0 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=1 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8C_v05_t1_default: true v0.5 Tier-1 default (MOE_V31=1 MOE_V32=0 MOE_GU_SIM64=1 SPLIT_OUT=1 A2A_I8=0 A2A_FP8=0)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=1 MAGI2_SPLIT_OUT=1 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8D_split_out: + Track E1B tail-split linear_proj/merge_linear (SPLIT_OUT=1)"
-_remote "MAGI2_A2A_I8=0 MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8D_v05_t1_async: 8C + async W_down unpack overlap (MOE_ASYNC_UNPACK=1)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=1 MAGI2_SPLIT_OUT=1 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_MOE_ASYNC_UNPACK=1 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8E_v05_t1_i8h2s: + Track E1 cross-island INT8 grp128 A2A h2s (v0.5 Tier-1)"
-_remote "MAGI2_A2A_I8=h2s MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8E_v05_optin_v32: opt-in MoE v3.2 2-pass INT8 Tmp_h (MOE_V32=1 MOE_GU_SIM64=0, -96 MiB VRAM mode)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_SPLIT_OUT=1 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=0 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8F_v05_t1_i8all: + cross-island INT8 grp128 A2A all (relaxed min-cosine 0.99, exact cosine printed)"
-_remote "MAGI2_A2A_I8=all MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --compare-out $Q_PARITY_REF --min-cosine 0.99"
+echo "[deploy_v05_test] Step 4/8F_v04_t2_ref: v0.4.0 Tier-2 Sparse 0.92 baseline (SPLIT_OUT=0 MOE_GU_SIM64=0)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=0 MAGI2_SPLIT_OUT=0 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --sage-sparse --sage-top-p 0.92 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8G_v05_t2_sp92: + Track E1C step-adaptive sparse top-p=0.92 (v0.5 Tier-2)"
-_remote "MAGI2_A2A_I8=h2s MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --sage-sparse --sage-top-p 0.92 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8G_v05_t2_default: v0.5 Tier-2 Sparse 0.92 (sim64_bf16 + Split-Out, BF16 A2A)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=1 MAGI2_SPLIT_OUT=1 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=0 MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --sage-sparse --sage-top-p 0.92 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
-echo "[deploy_v05_test] Step 4/8H_v05_t2_async: + Track E2 async W_down unpack overlap on copy stream (MOE_ASYNC_UNPACK=1)"
-_remote "MAGI2_A2A_I8=h2s MAGI2_SPLIT_OUT=1 MAGI2_MOE_V32=1 MAGI2_MOE_GU_SIM64=0 MAGI2_MOE_ASYNC_UNPACK=1 MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --sage-sparse --sage-top-p 0.92 --compare-out $Q_PARITY_REF --min-cosine 0.995"
+echo "[deploy_v05_test] Step 4/8H_v05_t2_fp8: v0.5 Tier-2 Sparse 0.92 + cross-island FP8 A2A h2s (MAGI2_A2A_FP8=h2s)"
+_remote "MAGI2_MOE_V31=1 MAGI2_MOE_V32=0 MAGI2_MOE_GU_SIM64=1 MAGI2_SPLIT_OUT=1 MAGI2_A2A_I8=0 MAGI2_A2A_FP8=h2s MAGI2_MOE_ASYNC_UNPACK=0 MAGI2_SPLIT_PROJ=qkv MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_SAGE_STEP_SCHEDULE=0 torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py --models-root \"\$MAGI2_MODELS_DIR\" --epb 32 --sage-sparse --sage-top-p 0.92 --compare-out $Q_PARITY_REF --min-cosine 0.995"
 
 echo "[deploy_v05_test] ALL v0.5 GATES PASSED!"

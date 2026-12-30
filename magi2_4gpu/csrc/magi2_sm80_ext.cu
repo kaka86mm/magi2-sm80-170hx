@@ -68,24 +68,28 @@ static inline void ensure_sm80_lut_on_dev(int dev) {
 }
 
 // v0.3 Track C3a: FP8 E4M3 per-128-elem group pack/unpack (defined below, used by DualIslandA2A::run_fp8)
-__global__ void k_sm80_bf16_to_fp8_grp128(const uint16_t* __restrict__ In_bf16,
-                                          uint8_t* __restrict__ Out_fp8,
-                                          __half* __restrict__ Scales_f16,
-                                          int64_t n_groups);
-__global__ void k_sm80_fp8_to_bf16_grp128(const uint8_t* __restrict__ In_fp8,
-                                          const __half* __restrict__ Scales_f16,
-                                          uint16_t* __restrict__ Out_bf16,
-                                          int64_t n_groups);
+__global__ void __launch_bounds__(256) k_sm80_bf16_to_fp8_grp128(
+    const uint16_t* __restrict__ In_bf16,
+    uint8_t* __restrict__ Out_fp8,
+    __half* __restrict__ Scales_f16,
+    int64_t n_groups);
+__global__ void __launch_bounds__(256) k_sm80_fp8_to_bf16_grp128(
+    const uint8_t* __restrict__ In_fp8,
+    const __half* __restrict__ Scales_f16,
+    uint16_t* __restrict__ Out_bf16,
+    int64_t n_groups);
 
 // v0.5 Track E1: INT8 grp128 per-128-elem group pack/unpack (defined below, used by DualIslandA2A::run_i8)
-__global__ void k_sm80_bf16_to_i8_grp128(const uint16_t* __restrict__ In_bf16,
-                                         int8_t* __restrict__ Out_i8,
-                                         __half* __restrict__ Scales_f16,
-                                         int64_t n_groups);
-__global__ void k_sm80_i8_to_bf16_grp128(const int8_t* __restrict__ In_i8,
-                                         const __half* __restrict__ Scales_f16,
-                                         uint16_t* __restrict__ Out_bf16,
-                                         int64_t n_groups);
+__global__ void __launch_bounds__(256) k_sm80_bf16_to_i8_grp128(
+    const uint16_t* __restrict__ In_bf16,
+    int8_t* __restrict__ Out_i8,
+    __half* __restrict__ Scales_f16,
+    int64_t n_groups);
+__global__ void __launch_bounds__(256) k_sm80_i8_to_bf16_grp128(
+    const int8_t* __restrict__ In_i8,
+    const __half* __restrict__ Scales_f16,
+    uint16_t* __restrict__ Out_bf16,
+    int64_t n_groups);
 
 // =========================================================================
 // 1. Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA all_to_all
@@ -604,7 +608,9 @@ struct DualIslandA2A {
   template <bool kInt8>
   void run_compressed(const uint8_t* send, uint8_t* recv, size_t q_bytes, cudaStream_t st) {
     if (q_bytes == 0) return;
-    if ((q_bytes & 255u) != 0) {
+    if ((q_bytes & 255u) != 0 ||
+        (reinterpret_cast<uintptr_t>(send) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(recv) & 7u) != 0) {
       run(send, recv, q_bytes, st);
       return;
     }
@@ -995,7 +1001,7 @@ __global__ void __launch_bounds__(256) k_sm80_bf16_to_i8_grp128(
     for (int off = 16; off > 0; off >>= 1) {
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     }
-    const float sc_f = fminf(fmaxf(amax, 1e-12f) / 127.0f, 65504.0f);
+    const float sc_f = fminf(fmaxf(amax / 127.0f, 5.9604645e-8f), 65504.0f);
     const __half sc_h = __float2half_rn(sc_f);
     const float sc_dec = __half2float(sc_h);
     const float inv_sc = (sc_dec > 0.0f) ? (1.0f / sc_dec) : 0.0f;
@@ -3046,8 +3052,15 @@ void magi2_a2a_run_async(void* handle, const void* send_ptr, void* recv_ptr, siz
 }
 
 void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_fp8 invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
   if (q_bytes == 0) return;
   auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
   ensure_sm80_lut_on_dev(ctx->dev);
   ctx->run_sync_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                     q_bytes, static_cast<cudaStream_t>(stream));
@@ -3055,15 +3068,27 @@ void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_
 
 void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
                              void* caller_stream, int slot_id) {
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_async_fp8 invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
   auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
   ensure_sm80_lut_on_dev(ctx->dev);
   ctx->run_async_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                      q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
 }
 
 void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_i8 invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
   if (q_bytes == 0) return;
-  if (!handle) return;
   auto* ctx = static_cast<DualIslandA2A*>(handle);
   DeviceGuard dg(ctx->dev);
   ctx->run_sync_i8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
@@ -3072,7 +3097,12 @@ void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t
 
 void magi2_a2a_run_async_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
                             void* caller_stream, int slot_id) {
-  if (!handle) return;
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_async_i8 invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
   auto* ctx = static_cast<DualIslandA2A*>(handle);
   DeviceGuard dg(ctx->dev);
   ctx->run_async_i8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
@@ -3105,6 +3135,16 @@ void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* 
 void magi2_bf16_to_i8_grp128(const void* In_bf16, void* Out_i8, void* Scales_f16,
                              int64_t n_groups, void* stream) {
   if (n_groups <= 0) return;
+  if (!In_bf16 || !Out_i8 || !Scales_f16 ||
+      (reinterpret_cast<uintptr_t>(In_bf16) & 7u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_i8) & 3u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Scales_f16) & 1u) != 0) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_bf16_to_i8_grp128 invalid args: In_bf16=%p (8B) Out_i8=%p (4B) "
+            "Scales_f16=%p (2B) n_groups=%lld\n",
+            In_bf16, Out_i8, Scales_f16, static_cast<long long>(n_groups));
+    std::abort();
+  }
   const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
   k_sm80_bf16_to_i8_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint16_t*>(In_bf16), static_cast<int8_t*>(Out_i8),
@@ -3115,6 +3155,16 @@ void magi2_bf16_to_i8_grp128(const void* In_bf16, void* Out_i8, void* Scales_f16
 void magi2_i8_to_bf16_grp128(const void* In_i8, const void* Scales_f16, void* Out_bf16,
                              int64_t n_groups, void* stream) {
   if (n_groups <= 0) return;
+  if (!In_i8 || !Scales_f16 || !Out_bf16 ||
+      (reinterpret_cast<uintptr_t>(In_i8) & 3u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Scales_f16) & 1u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_bf16) & 7u) != 0) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_i8_to_bf16_grp128 invalid args: In_i8=%p (4B) Scales_f16=%p (2B) "
+            "Out_bf16=%p (8B) n_groups=%lld\n",
+            In_i8, Scales_f16, Out_bf16, static_cast<long long>(n_groups));
+    std::abort();
+  }
   const int grid = static_cast<int>(std::min<int64_t>((n_groups + 7) / 8, 65535));
   k_sm80_i8_to_bf16_grp128<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const int8_t*>(In_i8), static_cast<const __half*>(Scales_f16),
@@ -3557,9 +3607,21 @@ void magi2_h2s_perm_sigmoid_gate_chunk_strided(const void* Recv_chunk, const voi
                                                int out_h_loc_tot, int out_h_lo,
                                                int h_cnt, int D, void* stream) {
   if (s <= 0 || ws <= 0 || h_cnt <= 0) return;
+  if (D > 0 &&
+      (!Recv_chunk || !Perm || !Gate || !Out ||
+       (reinterpret_cast<uintptr_t>(Recv_chunk) & 15u) != 0 ||
+       (reinterpret_cast<uintptr_t>(Out) & 15u) != 0 ||
+       (reinterpret_cast<uintptr_t>(Perm) & 7u) != 0 ||
+       (reinterpret_cast<uintptr_t>(Gate) & 3u) != 0)) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_h2s_perm_sigmoid_gate_chunk_strided invalid ptr args: "
+            "Recv_chunk=%p (16B) Perm=%p (8B) Gate=%p (4B) Out=%p (16B)\n",
+            Recv_chunk, Perm, Gate, Out);
+    std::abort();
+  }
   if (D <= 0 || (D & 7) != 0 || gate_h_loc_tot <= 0 || out_h_loc_tot <= 0 ||
-      gate_h_lo < 0 || gate_h_lo + h_cnt > gate_h_loc_tot ||
-      out_h_lo < 0 || out_h_lo + h_cnt > out_h_loc_tot) {
+      gate_h_lo < 0 || static_cast<int64_t>(gate_h_lo) + h_cnt > gate_h_loc_tot ||
+      out_h_lo < 0 || static_cast<int64_t>(out_h_lo) + h_cnt > out_h_loc_tot) {
     fprintf(stderr,
             "[magi2_sm80] magi2_h2s_perm_sigmoid_gate_chunk_strided invalid args: "
             "s=%d ws=%d gate_h_loc_tot=%d gate_h_lo=%d out_h_loc_tot=%d out_h_lo=%d "

@@ -2,6 +2,7 @@
 """Tier-1 Bit-Exactness & Microbenchmark Verification for libmagi2_sm80.so on CMP 170HX."""
 import os
 import sys
+import tempfile
 from pathlib import Path
 import numpy as np
 import torch
@@ -2015,6 +2016,8 @@ def main():
     i8_u8_36a, sc_i8_36a = sm80_ext.bf16_to_i8_grp128_cpp(x_i8q_36a)
     assert i8_u8_36a.dtype == torch.int8 and sc_i8_36a.dtype == torch.float16
     out_i8_36a = sm80_ext.i8_to_bf16_grp128_cpp(i8_u8_36a, sc_i8_36a)
+    q_dec_i8 = out_i8_36a
+    assert q_dec_i8[0:8].abs().max().item() == 0.0, "[36a] zero input rows must stay exact 0.0"
     assert torch.isfinite(out_i8_36a.float()).all(), "[36a] INT8 pack/unpack produced NaN/Inf"
     fp8_u8_36a, sc_fp8_36a = sm80_ext.bf16_to_fp8_grp128_cpp(x_i8q_36a)
     assert fp8_u8_36a.dtype == torch.uint8 and sc_fp8_36a.dtype == torch.float16
@@ -2090,7 +2093,27 @@ def main():
         [out_012_36b.view(s_36b, ws_36b, 12, D_36b), out_3_36b.view(s_36b, ws_36b, 4, D_36b)], dim=2
     ).reshape(s_36b, ws_36b * gate_h_loc_tot_36b, D_36b)
     assert torch.equal(out_cat_36b, out_ref_36b), "[36b] strided H2S gate not bit-exact vs chunked reference!"
-    print("[36b] strided H2S sigmoid gate (out_h_loc_tot 12+4 vs gate 16): BIT-EXACT 4/4 chunks", flush=True)
+    # Also verify 2D out shape [rows, 4*12*D] (matching w4a8_ep4.py fast path).
+    out_012_2d_36b = torch.empty((s_36b, ws_36b * 12 * D_36b), dtype=torch.bfloat16, device=dev)
+    for ci_36b in range(3):
+        sm80_ext.h2s_perm_sigmoid_gate_chunk_strided_cpp(
+            recv_c_36b[ci_36b], perm_36b, gate_36b, out_012_2d_36b,
+            gate_h_loc_tot=gate_h_loc_tot_36b, gate_h_lo=ci_36b * 4,
+            out_h_loc_tot=12, out_h_lo=ci_36b * 4,
+        )
+    out_3_2d_36b = torch.empty((s_36b, ws_36b * 4 * D_36b), dtype=torch.bfloat16, device=dev)
+    sm80_ext.h2s_perm_sigmoid_gate_chunk_strided_cpp(
+        recv_c_36b[3], perm_36b, gate_36b, out_3_2d_36b,
+        gate_h_loc_tot=gate_h_loc_tot_36b, gate_h_lo=12,
+        out_h_loc_tot=4, out_h_lo=0,
+    )
+    out_cat_2d_36b = torch.cat(
+        [out_012_2d_36b.view(s_36b, ws_36b, 12, D_36b), out_3_2d_36b.view(s_36b, ws_36b, 4, D_36b)], dim=2
+    ).reshape(s_36b, ws_36b * gate_h_loc_tot_36b * D_36b)
+    assert torch.equal(
+        out_cat_2d_36b, out_ref_36b.reshape(s_36b, ws_36b * gate_h_loc_tot_36b * D_36b)
+    ), "[36b] 2D out strided H2S gate not bit-exact vs reference!"
+    print("[36b] strided H2S sigmoid gate (out_h_loc_tot 12+4 vs gate 16): BIT-EXACT 4/4 chunks (3D + 2D out)", flush=True)
 
     # 37. v0.5 Track E1B — Tail-Split W_proj (d_h=128) & W_merge (d_h=512) K-Split Parity
     M_37, N_37, K_37 = 256, 512, 8192
@@ -2143,7 +2166,7 @@ def main():
         )
         assert cos_37 >= 0.9999, f"[37] {tag_37} split vs full cosine too low: {cos_37}"
 
-    # 38. v0.5 Track E2 — MoE v3.2 (mode=0 2-pass 128x128 AND mode=1 1-pass sim64) Parity + 540p Microbench
+    # 38. v0.5 Track E2 — MoE v3.2 (mode=0 2-pass 128x128, mode=1 1-pass sim64, mode=2 1-pass sim64_bf16) Parity + 540p Microbench
     # [38a] Non-identity e_ids, non-divisible counts + empty expert + tail rows, indirect & contiguous
     S_38, M_38, E_38, lE_38 = 1024, 2560, 32, 32
     D_in_38, D_exp_38, D_out_38 = 512, 2048, 512
@@ -2265,7 +2288,84 @@ def main():
         assert cos_v31_cont_38 >= thr_v31_38, f"[38a] mode={mode_38} contiguous cos_v31 too low: {cos_v31_cont_38}"
         assert cos_f32_cont_38 >= 0.9985, f"[38a] mode={mode_38} contiguous cos_f32 too low: {cos_f32_cont_38}"
 
-    # [38b] Single-batch 540p microbench: v3.1 (BF16 Tmp_h) vs v3.2 mode=0 (INT8 128x128) vs mode=1 (sim64)
+    # [38a-2] Generic FWHT (D_exp=1024) with strict subset B < lE (8 of 16 active experts) for mode 0/1/2
+    S_sub, M_sub, lE_sub, B_sub = 256, 512, 16, 8
+    D_in_sub, D_exp_sub, D_out_sub = 512, 1024, 512
+    e_ids_sub = torch.randperm(lE_sub, dtype=torch.int32, device=dev)[:B_sub].contiguous()
+    assert int(e_ids_sub.numel()) == B_sub and B_sub < lE_sub
+    w_gu_i8_sub = torch.randint(-127, 128, (B_sub, 2 * D_exp_sub, D_in_sub), dtype=torch.int8, device=dev)
+    gu_sc_sub = torch.randn((lE_sub, 2 * D_exp_sub), dtype=torch.float32, device=dev) * 0.02
+    w_dn_i8_sub = torch.randint(-127, 128, (B_sub, D_out_sub, D_exp_sub), dtype=torch.int8, device=dev)
+    dn_sc_sub = torch.randn((lE_sub, D_out_sub), dtype=torch.float32, device=dev) * 0.02
+    x_sub = torch.randn((S_sub, D_in_sub), dtype=torch.bfloat16, device=dev) * 0.3
+    head_x_i8_sub, head_x_sc_sub = sm80_ext.fwht256_to_i8_blk256_cpp(x_sub)
+    counts_sub = [80, 0, 120, 48, 0, 64, 100, 100]
+    assert len(counts_sub) == B_sub and sum(counts_sub) == M_sub
+    tab_sub = build_tile_table_bm64_fast(counts_sub, dev, bm=128)
+    sorted_toks_sub = torch.randint(0, S_sub, (M_sub,), dtype=torch.int32, device=dev)
+    sorted_wts_sub = torch.rand((M_sub,), dtype=torch.float32, device=dev) / B_sub
+    # Exact FP32 reference with generic FWHT-256 blocks over D_exp=1024
+    h256_sub = get_hadamard(256, dev).float()
+    x_rot_f_sub = (x_sub.float().reshape(S_sub, D_in_sub // 256, 256) @ h256_sub).reshape(S_sub, D_in_sub)
+    w_gu_ref_sub = w_gu_i8_sub.float() * gu_sc_sub.index_select(0, e_ids_sub.long()).unsqueeze(2)
+    w_dn_ref_sub = w_dn_i8_sub.float() * dn_sc_sub.index_select(0, e_ids_sub.long()).unsqueeze(2)
+    out_ref_f32_sub = torch.zeros((S_sub, D_out_sub), dtype=torch.float32, device=dev)
+    prev_tf32_sub = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        row_off_sub = 0
+        for e_local_sub, cnt_sub in enumerate(counts_sub):
+            r0_sub, r1_sub = row_off_sub, row_off_sub + cnt_sub
+            row_off_sub = r1_sub
+            if cnt_sub == 0:
+                continue
+            t_e_sub = sorted_toks_sub[r0_sub:r1_sub].long()
+            gu_sub = x_rot_f_sub.index_select(0, t_e_sub) @ w_gu_ref_sub[e_local_sub].t()
+            g_sub = gu_sub[:, :D_exp_sub].clamp(max=7.0)
+            u_sub = gu_sub[:, D_exp_sub:].clamp(min=-7.0, max=7.0)
+            h_sub = g_sub * torch.sigmoid(1.702 * g_sub) * (u_sub + 1.0)
+            h_rot_sub = (h_sub.reshape(-1, D_exp_sub // 256, 256) @ h256_sub).reshape(-1, D_exp_sub)
+            y_sub = h_rot_sub @ w_dn_ref_sub[e_local_sub].t()
+            out_ref_f32_sub.index_add_(0, t_e_sub, y_sub * sorted_wts_sub[r0_sub:r1_sub].unsqueeze(1))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32_sub
+    tmp_h_bf16_sub = torch.empty((M_sub, D_exp_sub), dtype=torch.bfloat16, device=dev)
+    tmp_h_i8_sub = torch.empty((M_sub, D_exp_sub), dtype=torch.int8, device=dev)
+    tmp_h_sc0_sub = torch.empty((M_sub, D_exp_sub // 128), dtype=torch.float16, device=dev)
+    tmp_h_sc1_sub = torch.empty((M_sub, D_exp_sub // 64), dtype=torch.float16, device=dev)
+    for mode_sub in (0, 1, 2):
+        out_v32_sub = torch.zeros((S_sub, D_out_sub), dtype=torch.float32, device=dev)
+        if mode_sub == 2:
+            h_i8_sub, h_sc_sub = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_sub, head_x_sc_sub, w_gu_i8_sub, gu_sc_sub, e_ids_sub, tab_sub,
+                tok_idx=sorted_toks_sub, tmp_h_bf16=tmp_h_bf16_sub, max_rows=M_sub, mode=2,
+            )
+        elif mode_sub == 0:
+            h_i8_sub, h_sc_sub = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_sub, head_x_sc_sub, w_gu_i8_sub, gu_sc_sub, e_ids_sub, tab_sub,
+                tok_idx=sorted_toks_sub, tmp_h_i8=tmp_h_i8_sub, tmp_h_sc_f16=tmp_h_sc0_sub,
+                max_rows=M_sub, mode=0,
+            )
+        else:
+            h_i8_sub, h_sc_sub = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_sub, head_x_sc_sub, w_gu_i8_sub, gu_sc_sub, e_ids_sub, tab_sub,
+                tok_idx=sorted_toks_sub, tmp_h_i8=tmp_h_i8_sub, tmp_h_sc_f16=tmp_h_sc1_sub,
+                max_rows=M_sub, mode=1,
+            )
+        sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            h_i8_sub, h_sc_sub, w_dn_i8_sub, dn_sc_sub, e_ids_sub, tab_sub,
+            out_buf=out_v32_sub, tok_idx=sorted_toks_sub, wts=sorted_wts_sub,
+        )
+        assert torch.isfinite(out_v32_sub).all(), f"[38a] generic FWHT D_exp=1024 mode={mode_sub} non-finite"
+        cos_sub = F.cosine_similarity(out_v32_sub.flatten(), out_ref_f32_sub.flatten(), dim=0).item()
+        print(
+            f"[38a] generic FWHT D_exp=1024 subset B={B_sub}/{lE_sub} mode={mode_sub} "
+            f"cos_f32={cos_sub:.6f}",
+            flush=True,
+        )
+        assert cos_sub >= 0.9985, f"[38a] generic FWHT D_exp=1024 mode={mode_sub} cos too low: {cos_sub}"
+
+    # [38b] Single-batch 540p microbench: v3.1 (BF16 Tmp_h) vs v3.2 mode=0 (INT8 128x128) vs mode=1 (sim64) vs mode=2 (sim64_bf16)
     S_38b, M_38b, E_38b = 32344, 32344, 32
     D_in_38b, D_exp_38b, D_out_38b = 512, 2048, 512
     counts_38b = [int(1010 + ((e * 137) % 41) - 20) for e in range(E_38b)]
@@ -2334,6 +2434,130 @@ def main():
         f"v3.2 mode=0={ms_v32m0_38b:.2f}ms ({tops_v32m0_38b:.1f} TOPS, {ms_v31_38b / ms_v32m0_38b:.2f}x) | "
         f"v3.2 mode=1 sim64={ms_v32m1_38b:.2f}ms ({tops_v32m1_38b:.1f} TOPS, {ms_v31_38b / ms_v32m1_38b:.2f}x) | "
         f"v3.2 mode=2 sim64_bf16={ms_v32m2_38b:.2f}ms ({tops_v32m2_38b:.1f} TOPS, {ms_v31_38b / ms_v32m2_38b:.2f}x)",
+        flush=True,
+    )
+
+    # 39. v0.5 /dev/shm strip IPC + dedicated unpack-stream async W_down parity stress
+    # [39a] M2ST BF16 strip round-trip, invalid-magic rejection, ffmpeg preset validation
+    from magi2_4gpu import run_4gpu as _r4
+    with tempfile.TemporaryDirectory() as _td_39:
+        _tdp_39 = Path(_td_39)
+        dec_39 = torch.randn((3, 4, 32, 40), dtype=torch.bfloat16, device=dev)
+        wy_39 = torch.linspace(0.0, 1.0, 32, dtype=torch.float32, device=dev)
+        _sp_39 = _tdp_39 / "strip_39.bin"
+        _r4._write_strip_bin(_sp_39, 2, 4, dec_39, wy_39)
+        assert _sp_39.read_bytes()[:4] == b"M2ST", "[39a] strip magic M2ST missing"
+        y0_39, y1_39, dec_rd_39, wy_rd_39 = _r4._read_strip_bin(_sp_39)
+        assert (y0_39, y1_39) == (2, 4), f"[39a] strip bounds mismatch: {(y0_39, y1_39)}"
+        assert torch.equal(dec_rd_39, dec_39.cpu()), "[39a] BF16 strip round-trip not bit-exact"
+        assert torch.equal(wy_rd_39, wy_39.cpu()), "[39a] wy strip round-trip not bit-exact"
+        _bad_39 = _tdp_39 / "strip_39_bad.bin"
+        _raw_39 = bytearray(_sp_39.read_bytes())
+        _raw_39[0:4] = b"XXXX"
+        _bad_39.write_bytes(bytes(_raw_39))
+        _bad_rejected_39 = False
+        try:
+            _r4._read_strip_bin(_bad_39)
+        except (RuntimeError, ValueError):
+            _bad_rejected_39 = True
+        assert _bad_rejected_39, "[39a] invalid M2ST magic was not rejected"
+        _old_preset_39 = os.environ.get("MAGI2_FFMPEG_PRESET")
+        try:
+            os.environ["MAGI2_FFMPEG_PRESET"] = "bogus-preset-39"
+            _preset_rejected_39 = False
+            try:
+                _r4._save_mp4(
+                    np.zeros((1, 4, 4, 3), dtype=np.uint8),
+                    np.zeros((16,), dtype=np.float32),
+                    12.5,
+                    16000,
+                    _tdp_39 / "x.mp4",
+                )
+            except ValueError:
+                _preset_rejected_39 = True
+            assert _preset_rejected_39, "[39a] invalid MAGI2_FFMPEG_PRESET was not rejected"
+            os.environ["MAGI2_FFMPEG_PRESET"] = "veryfast"
+            assert _r4._resolve_ffmpeg_preset() == "veryfast"
+        finally:
+            if _old_preset_39 is None:
+                os.environ.pop("MAGI2_FFMPEG_PRESET", None)
+            else:
+                os.environ["MAGI2_FFMPEG_PRESET"] = _old_preset_39
+        print("[39a] M2ST strip round-trip + magic rejection + ffmpeg preset validation: OK", flush=True)
+
+    # [39b] Dedicated _unpack_stream 2-stream W_down async unpack + mode=2 sim64_bf16 stress
+    S_39b, M_39b, E_39b = 256, 512, 32
+    D_in_39b, D_exp_39b, D_out_39b = 512, 2048, 512
+    cb_39b = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    e_ids_39b = torch.arange(E_39b, dtype=torch.int32, device=dev)
+    gu_q_39b = torch.randint(0, 256, (E_39b, 2 * D_exp_39b, D_in_39b // 2), dtype=torch.uint8, device=dev)
+    gu_sr_39b = torch.randn((E_39b, 2 * D_exp_39b, D_in_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc_39b = torch.randn((E_39b, 2 * D_exp_39b), dtype=torch.float32, device=dev) * 0.02
+    dn_q_39b = torch.randint(0, 256, (E_39b, D_out_39b, D_exp_39b // 2), dtype=torch.uint8, device=dev)
+    dn_sr_39b = torch.randn((E_39b, D_out_39b, D_exp_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc_39b = torch.randn((E_39b, D_out_39b), dtype=torch.float32, device=dev) * 0.02
+    counts_39b = [int(14 + (e * 7) % 9) for e in range(E_39b)]
+    counts_39b[-1] += M_39b - sum(counts_39b)
+    assert sum(counts_39b) == M_39b and all(c >= 0 for c in counts_39b)
+    tab_39b = build_tile_table_bm64_fast(counts_39b, dev, bm=128)
+    sorted_toks_39b = torch.randint(0, S_39b, (M_39b,), dtype=torch.int32, device=dev)
+    sorted_wts_39b = torch.rand((M_39b,), dtype=torch.float32, device=dev) / E_39b
+    head_x_i8_39b = torch.randint(-127, 128, (S_39b, D_in_39b), dtype=torch.int8, device=dev)
+    head_x_sc_39b = torch.rand((S_39b,), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    tmp_h_bf16_39b = torch.empty((M_39b, D_exp_39b), dtype=torch.bfloat16, device=dev)
+    h_i8_39b = torch.empty((M_39b, D_exp_39b), dtype=torch.int8, device=dev)
+    h_sc_39b = torch.empty((M_39b,), dtype=torch.float32, device=dev)
+    w_gu_buf_39b = torch.empty((E_39b, 2 * D_exp_39b, D_in_39b), dtype=torch.int8, device=dev)
+    w_dn_buf_39b = torch.empty((E_39b, D_out_39b, D_exp_39b), dtype=torch.int8, device=dev)
+    out_sync_39b = torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev)
+    out_async_39b = torch.zeros((S_39b, D_out_39b), dtype=torch.float32, device=dev)
+    # Synchronous reference (no unpack-stream overlap)
+    w_gu_sync_39b = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_39b, gu_sr_39b, cb_39b, e_ids_39b, out_buf=w_gu_buf_39b)
+    w_dn_sync_39b = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_39b, dn_sr_39b, cb_39b, e_ids_39b, out_buf=w_dn_buf_39b)
+    hi8_sync_39b, hsc_sync_39b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+        head_x_i8_39b, head_x_sc_39b, w_gu_sync_39b, gu_sc_39b, e_ids_39b, tab_39b,
+        tok_idx=sorted_toks_39b, tmp_h_bf16=tmp_h_bf16_39b,
+        out_h_i8=h_i8_39b, out_h_scales=h_sc_39b, max_rows=M_39b, mode=2,
+    )
+    sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+        hi8_sync_39b, hsc_sync_39b, w_dn_sync_39b, dn_sc_39b, e_ids_39b, tab_39b,
+        out_buf=out_sync_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
+    )
+    main_s_39b = torch.cuda.current_stream(dev)
+    unpack_s_39b = torch.cuda.Stream(device=dev)
+    ev_start_39b = torch.cuda.Event(enable_timing=False)
+    ev_done_39b = torch.cuda.Event(enable_timing=False)
+    for it_39b in range(16):
+        out_async_39b.zero_()
+        w_gu_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
+            gu_q_39b, gu_sr_39b, cb_39b, e_ids_39b, out_buf=w_gu_buf_39b
+        )
+        ev_start_39b.record(main_s_39b)
+        unpack_s_39b.wait_event(ev_start_39b)
+        e_ids_39b.record_stream(unpack_s_39b)
+        w_dn_buf_39b.record_stream(unpack_s_39b)
+        with torch.cuda.stream(unpack_s_39b):
+            w_dn_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
+                dn_q_39b, dn_sr_39b, cb_39b, e_ids_39b, out_buf=w_dn_buf_39b
+            )
+            ev_done_39b.record(unpack_s_39b)
+        hi8_39b, hsc_39b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+            head_x_i8_39b, head_x_sc_39b, w_gu_39b, gu_sc_39b, e_ids_39b, tab_39b,
+            tok_idx=sorted_toks_39b, tmp_h_bf16=tmp_h_bf16_39b,
+            out_h_i8=h_i8_39b, out_h_scales=h_sc_39b, max_rows=M_39b, mode=2,
+        )
+        main_s_39b.wait_event(ev_done_39b)
+        sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            hi8_39b, hsc_39b, w_dn_39b, dn_sc_39b, e_ids_39b, tab_39b,
+            out_buf=out_async_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
+        )
+        torch.cuda.synchronize(dev)
+        assert torch.isfinite(out_async_39b).all(), f"[39b] iter={it_39b} async output non-finite"
+        assert torch.equal(out_async_39b, out_sync_39b), (
+            f"[39b] iter={it_39b} 2-stream async W_down unpack diverged from sync reference"
+        )
+    print(
+        "[39b] dedicated unpack stream + mode=2 sim64_bf16 async W_down: 16/16 iterations bit-exact",
         flush=True,
     )
 

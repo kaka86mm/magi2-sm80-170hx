@@ -18,6 +18,7 @@
 #include "magi2_sm80_abi.h"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -2680,6 +2681,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_v32(
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
 
@@ -2864,7 +2866,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_v32(
         for (int off = 16; off >= 1; off >>= 1) {
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         }
-        const float sc_f = fminf(fmaxf(amax, 1e-12f) / 127.0f, 65504.0f);
+        const float sc_f = fminf(fmaxf(amax / 127.0f, 5.9604645e-8f), 65504.0f);
         const __half sc_h = __float2half_rn(sc_f);
         const float sc_dec = __half2float(sc_h);
         const float inv_sc = (sc_dec > 0.0f) ? (1.0f / sc_dec) : 0.0f;
@@ -2919,16 +2921,20 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
   const int warp_m = warp >> 1;  // 0..3 (32 rows = 2 M-tiles each)
   const int warp_n = warp & 1;   // 0..1 (32 gate cols + 32 up cols each)
 
-  const int n_blk = blockIdx.x / num_tiles;
-  const int t_lin = blockIdx.x - n_blk * num_tiles;
-  // L2 swizzle: group 4 consecutive M-tiles so expert W stays hot in L2.
-  const int gm = t_lin >> 2;
-  const int gm_start = gm << 2;
-  const int gm_len = (num_tiles - gm_start < 4) ? (num_tiles - gm_start) : 4;
-  const int tile_id = gm_start + ((t_lin - gm_start + n_blk) % gm_len);
+  // 2D G=8 L2-swizzle: bijection over [0, num_tiles) x [0, num_nblk).
+  // All num_nblk N-blocks share A; 8 consecutive M-tiles share W_gu in L2.
+  const int num_nblk = D_exp >> 6;
+  const int total_grp_ctas = num_nblk << 3;  // 8 M-tiles per L2 group
+  const int gm = blockIdx.x / total_grp_ctas;
+  const int gm_start = gm << 3;
+  const int gm_len = (num_tiles - gm_start < 8) ? (num_tiles - gm_start) : 8;
+  const int rem = blockIdx.x - gm * total_grp_ctas;
+  const int n_blk = rem / gm_len;
+  const int tile_id = gm_start + (rem - n_blk * gm_len);
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
 
@@ -3047,7 +3053,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
     pst = (pst == 2) ? 0 : (pst + 1);
   }
 
-  // sA (24 KiB) is now free: reuse first 16 KiB as sOut [128, 64] bf16.
+  // sA (24 KiB) is now free: reuse first 18 KiB as sOut [128, 72] bf16 (padded stride).
   __syncthreads();
   uint16_t* sOut = reinterpret_cast<uint16_t*>(smem);
 
@@ -3088,9 +3094,9 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
       const float u1 = static_cast<float>(acc[mt][idx + 4][1]) * xs0 * wu1;
       const float u2 = static_cast<float>(acc[mt][idx + 4][2]) * xs1 * wu0;
       const float u3 = static_cast<float>(acc[mt][idx + 4][3]) * xs1 * wu1;
-      *reinterpret_cast<uint32_t*>(sOut + r0 * 64 + col_w) =
+      *reinterpret_cast<uint32_t*>(sOut + r0 * 72 + col_w) =
           pack_bf16x2_rn(swiglu7_f32(g0, u0), swiglu7_f32(g1, u1));
-      *reinterpret_cast<uint32_t*>(sOut + r1 * 64 + col_w) =
+      *reinterpret_cast<uint32_t*>(sOut + r1 * 72 + col_w) =
           pack_bf16x2_rn(swiglu7_f32(g2, u2), swiglu7_f32(g3, u3));
     }
   }
@@ -3102,7 +3108,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
 #pragma unroll 1
   for (int k = 0; k < 8; ++k) {
     const int row = k * 16 + hwarp;
-    const uint2 v = reinterpret_cast<const uint2*>(sOut + row * 64)[hlane];
+    const uint2 v = reinterpret_cast<const uint2*>(sOut + row * 72)[hlane];
     const float f0 = __uint_as_float(v.x << 16);
     const float f1 = __uint_as_float(v.x & 0xFFFF0000u);
     const float f2 = __uint_as_float(v.y << 16);
@@ -3112,7 +3118,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
     for (int off = 8; off >= 1; off >>= 1) {
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     }
-    const float sc_f = fminf(fmaxf(amax, 1e-12f) / 127.0f, 65504.0f);
+    const float sc_f = fminf(fmaxf(amax / 127.0f, 5.9604645e-8f), 65504.0f);
     const __half sc_h = __float2half_rn(sc_f);
     const float sc_dec = __half2float(sc_h);
     const float inv_sc = (sc_dec > 0.0f) ? (1.0f / sc_dec) : 0.0f;
@@ -3171,6 +3177,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64_bf1
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
 
@@ -3287,7 +3294,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64_bf1
     pst = (pst == 2) ? 0 : (pst + 1);
   }
 
-  // sA (24 KiB) is now free: reuse first 16 KiB as sOut [128, 64] bf16.
+  // sA (24 KiB) is now free: reuse first 18 KiB as sOut [128, 72] bf16 (padded stride).
   __syncthreads();
   uint16_t* sOut = reinterpret_cast<uint16_t*>(smem);
 
@@ -3328,9 +3335,9 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64_bf1
       const float u1 = static_cast<float>(acc[mt][idx + 4][1]) * xs0 * wu1;
       const float u2 = static_cast<float>(acc[mt][idx + 4][2]) * xs1 * wu0;
       const float u3 = static_cast<float>(acc[mt][idx + 4][3]) * xs1 * wu1;
-      *reinterpret_cast<uint32_t*>(sOut + r0 * 64 + col_w) =
+      *reinterpret_cast<uint32_t*>(sOut + r0 * 72 + col_w) =
           pack_bf16x2_rn(swiglu7_f32(g0, u0), swiglu7_f32(g1, u1));
-      *reinterpret_cast<uint32_t*>(sOut + r1 * 64 + col_w) =
+      *reinterpret_cast<uint32_t*>(sOut + r1 * 72 + col_w) =
           pack_bf16x2_rn(swiglu7_f32(g2, u2), swiglu7_f32(g3, u3));
     }
   }
@@ -3346,7 +3353,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64_bf1
     if (m0 + row < row_end) {
       *reinterpret_cast<uint4*>(
           Out_h_bf16 + static_cast<int64_t>(m0 + row) * D_exp + g_col_base) =
-          *reinterpret_cast<const uint4*>(sOut + row * 64 + c8 * 8);
+          *reinterpret_cast<const uint4*>(sOut + row * 72 + c8 * 8);
     }
   }
 }
@@ -3424,7 +3431,7 @@ __global__ void __launch_bounds__(256) k_sm80_fwht256_i8_to_i8_generic(
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int n_grp = D >> 8;
-  const int sc_stride = (D * kScPer256) >> 8;
+  const int sc_stride = (D >> 8) * kScPer256;
   const int sub = (kScPer256 == 2) ? (lane >> 4) : (lane >> 3);
 
   // Pass 1: find row max after FWHT-256
@@ -4009,6 +4016,42 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
             D_in, D_exp, mode);
     std::abort();
   }
+  const int grid_nblk = (mode == 0) ? (D_exp >> 7) : (D_exp >> 6);
+  if (static_cast<int64_t>(num_tiles) * grid_nblk > INT32_MAX) {
+    fprintf(stderr,
+            "[magi2_moe_int8] gate_up_v32 grid overflow: num_tiles=%d num_nblk=%d\n",
+            num_tiles, grid_nblk);
+    std::abort();
+  }
+  const bool need_sc = (mode == 0 || mode == 1);
+  if (!Head_x_i8 || !Head_x_scales || !W_gu_i8 || !W_gu_sc || !E_ids || !Tile_table ||
+      !Tmp_h_i8 || !Out_h_i8 || !Out_h_scales || (need_sc && !Tmp_h_sc_f16)) {
+    fprintf(stderr,
+            "[magi2_moe_int8] gate_up_v32 NULL ptr: Head_x_i8=%p Head_x_scales=%p W_gu_i8=%p "
+            "W_gu_sc=%p E_ids=%p Tile_table=%p Tmp_h_i8=%p Tmp_h_sc_f16=%p Out_h_i8=%p "
+            "Out_h_scales=%p mode=%d\n",
+            Head_x_i8, Head_x_scales, W_gu_i8, W_gu_sc, E_ids, Tile_table, Tmp_h_i8,
+            Tmp_h_sc_f16, Out_h_i8, Out_h_scales, mode);
+    std::abort();
+  }
+  if (Tmp_h_i8 == Out_h_i8) {
+    fprintf(stderr, "[magi2_moe_int8] gate_up_v32 alias hazard: Tmp_h_i8 == Out_h_i8 (%p)\n",
+            Tmp_h_i8);
+    std::abort();
+  }
+  const uintptr_t tmp_align = (mode == 2) ? 15u : 7u;
+  if ((reinterpret_cast<uintptr_t>(Head_x_i8) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_gu_i8) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Tmp_h_i8) & tmp_align) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_h_i8) & 7u) != 0 ||
+      (need_sc && (reinterpret_cast<uintptr_t>(Tmp_h_sc_f16) & 1u) != 0)) {
+    fprintf(stderr,
+            "[magi2_moe_int8] gate_up_v32 misaligned ptr: Head_x_i8=%p (16B) W_gu_i8=%p (16B) "
+            "Tmp_h_i8=%p (%s) Out_h_i8=%p (8B) Tmp_h_sc_f16=%p (2B) mode=%d\n",
+            Head_x_i8, W_gu_i8, Tmp_h_i8, (mode == 2) ? "16B" : "8B", Out_h_i8,
+            Tmp_h_sc_f16, mode);
+    std::abort();
+  }
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
   const bool track = (dev >= 0 && dev < 32);
@@ -4106,15 +4149,9 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
           static_cast<uint16_t*>(Tmp_h_i8), D_in, D_exp);
     }
     CK_CUDA(cudaGetLastError());
-    if (D_exp == 2048) {
-      k_sm80_fwht256_to_i8_d2048<<<M, 256, 0, st>>>(
-          static_cast<const uint16_t*>(Tmp_h_i8), static_cast<int8_t*>(Out_h_i8),
-          static_cast<float*>(Out_h_scales), M, static_cast<int64_t>(D_exp));
-    } else {
-      k_sm80_fwht256_to_i8_generic<<<M, 256, 0, st>>>(
-          static_cast<const uint16_t*>(Tmp_h_i8), static_cast<int8_t*>(Out_h_i8),
-          static_cast<float*>(Out_h_scales), M, D_exp, static_cast<int64_t>(D_exp));
-    }
+    launch_fwht256_to_i8_pertok(
+        static_cast<const uint16_t*>(Tmp_h_i8), static_cast<int8_t*>(Out_h_i8),
+        static_cast<float*>(Out_h_scales), M, D_exp, static_cast<int64_t>(D_exp), st);
     CK_CUDA(cudaGetLastError());
     return;
   }

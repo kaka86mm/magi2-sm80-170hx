@@ -183,12 +183,12 @@ def sm80_split_proj_enabled() -> bool:
 
 def sm80_a2a_i8_mode() -> str:
     """v0.5 cross-island INT8 grp128 DualIslandA2A mode: 'off' (default), 'h2s', or 'all'."""
-    if not sm80_cpp_enabled():
+    if not sm80_a2a_enabled():
         return "off"
     val = os.environ.get("MAGI2_A2A_I8", "off").strip().lower()
     if val in ("0", "", "false", "no", "off"):
         return "off"
-    if val == "all":
+    if val in ("all", "both", "full"):
         return "all"
     return "h2s"
 
@@ -550,7 +550,6 @@ def dual_island_all_to_all_i8(recv: Tensor, send: Tensor) -> bool:
     _validate_a2a_tensors(send, recv)
     if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
         return False
-    ensure_lut_init(send.device)
     h = _A2A_HANDLE
     lib = get_lib()
     if not h or lib is None:
@@ -574,7 +573,6 @@ def dual_island_all_to_all_async_i8(recv: Tensor, send: Tensor, slot_id: int) ->
         raise ValueError(f"dual_island_all_to_all_async_i8 slot_id {slot_id} out of range 0..7")
     if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
         return False
-    ensure_lut_init(send.device)
     h = _A2A_HANDLE
     lib = get_lib()
     if not h or lib is None:
@@ -1061,24 +1059,36 @@ def h2s_perm_sigmoid_gate_chunk_strided_cpp(
     """v0.5 strided chunked H2S gate: Recv_chunk [ws, s, h_cnt, D] -> Out with separate Gate/Out head strides."""
     lib = get_lib()
     assert lib is not None
+    assert recv_chunk.is_cuda, "recv_chunk must be a CUDA tensor"
     assert recv_chunk.ndim == 4 and recv_chunk.dtype == torch.bfloat16 and recv_chunk.is_contiguous(), (
         "recv_chunk must be contiguous bfloat16 4D [ws, s, h_cnt, D]"
     )
     ws, s, h_cnt, d = (int(recv_chunk.shape[i]) for i in range(4))
     assert d > 0 and d % 8 == 0, f"D must be positive and divisible by 8; got {d}"
+    dev = recv_chunk.device
+    assert perm.device == dev, f"perm device {perm.device} != {dev}"
+    assert gate.device == dev, f"gate device {gate.device} != {dev}"
+    assert out.device == dev, f"out device {out.device} != {dev}"
     assert perm.dtype == torch.int64 and perm.is_contiguous(), "perm must be contiguous int64"
     assert int(perm.numel()) >= s, f"perm numel {int(perm.numel())} < s {s}"
     assert gate.dtype == torch.float32 and gate.is_contiguous(), "gate must be contiguous float32"
-    assert gate.ndim == 2 and int(gate.shape[0]) >= s and int(gate.shape[1]) >= ws * int(gate_h_loc_tot), (
-        f"gate must be [s, ws*gate_h_loc_tot]; got {tuple(gate.shape)}"
+    assert gate.ndim == 2 and int(gate.shape[0]) >= s and int(gate.shape[1]) == ws * int(gate_h_loc_tot), (
+        f"gate must be [s, ws*gate_h_loc_tot] with exact stride; got {tuple(gate.shape)} expected {ws * int(gate_h_loc_tot)}"
     )
     assert out.dtype == torch.bfloat16 and out.is_contiguous(), "out must be contiguous bfloat16"
     assert out.ndim in (2, 3), "out must be 2D [s, ws*out_h_loc_tot*D] or 3D [s, ws*out_h_loc_tot, D]"
     assert int(out.shape[0]) >= s, f"out shape[0] {int(out.shape[0])} < s {s}"
-    assert int(out.numel()) >= s * ws * int(out_h_loc_tot) * d, "out too small for strided H2S gate"
-    dev = recv_chunk.device
-    for name, t in (("perm", perm), ("gate", gate), ("out", out)):
-        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if out.ndim == 2:
+        exp_out_cols = ws * int(out_h_loc_tot) * d
+        assert int(out.shape[1]) == exp_out_cols, (
+            f"out 2D shape[1] {int(out.shape[1])} != ws*out_h_loc_tot*D {exp_out_cols}"
+        )
+    else:
+        exp_out_shape = (ws * int(out_h_loc_tot), d)
+        got_tail = tuple(int(x) for x in out.shape[1:])
+        assert got_tail == exp_out_shape, (
+            f"out 3D shape[1:] {got_tail} != {exp_out_shape}"
+        )
     assert 0 <= int(gate_h_lo) and int(gate_h_lo) + h_cnt <= int(gate_h_loc_tot), (
         f"gate head bounds violated: gate_h_lo={gate_h_lo}, h_cnt={h_cnt}, gate_h_loc_tot={gate_h_loc_tot}"
     )
@@ -1772,21 +1782,23 @@ def bf16_to_i8_grp128_cpp(
     """v0.5 quantize contiguous BF16 [n_grp, 128] -> INT8 [n_grp, 128] + fp16 scales [n_grp]."""
     lib = get_lib()
     assert lib is not None
+    assert x_bf16.is_cuda, "bf16_to_i8_grp128_cpp requires CUDA input"
+    dev = x_bf16.device
     assert x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous(), (
         "bf16_to_i8_grp128_cpp requires contiguous bfloat16 input"
     )
     assert x_bf16.numel() % 128 == 0, "bf16_to_i8_grp128_cpp requires numel % 128 == 0"
     n_grp = int(x_bf16.numel()) // 128
     if out_i8 is not None:
-        _require_buf(out_i8, n_grp * 128, torch.int8, "out_i8")
+        _require_buf(out_i8, n_grp * 128, torch.int8, "out_i8", device=dev)
         o_i8 = out_i8.view(-1)[: n_grp * 128].view(n_grp, 128)
     else:
-        o_i8 = torch.empty((n_grp, 128), dtype=torch.int8, device=x_bf16.device)
+        o_i8 = torch.empty((n_grp, 128), dtype=torch.int8, device=dev)
     if out_scales is not None:
-        _require_buf(out_scales, n_grp, torch.float16, "out_scales")
+        _require_buf(out_scales, n_grp, torch.float16, "out_scales", device=dev)
         o_sc = out_scales.view(-1)[:n_grp]
     else:
-        o_sc = torch.empty((n_grp,), dtype=torch.float16, device=x_bf16.device)
+        o_sc = torch.empty((n_grp,), dtype=torch.float16, device=dev)
     lib.magi2_bf16_to_i8_grp128(
         x_bf16.data_ptr(), o_i8.data_ptr(), o_sc.data_ptr(), n_grp, _stream_ptr(x_bf16.device)
     )
@@ -1799,7 +1811,8 @@ def i8_to_bf16_grp128_cpp(
     """v0.5 dequantize INT8 [n_grp, 128] + fp16 scales [n_grp] -> BF16."""
     lib = get_lib()
     assert lib is not None
-    ensure_lut_init(x_i8.device)
+    assert x_i8.is_cuda, "i8_to_bf16_grp128_cpp requires CUDA input"
+    dev = x_i8.device
     assert x_i8.dtype == torch.int8 and x_i8.is_contiguous(), (
         "i8_to_bf16_grp128_cpp requires contiguous int8 input"
     )
@@ -1808,12 +1821,12 @@ def i8_to_bf16_grp128_cpp(
     assert scales_f16.dtype == torch.float16 and scales_f16.is_contiguous(), (
         "i8_to_bf16_grp128_cpp requires contiguous float16 scales"
     )
-    _require_buf(scales_f16, n_grp, torch.float16, "scales_f16")
+    _require_buf(scales_f16, n_grp, torch.float16, "scales_f16", device=dev)
     if out_bf16 is not None:
-        _require_buf(out_bf16, n_grp * 128, torch.bfloat16, "out_bf16")
+        _require_buf(out_bf16, n_grp * 128, torch.bfloat16, "out_bf16", device=dev)
         out = out_bf16.view(-1)[: n_grp * 128].view(x_i8.shape)
     else:
-        out = torch.empty(x_i8.shape, dtype=torch.bfloat16, device=x_i8.device)
+        out = torch.empty(x_i8.shape, dtype=torch.bfloat16, device=dev)
     lib.magi2_i8_to_bf16_grp128(
         x_i8.data_ptr(), scales_f16.data_ptr(), out.data_ptr(), n_grp, _stream_ptr(x_i8.device)
     )
@@ -2508,13 +2521,24 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
         f"w_gu_i8 shape[2] {int(w_gu_i8.shape[2])} != d_in {d_in}"
     )
     d_exp = int(w_gu_i8.shape[1]) // 2
+    assert int(w_gu_i8.shape[1]) == 2 * d_exp, (
+        f"w_gu_i8 shape[1] {int(w_gu_i8.shape[1])} must be even (2*d_exp); got d_exp={d_exp}"
+    )
     assert d_exp >= 256 and d_exp % 256 == 0, (
         f"moe_gate_up_swiglu_fwht_i8_v32_cpp requires d_exp>=256,d_exp%256==0; got d_exp={d_exp}"
     )
     assert w_gu_sc.ndim == 2 and w_gu_sc.dtype == torch.float32 and w_gu_sc.is_contiguous(), (
         "w_gu_sc must be contiguous float32 2D"
     )
-    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    assert int(w_gu_sc.shape[1]) == 2 * d_exp, (
+        f"w_gu_sc shape[1] {int(w_gu_sc.shape[1])} != 2*d_exp {2 * d_exp}"
+    )
+    assert e_ids.ndim == 1 and e_ids.dtype == torch.int32 and e_ids.is_contiguous(), (
+        "e_ids must be contiguous int32 1D"
+    )
+    assert int(e_ids.numel()) >= int(w_gu_i8.shape[0]), (
+        f"e_ids numel {int(e_ids.numel())} < w_gu_i8.shape[0] {int(w_gu_i8.shape[0])}"
+    )
     assert (
         tile_table.dtype == torch.int32
         and tile_table.is_contiguous()
@@ -2541,8 +2565,12 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
     else:
         m = src_rows if max_rows is None else int(max_rows)
         assert m <= src_rows, f"m {m} > src_rows {src_rows}"
+    assert m >= 0, f"m must be non-negative; got m={m}"
     if mode == 2:
         # 1-pass sim64_bf16: Tmp_h_i8 holds [M, D_exp] bf16, Tmp_h_sc_f16 is nullptr (0).
+        assert tmp_h_i8 is None and tmp_h_sc_f16 is None, (
+            "moe_gate_up_swiglu_fwht_i8_v32_cpp mode=2 (sim64_bf16) must not receive tmp_h_i8/tmp_h_sc_f16 scratch"
+        )
         if tmp_h_bf16 is not None:
             _require_buf(tmp_h_bf16, m * d_exp, torch.bfloat16, "tmp_h_bf16", device=dev)
             h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
@@ -2550,6 +2578,9 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
             h_tmp = torch.empty((m, d_exp), dtype=torch.bfloat16, device=dev)
         h_tmp_sc_ptr = 0
     else:
+        assert tmp_h_bf16 is None, (
+            "moe_gate_up_swiglu_fwht_i8_v32_cpp mode in (0, 1) must not receive tmp_h_bf16 scratch"
+        )
         sc_cols = d_exp // 128 if mode == 0 else d_exp // 64
         if tmp_h_i8 is not None:
             _require_buf(tmp_h_i8, m * d_exp, torch.int8, "tmp_h_i8", device=dev)

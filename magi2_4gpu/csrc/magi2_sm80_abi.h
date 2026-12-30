@@ -37,6 +37,7 @@ void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* 
 // v0.5 Track E1: Cross-island INT8 grp128 compressed DualIslandA2A (intra-island NV12 stays exact BF16;
 // cross-island 2 quarters packed per-128-elem group to INT8 + fp16 scale -> ~1.97x less PCIe bytes,
 // 7-bit mantissa = 16x finer quantization than FP8 E4M3). q_bytes MUST be a multiple of 256.
+// Cross-island INT8 maps NaN->0 and saturates +/-Inf (matching FP8 E4M3 A2A semantics; intra-island NVLink stays exact BF16).
 void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream);
 void magi2_a2a_run_async_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
                             void* caller_stream, int slot_id);

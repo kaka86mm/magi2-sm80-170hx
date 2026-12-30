@@ -73,6 +73,11 @@ def main() -> int:
         help="Disable tail-split linear_proj/merge_linear (sets MAGI2_SPLIT_OUT=0)",
     )
     ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0)")
+    ap.add_argument("--moe-v32", action="store_true", help="Enable opt-in MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=1)")
+    ap.add_argument(
+        "--step-idx", type=int, default=1,
+        help="Step index assigned to holder._step_idx before profiling Step 2 (use e.g. 4 with --sage-step-schedule)",
+    )
     ap.add_argument(
         "--moe-gu-sim64", action="store_true",
         help="Force 1-pass simultaneous Gate+Up 64+64: sim64_bf16 on MoE v3.1 (default ON) or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
@@ -137,6 +142,8 @@ def main() -> int:
         os.environ["MAGI2_SPLIT_OUT"] = "0"
     if args.no_moe_v32:
         os.environ["MAGI2_MOE_V32"] = "0"
+    elif args.moe_v32:
+        os.environ["MAGI2_MOE_V32"] = "1"
     if args.no_moe_gu_sim64:
         os.environ["MAGI2_MOE_GU_SIM64"] = "0"
     elif args.moe_gu_sim64:
@@ -208,7 +215,7 @@ def main() -> int:
     split_out = _v02_flag("sm80_split_out_enabled")
     moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and (moe_v31 or moe_v32)
     moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and (moe_v31 or moe_v32)
-    sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled")
+    sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled") and sage_sparse
 
     if is_main:
         print(
@@ -423,7 +430,6 @@ def main() -> int:
         ("moe_gate_up_swiglu_fwht_i8_v31_cpp", "moe_gu_v31"),
         ("moe_down_scatter_i8_64x256_pertok_cpp", "moe_dn_scatter_v31"),
         # v0.5 Track E1/E2 wrappers (guarded via hasattr)
-        ("moe_gate_up_swiglu_fwht_i8_v32_cpp", "moe_gu_v32"),
         ("h2s_perm_sigmoid_gate_chunk_strided_cpp", "attn_h2s_gate"),
         ("dual_island_all_to_all_i8", "a2a_i8_sync"),
         ("dual_island_all_to_all_async_i8", "a2a_i8_enq"),
@@ -431,6 +437,14 @@ def main() -> int:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)
             setattr(sm80_ext, kname, lambda *a, _f=orig_k, _t=tag, **kw: _rec(_t, lambda: _f(*a, **kw)))
+    if hasattr(sm80_ext, "moe_gate_up_swiglu_fwht_i8_v32_cpp"):
+        orig_v32_gu = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp
+
+        def _wrap_v32_gu(*a, _f=orig_v32_gu, **kw):
+            tag = "moe_gu_sim64_bf16" if kw.get("mode", 0) == 2 else "moe_gu_v32"
+            return _rec(tag, lambda: _f(*a, **kw))
+
+        sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp = _wrap_v32_gu
 
     # Deterministic 540p 12.5fps 5s sequence (exact 32,344 valid tokens!)
     T, A = latent_lengths(5.0, 12.5, ec.vae_stride[0])
@@ -456,6 +470,7 @@ def main() -> int:
             print(f"  Warmup Step 1: {time.time() - t0:.2f}s | peak_vram={pk:.2f} GiB", flush=True)
 
         prof_on[0] = True
+        holder._step_idx = int(args.step_idx)
         parallel.barrier()
         torch.cuda.synchronize(device)
         t1 = time.time()

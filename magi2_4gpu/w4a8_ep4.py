@@ -297,6 +297,14 @@ class DistributedW4A8Magi2:
             and sm80_ext.sm80_moe_v3_enabled()
             and not self._use_moe_v2
         )
+        # v0.5 Track E2: INT8-staged MoE v3.2 (defined BEFORE v3.1 so v3.1 excludes it).
+        self._use_moe_v32: bool = bool(
+            self.moe_int8
+            and self._use_sm80_cpp
+            and sm80_ext.sm80_moe_v32_enabled()
+            and not self._use_moe_v2
+            and not self._use_moe_v3
+        )
         # v0.4.0 default: 3-stage 2-CTA/SM champion-tile fused gather + coalesced uint4
         # writeback + coalesced FP32 scatter (MAGI2_MOE_V31=0 -> classic v0.2).
         self._use_moe_v31 = bool(
@@ -305,19 +313,15 @@ class DistributedW4A8Magi2:
             and sm80_ext.sm80_moe_v31_enabled()
             and not self._use_moe_v2
             and not self._use_moe_v3
+            and not self._use_moe_v32
         )
         self._use_moe_v3_gpu_plan = bool(
             self._use_moe_v3 and sm80_ext.sm80_moe_v3_gpu_plan_enabled()
         )
         self._moe_v3_down_tile = sm80_ext.sm80_moe_v3_down_tile_mode()
         # v0.5 Track E1/E2: zero-extra-VRAM tail-split linear_proj/merge_linear + INT8-staged MoE v3.2.
-        self._use_split_out: bool = sm80_ext.sm80_split_out_enabled()
-        self._use_moe_v32: bool = bool(
-            self.moe_int8
-            and self._use_sm80_cpp
-            and sm80_ext.sm80_moe_v32_enabled()
-            and not self._use_moe_v2
-            and not self._use_moe_v3
+        self._use_split_out: bool = bool(
+            self._use_sm80_cpp and sm80_ext.sm80_split_out_enabled()
         )
         self._use_moe_gu_sim64: bool = bool(
             (self._use_moe_v32 or self._use_moe_v31) and sm80_ext.sm80_moe_gu_sim64_enabled()
@@ -422,6 +426,11 @@ class DistributedW4A8Magi2:
         # Async copy stream for any offloaded tail MoE layers + aux compute stream for overlapping shared/mod FFN
         self._copy_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
+        # Dedicated async W_down unpack stream (keeps unpack off _copy_stream so H2D prefetch
+        # and W_down unpack never serialize against each other in --serve-queue/offloaded runs).
+        self._unpack_stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         )
         self._aux_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
@@ -581,6 +590,17 @@ class DistributedW4A8Magi2:
             need_w = epb * (2 * d_expert) * d_head
             if self._moe_w_i8_scratch is None or self._moe_w_i8_scratch.numel() < need_w:
                 self._moe_w_i8_scratch = torch.empty((need_w,), dtype=torch.int8, device=dev)
+            if self._use_moe_async_unpack:
+                # Pre-allocate the async W_down unpack destination up front so VRAM is accounted
+                # for BEFORE _decide_cache_vram() runs at layer 2 (avoids late OOM / cache demotion).
+                need_wdn_pre = epb * d_head * d_expert
+                if (
+                    self._moe_wdn_i8_scratch is None
+                    or self._moe_wdn_i8_scratch.numel() < need_wdn_pre
+                ):
+                    self._moe_wdn_i8_scratch = torch.empty(
+                        (need_wdn_pre,), dtype=torch.int8, device=dev
+                    )
             need_h = hot_limit * d_expert
             if self._moe_h_i8_scratch is None or self._moe_h_i8_scratch.numel() < need_h:
                 self._moe_h_i8_scratch = torch.empty((need_h,), dtype=torch.int8, device=dev)
@@ -765,6 +785,8 @@ class DistributedW4A8Magi2:
         if self.device.type == "cuda":
             if self._copy_stream is not None:
                 self._copy_stream.synchronize()
+            if self._unpack_stream is not None:
+                self._unpack_stream.synchronize()
             if self._aux_stream is not None:
                 self._aux_stream.synchronize()
         self._step_idx = 0
@@ -1037,9 +1059,9 @@ class DistributedW4A8Magi2:
                 idx_x3 = (t_h3 * d_h + offs_x).reshape(-1).contiguous()
                 assert int(idx_x012.numel()) + int(idx_x3.numel()) == int(q.shape[1]) * 2
                 q_012 = q.index_select(1, idx_q012).contiguous()
-                sr_012 = sr.index_select(1, idx_sr012).contiguous()
+                sr_012 = sr.view(torch.uint8).index_select(1, idx_sr012).view(sr.dtype).contiguous()
                 q_3 = q.index_select(1, idx_q3).contiguous()
-                sr_3 = sr.index_select(1, idx_sr3).contiguous()
+                sr_3 = sr.view(torch.uint8).index_select(1, idx_sr3).view(sr.dtype).contiguous()
                 # Immediately drop full-weight references so 0.00 MiB extra VRAM is held.
                 del q, sr
 
@@ -1103,9 +1125,11 @@ class DistributedW4A8Magi2:
 
                 def _fwd_split_k(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
                     x_012 = x.index_select(1, idx_x012).contiguous()
-                    x_3 = x.index_select(1, idx_x3).contiguous()
                     y = _fwd_012(x_012, sizes)
+                    del x_012
+                    x_3 = x.index_select(1, idx_x3).contiguous()
                     y.add_(_fwd_3(x_3, sizes))
+                    del x_3
                     return y
 
                 mod.forward = _fwd_split_k
@@ -1836,7 +1860,7 @@ class DistributedW4A8Magi2:
                             do_async = bool(
                                 self._use_moe_async_unpack
                                 and self._moe_is_resident.get(layer_idx, False)
-                                and self._copy_stream is not None
+                                and self._unpack_stream is not None
                                 and self._ev_unpack_start is not None
                                 and self._ev_unpack_done is not None
                             )
@@ -1851,32 +1875,35 @@ class DistributedW4A8Magi2:
                                     )
                                 main_s = torch.cuda.current_stream(dev)
                                 self._ev_unpack_start.record(main_s)
-                                self._copy_stream.wait_event(self._ev_unpack_start)
+                                self._unpack_stream.wait_event(self._ev_unpack_start)
                                 # e_ids lives in the 64-slot event-fenced ring (or _iota_e);
-                                # record_stream keeps it alive until the copy stream finishes.
-                                e_ids.record_stream(self._copy_stream)
-                                with torch.cuda.stream(self._copy_stream):
+                                # record_stream keeps it alive until the unpack stream finishes.
+                                e_ids.record_stream(self._unpack_stream)
+                                self._moe_wdn_i8_scratch.record_stream(self._unpack_stream)
+                                with torch.cuda.stream(self._unpack_stream):
                                     w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                         dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
                                     )
-                                    self._ev_unpack_done.record(self._copy_stream)
-                            h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-                                head_x_i8,
-                                head_x_sc,
-                                w_gu_i8,
-                                gu_sc,
-                                e_ids,
-                                tile_table,
-                                tok_idx=sub_toks,
-                                tmp_h_i8=self._moe_tmp_h_i8_scratch,
-                                tmp_h_sc_f16=self._moe_tmp_h_sc_f16_scratch,
-                                out_h_i8=self._moe_h_i8_scratch,
-                                out_h_scales=self._moe_h_sc_scratch,
-                                mode=v32_mode,
-                            )
-                            if do_async:
-                                main_s.wait_event(self._ev_unpack_done)
-                            else:
+                                    self._ev_unpack_done.record(self._unpack_stream)
+                            try:
+                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    w_gu_i8,
+                                    gu_sc,
+                                    e_ids,
+                                    tile_table,
+                                    tok_idx=sub_toks,
+                                    tmp_h_i8=self._moe_tmp_h_i8_scratch,
+                                    tmp_h_sc_f16=self._moe_tmp_h_sc_f16_scratch,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales=self._moe_h_sc_scratch,
+                                    mode=v32_mode,
+                                )
+                            finally:
+                                if do_async:
+                                    main_s.wait_event(self._ev_unpack_done)
+                            if not do_async:
                                 w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                     dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
                                 )
@@ -1962,7 +1989,7 @@ class DistributedW4A8Magi2:
                             do_async = bool(
                                 self._use_moe_async_unpack
                                 and self._moe_is_resident.get(layer_idx, False)
-                                and self._copy_stream is not None
+                                and self._unpack_stream is not None
                                 and self._ev_unpack_start is not None
                                 and self._ev_unpack_done is not None
                             )
@@ -1977,45 +2004,48 @@ class DistributedW4A8Magi2:
                                     )
                                 main_s = torch.cuda.current_stream(dev)
                                 self._ev_unpack_start.record(main_s)
-                                self._copy_stream.wait_event(self._ev_unpack_start)
+                                self._unpack_stream.wait_event(self._ev_unpack_start)
                                 # e_ids lives in the 64-slot event-fenced ring (or _iota_e);
-                                # record_stream keeps it alive until the copy stream finishes.
-                                e_ids.record_stream(self._copy_stream)
-                                with torch.cuda.stream(self._copy_stream):
+                                # record_stream keeps it alive until the unpack stream finishes.
+                                e_ids.record_stream(self._unpack_stream)
+                                self._moe_wdn_i8_scratch.record_stream(self._unpack_stream)
+                                with torch.cuda.stream(self._unpack_stream):
                                     w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                         dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
                                     )
-                                    self._ev_unpack_done.record(self._copy_stream)
-                            if self._use_moe_gu_sim64:
-                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-                                    head_x_i8,
-                                    head_x_sc,
-                                    w_gu_i8,
-                                    gu_sc,
-                                    e_ids,
-                                    tile_table,
-                                    tok_idx=sub_toks,
-                                    tmp_h_bf16=self._moe_hrot_scratch,
-                                    out_h_i8=self._moe_h_i8_scratch,
-                                    out_h_scales=self._moe_h_sc_scratch,
-                                    mode=2,
-                                )
-                            else:
-                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
-                                    head_x_i8,
-                                    head_x_sc,
-                                    w_gu_i8,
-                                    gu_sc,
-                                    e_ids,
-                                    tile_table,
-                                    tok_idx=sub_toks,
-                                    tmp_h_bf16=self._moe_hrot_scratch,
-                                    out_h_i8=self._moe_h_i8_scratch,
-                                    out_h_scales=self._moe_h_sc_scratch,
-                                )
-                            if do_async:
-                                main_s.wait_event(self._ev_unpack_done)
-                            else:
+                                    self._ev_unpack_done.record(self._unpack_stream)
+                            try:
+                                if self._use_moe_gu_sim64:
+                                    h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                                        head_x_i8,
+                                        head_x_sc,
+                                        w_gu_i8,
+                                        gu_sc,
+                                        e_ids,
+                                        tile_table,
+                                        tok_idx=sub_toks,
+                                        tmp_h_bf16=self._moe_hrot_scratch,
+                                        out_h_i8=self._moe_h_i8_scratch,
+                                        out_h_scales=self._moe_h_sc_scratch,
+                                        mode=2,
+                                    )
+                                else:
+                                    h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+                                        head_x_i8,
+                                        head_x_sc,
+                                        w_gu_i8,
+                                        gu_sc,
+                                        e_ids,
+                                        tile_table,
+                                        tok_idx=sub_toks,
+                                        tmp_h_bf16=self._moe_hrot_scratch,
+                                        out_h_i8=self._moe_h_i8_scratch,
+                                        out_h_scales=self._moe_h_sc_scratch,
+                                    )
+                            finally:
+                                if do_async:
+                                    main_s.wait_event(self._ev_unpack_done)
+                            if not do_async:
                                 w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                     dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
                                 )
@@ -3555,7 +3585,7 @@ class DistributedW4A8Magi2:
                                 if r_i8 is None and old_i8.is_cuda and old_i8.shape == (rows_f, d_f):
                                     r_i8, r_sc = old_i8, old_sc
                             if r_i8 is None:
-                                if vram_cap < max_hist and self.device.type == "cuda":
+                                if self._i8_vram_hist_cap < 3 and self.device.type == "cuda":
                                     torch.cuda.empty_cache()
                                 r_i8 = torch.empty((rows_f, d_f), dtype=torch.int8, device=self.device)
                                 r_sc = torch.empty((rows_f,), dtype=torch.float32, device=self.device)
@@ -3622,6 +3652,9 @@ class DistributedW4A8Magi2:
     def release(self) -> None:
         if self._copy_stream is not None:
             self._copy_stream.synchronize()
+        if self._unpack_stream is not None:
+            self._unpack_stream.synchronize()
+            self._unpack_stream = None
         if self._aux_stream is not None:
             self._aux_stream.synchronize()
         if self._orig_parallel_fns is not None:
@@ -3891,7 +3924,7 @@ class DistributedW4A8Magi2:
             )
             del q_w, q_sr, q_sc, q_cb, qdict
         del non_moe_qbuf
-        if holder._use_split_proj and device.type == "cuda":
+        if (holder._use_split_proj or holder._use_split_out) and device.type == "cuda":
             torch.cuda.empty_cache()
 
         # Initialize Dual-Island NV12+DMA all_to_all (4-GPU) & pre-split mHC proj weights (0 extra VRAM!)
