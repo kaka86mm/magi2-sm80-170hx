@@ -210,8 +210,8 @@ def sm80_moe_gu_sim64_enabled() -> bool:
 
 
 def sm80_moe_async_unpack_enabled() -> bool:
-    """Runtime switch: v0.5 overlap W_down unpack on dedicated _unpack_stream with W_gu compute (default OFF)."""
-    return _env_flag("MAGI2_MOE_ASYNC_UNPACK", "0")
+    """Runtime switch: v0.6 Ping-Pong Async W_gu/W_dn Unpack on dedicated _unpack_stream (default ON)."""
+    return _env_flag("MAGI2_MOE_ASYNC_UNPACK", "1")
 
 
 def sm80_sage_step_schedule_enabled() -> bool:

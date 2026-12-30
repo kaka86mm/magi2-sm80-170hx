@@ -1077,7 +1077,11 @@ def main() -> int:
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
-        help="Overlap W_down unpack on dedicated unpack stream during W_gate_up on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+        help="Overlap Ping-Pong W_gu/W_dn unpack on dedicated unpack stream on MoE v3.1 (default ON in v0.6; sets MAGI2_MOE_ASYNC_UNPACK=1)",
+    )
+    ap.add_argument(
+        "--no-moe-async-unpack", action="store_true",
+        help="Disable Ping-Pong Async W_gu/W_dn unpack (sets MAGI2_MOE_ASYNC_UNPACK=0)",
     )
     ap.add_argument(
         "--sage-step-schedule", action="store_true",
@@ -1157,7 +1161,9 @@ def main() -> int:
         os.environ["MAGI2_MOE_GU_SIM64"] = "0"
     elif args.moe_gu_sim64:
         os.environ["MAGI2_MOE_GU_SIM64"] = "1"
-    if args.moe_async_unpack:
+    if args.no_moe_async_unpack:
+        os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "0"
+    elif args.moe_async_unpack:
         os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
     if args.sage_step_schedule:
         os.environ["MAGI2_SAGE_STEP_SCHEDULE"] = "1"
@@ -1262,7 +1268,7 @@ def main() -> int:
         and (moe_v31_eff or moe_v32_eff)
     )
     moe_async_unpack_eff = (
-        _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "0")))
+        _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "1")))
         and (moe_v31_eff or moe_v32_eff)
     )
     sage_step_sched_eff = (
@@ -1283,8 +1289,9 @@ def main() -> int:
     w4a8_cpp_eff = _v03_flag(
         "sm80_w4a8_cpp_enabled", _on(os.environ.get("MAGI2_W4A8_CPP", "0"))
     )
-    sage_mask_reuse_eff = _v03_flag(
-        "sm80_sage_mask_reuse_enabled", _on(os.environ.get("MAGI2_SAGE_MASK_REUSE", "0"))
+    sage_mask_reuse_eff = (
+        _v03_flag("sm80_sage_mask_reuse_enabled", _on(os.environ.get("MAGI2_SAGE_MASK_REUSE", "0")))
+        and sage_sparse_eff
     )
     step_sched_req = args.sage_step_schedule or _v03_flag(
         "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))
