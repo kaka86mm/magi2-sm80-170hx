@@ -2191,7 +2191,7 @@ def moe_gate_up_swiglu_fwht_i8_v31_cpp(
         )
     else:
         m = src_rows if max_rows is None else int(max_rows)
-    assert m <= src_rows, f"m {m} > src_rows {src_rows}"
+        assert m <= src_rows, f"m {m} > src_rows {src_rows}"
     if tmp_h_bf16 is not None:
         _require_buf(tmp_h_bf16, m * d_exp, torch.bfloat16, "tmp_h_bf16", device=dev)
         h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
