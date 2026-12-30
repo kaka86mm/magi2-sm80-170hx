@@ -2523,10 +2523,13 @@ def main():
         hi8_sync_39b, hsc_sync_39b, w_dn_sync_39b, dn_sc_39b, e_ids_39b, tab_39b,
         out_buf=out_sync_39b, tok_idx=sorted_toks_39b, wts=sorted_wts_39b,
     )
+    w_dn_sync_ref_39b = w_dn_sync_39b.clone()
+    hi8_sync_ref_39b = hi8_sync_39b.clone()
     main_s_39b = torch.cuda.current_stream(dev)
     unpack_s_39b = torch.cuda.Stream(device=dev)
     ev_start_39b = torch.cuda.Event(enable_timing=False)
     ev_done_39b = torch.cuda.Event(enable_timing=False)
+    max_diff_39b = 0.0
     for it_39b in range(16):
         out_async_39b.zero_()
         w_gu_39b = sm80_ext.unpack_w4a8_to_i8_cpp(
@@ -2553,11 +2556,17 @@ def main():
         )
         torch.cuda.synchronize(dev)
         assert torch.isfinite(out_async_39b).all(), f"[39b] iter={it_39b} async output non-finite"
-        assert torch.equal(out_async_39b, out_sync_39b), (
-            f"[39b] iter={it_39b} 2-stream async W_down unpack diverged from sync reference"
+        assert torch.equal(w_dn_39b, w_dn_sync_ref_39b), f"[39b] iter={it_39b} w_dn_39b race vs sync"
+        assert torch.equal(hi8_39b, hi8_sync_ref_39b), f"[39b] iter={it_39b} hi8_39b race vs sync"
+        d_39b = (out_async_39b - out_sync_39b).abs().max().item()
+        max_diff_39b = max(max_diff_39b, d_39b)
+        cos_39b = F.cosine_similarity(out_async_39b.flatten(), out_sync_39b.flatten(), dim=0).item()
+        assert d_39b <= 1e-4 and cos_39b >= 0.999999, (
+            f"[39b] iter={it_39b} 2-stream async W_down unpack diverged: max_diff={d_39b} cos={cos_39b}"
         )
     print(
-        "[39b] dedicated unpack stream + mode=2 sim64_bf16 async W_down: 16/16 iterations bit-exact",
+        f"[39b] dedicated unpack stream + mode=2 sim64_bf16 async W_down: "
+        f"16/16 iters bit-exact w_dn/hi8, atomicAdd max_diff={max_diff_39b:.2e}",
         flush=True,
     )
 
