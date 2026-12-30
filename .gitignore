@@ -16,3 +16,13 @@ outputs/
 .DS_Store
 *.enhanced.md
 *.log
+
+# v0.5 runtime / deploy hardening
+*.so.tmp.*
+magi2_dec_*.bin
+magi2_dec_*.bin.tmp
+queue_dir/
+.env
+*.env
+venv/
+models/

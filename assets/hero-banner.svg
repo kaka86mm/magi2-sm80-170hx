@@ -15,33 +15,33 @@
   <rect x="0" y="0" width="1200" height="4" fill="url(#accent)"/>
   <rect x="1" y="1" width="1198" height="293" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="48" y="60" fill="#10b981" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" letter-spacing="1.8">4× NVIDIA CMP 170HX 80GB · ZERO-SPILL SM80 CUDA C++ · ASYNC DUAL-ISLAND DMA · v0.4.0</text>
+  <text x="48" y="60" fill="#10b981" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" letter-spacing="1.5">v0.5.0 · 94/94 0-Spill SM80 Kernels · 73 C ABI · 39/39 Tests</text>
   <text x="48" y="110" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="40" font-weight="800" letter-spacing="-0.5">magi2-sm80-170hx</text>
-  <text x="48" y="144" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="14.5">MAGI-2 (482B / 27B Active Audio-Video DiT, W4A8) · Ulysses SP=4 + MoE EP=4 · MoE v3.1 Fused Gather/Scatter · Paired BN=128 Sage-2 v4.1 · Split-QKV</text>
+  <text x="48" y="144" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13.5">All-VRAM Ulysses SP=4 + MoE EP=4 · 1-Pass sim64_bf16 MoE · Split-Out A2A · /dev/shm M2ST Strip VAE · 4× CMP 170HX 80GB (270 W)</text>
 
   <!-- KPI Cards -->
   <g transform="translate(48,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">540p T2V (16 STEPS · TIER 1 / 2)</text>
-    <text x="16" y="57" fill="#10b981" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">72.6s <tspan font-size="13" fill="#34d399">/ 66.3s (2.14×)</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">4.33s / 3.89s · SSIM 0.955 · Aud 0.993</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">540p 16-STEP DENOISE</text>
+    <text x="16" y="57" fill="#10b981" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">53.0 s <tspan font-size="12" fill="#34d399">2.67× T2+Taylor</tspan></text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">62.4 s T2 Off · 69.8 s T1</text>
   </g>
   <g transform="translate(328,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">720p I2V (SPARSE + TAYLOR INT8)</text>
-    <text x="16" y="57" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">120.8s <tspan font-size="14" fill="#7dd3fc">2.77×</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">8.96s full · 0.87s HIT · SSIM 0.961 T1</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">720p I2V 16-STEP</text>
+    <text x="16" y="57" fill="#38bdf8" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">114.3 s <tspan font-size="12" fill="#7dd3fc">2.93× T2+Sched</tspan></text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">116.9 s T2 · SSIM 0.962 T1</text>
   </g>
   <g transform="translate(608,176)">
     <rect width="260" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">SAGE v4.1 &amp; MoE v3.1 (3-STAGE)</text>
-    <text x="16" y="57" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">6.62× <tspan font-size="13" fill="#fcd34d">sparse · -138ms MoE</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">Fused Gather/FP32 Scatter · Split-QKV</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">MoE GU + STEP 2 ABBA</text>
+    <text x="16" y="57" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="21" font-weight="800">4.11 s / 3.66 s</text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="8.6">moe_gu -132 ms · Combined -213 ms</text>
   </g>
   <g transform="translate(888,176)">
     <rect width="264" height="88" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">SM80 ZERO-SPILL GATE</text>
-    <text x="16" y="57" fill="#a78bfa" font-family="-apple-system,sans-serif" font-size="23.5" font-weight="800">81 / 81 <tspan font-size="14" fill="#c4b5fd">0B spill</tspan></text>
-    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">3 TUs · 67 C ABI · 35/35 Tier-1 Pass</text>
+    <text x="16" y="25" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11" font-weight="600">STAGE 4 STRIP VAE</text>
+    <text x="16" y="57" fill="#a78bfa" font-family="-apple-system,sans-serif" font-size="22" font-weight="800">5.6–8.4 s <tspan font-size="10.5" fill="#c4b5fd">3.8–4.0× vs 1-GPU</tspan></text>
+    <text x="16" y="77" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">/dev/shm M2ST + AudioVAE ∥</text>
   </g>
 </svg>

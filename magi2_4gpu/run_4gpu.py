@@ -14,10 +14,13 @@ import argparse
 import gc
 import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -72,8 +75,25 @@ def _pin_rank_to_local_numa(local_rank: int) -> None:
                 pass
 
 
+_VALID_FFMPEG_PRESETS = {
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo",
+}
+
+
+def _resolve_ffmpeg_preset() -> str:
+    preset = os.environ.get("MAGI2_FFMPEG_PRESET", "veryfast").strip().lower() or "veryfast"
+    if preset not in _VALID_FFMPEG_PRESETS:
+        raise ValueError(
+            f"Invalid MAGI2_FFMPEG_PRESET={preset!r}; expected one of {sorted(_VALID_FFMPEG_PRESETS)}"
+        )
+    return preset
+
+
 def _save_mp4(frames_u8: np.ndarray, audio_f32: np.ndarray, fps: float, sample_rate: int, out_path: Path) -> None:
+    preset = _resolve_ffmpeg_preset()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_mp4 = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp.mp4")
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf:
         wav_path = wf.name
     try:
@@ -83,11 +103,41 @@ def _save_mp4(frames_u8: np.ndarray, audio_f32: np.ndarray, fps: float, sample_r
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "pipe:0",
             "-i", wav_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+            "-c:v", "libx264", "-preset", preset, "-pix_fmt", "yuv420p", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k", "-shortest",
-            str(out_path),
+            str(tmp_mp4),
         ]
-        subprocess.run(cmd, input=frames_u8.tobytes(), check=True)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+            stdin = proc.stdin
+            assert stdin is not None
+            pipe_broken = False
+            try:
+                for frame in frames_u8:
+                    if not frame.flags.c_contiguous:
+                        frame = np.ascontiguousarray(frame)
+                    stdin.write(memoryview(frame).cast("B"))
+            except BrokenPipeError:
+                pipe_broken = True
+            except BaseException:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+                proc.terminate()
+                raise
+            try:
+                stdin.close()
+            except BrokenPipeError:
+                pipe_broken = True
+            rc = proc.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
+            if pipe_broken:
+                raise BrokenPipeError("ffmpeg closed stdin unexpectedly before all frames were written")
+        os.replace(tmp_mp4, out_path)
+    except BaseException:
+        tmp_mp4.unlink(missing_ok=True)
+        raise
     finally:
         Path(wav_path).unlink(missing_ok=True)
 
@@ -109,6 +159,7 @@ def _tile_spans(total_lat: int, tile_lat: int, step_lat: int) -> list[tuple[int,
     return spans
 
 
+@torch.no_grad()
 def _decode_video_tiled_or_full(
     turbo_vae,
     latent: torch.Tensor,
@@ -123,7 +174,7 @@ def _decode_video_tiled_or_full(
             chunks = []
             for start in range(0, video.shape[1], 16):
                 chunk = video[:, start : start + 16].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
-                chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8).cpu())
+                chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8).contiguous().cpu())
             return torch.cat(chunks + [chunks[-1][-1:]] * tail).numpy()
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
@@ -173,13 +224,14 @@ def _decode_video_tiled_or_full(
             frames = video.permute(1, 2, 3, 0).to(torch.uint8)
             if tail > 0:
                 frames = torch.cat([frames, frames[-1:].repeat(tail, 1, 1, 1)], dim=0)
-            return frames.numpy()
+            return frames.contiguous().numpy()
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             continue
     raise RuntimeError("TurboVAED decode ran out of memory even at tile_size=128")
 
 
+@torch.no_grad()
 def _decode_strip_raw(
     turbo_vae,
     latent: torch.Tensor,
@@ -187,10 +239,10 @@ def _decode_strip_raw(
     tail: int,
     tile_size: int = 0,
 ) -> torch.Tensor:
-    """Decode a latent strip [C, T, h, W] -> raw float [3, F_out, h*16, W*16] on CPU (incl. tail frames)."""
+    """Decode a latent strip [C, T, h, W] -> raw bfloat16 [3, F_out, h*16, W*16] on CPU (incl. tail frames)."""
     if tile_size <= 0:
         try:
-            dec = turbo_vae.decode(latent[None].to(device, torch.bfloat16))[0].float().cpu()
+            dec = turbo_vae.decode(latent[None].to(device, torch.bfloat16))[0].to(torch.bfloat16).cpu()
             if tail > 0:
                 dec = torch.cat([dec, dec[:, -1:].repeat(1, tail, 1, 1)], dim=1)
             return dec
@@ -238,7 +290,7 @@ def _decode_strip_raw(
                     acc[:, :, py0:py1, px0:px1] += dec * w2d
                     wsum[:, :, py0:py1, px0:px1] += w2d
                     del dec
-            out = acc / wsum.clamp(min=1e-6)
+            out = (acc / wsum.clamp(min=1e-6)).to(torch.bfloat16)
             if tail > 0:
                 out = torch.cat([out, out[:, -1:].repeat(1, tail, 1, 1)], dim=1)
             return out
@@ -248,6 +300,130 @@ def _decode_strip_raw(
     raise RuntimeError("TurboVAED strip decode ran out of memory even at tile_size=128")
 
 
+_STRIP_MAGIC = b"M2ST"
+_STRIP_HEADER_FMT = "<6i"
+_STRIP_HEADER_BYTES = len(_STRIP_MAGIC) + struct.calcsize(_STRIP_HEADER_FMT)
+
+
+def _strip_ipc_min_free_bytes(
+    F_out: int, H_out: int, W_out: int, ws: int, ov_lat: int
+) -> int:
+    est_bytes = 3 * int(F_out) * (int(H_out) + (int(ws) - 1) * int(ov_lat) * 16) * int(W_out) * 2
+    return int(est_bytes * 1.25) + 256 * 1024 ** 2
+
+
+def _strip_ipc_min_free_for_latent(
+    video_cpu: torch.Tensor, ws: int, temporal_stride: int, tail: int
+) -> int:
+    H_lat = int(video_cpu.shape[2])
+    W_lat = int(video_cpu.shape[3])
+    F_out = int(video_cpu.shape[1]) * int(temporal_stride) + int(tail)
+    min_strip = max(1, H_lat // max(1, int(ws)))
+    ov_lat = max(1, min(4, min_strip // 2))
+    return _strip_ipc_min_free_bytes(F_out, H_lat * 16, W_lat * 16, int(ws), ov_lat)
+
+
+def _strip_ipc_dir(out_p: Path, min_free_bytes: int = 1024 ** 3) -> Path:
+    """Choose zero-disk /dev/shm for strip IPC when writable with enough free space; else disk fallback."""
+    if os.environ.get("MAGI2_STRIP_SHM", "1").strip().lower() not in ("0", "false", "no", "off"):
+        shm = Path("/dev/shm")
+        try:
+            if shm.is_dir() and os.access(str(shm), os.W_OK) and shutil.disk_usage(str(shm)).free >= min_free_bytes:
+                return shm
+        except OSError:
+            pass
+    return out_p.parent
+
+
+def _strip_bin_name(strip_tag: str, rank: int) -> str:
+    return f"magi2_dec_{strip_tag}_r{rank}.bin"
+
+
+def _cleanup_strip_files(strip_dir: Path, strip_tag: str) -> None:
+    """Remove all binary strip files (and atomic temp files) for this strip_tag."""
+    for stale in Path(strip_dir).glob(f"magi2_dec_{strip_tag}_r*.bin*"):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_strip_bin(
+    strip_path: Path,
+    y0: int,
+    y1: int,
+    dec_strip: torch.Tensor,
+    wy: torch.Tensor,
+) -> Path:
+    """Atomically write binary strip: M2ST magic + <6i header> + float32 wy + raw bfloat16 [C,F_out,th,tw]."""
+    dec_bf = dec_strip.detach().to(torch.bfloat16).cpu().contiguous()
+    if dec_bf.ndim != 4:
+        raise ValueError(f"dec_strip must be 4-D [C,F_out,th,tw], got {tuple(dec_bf.shape)}")
+    C, F_out, th, tw = (int(x) for x in dec_bf.shape)
+    wy_f32 = wy.detach().to(torch.float32).cpu().contiguous()
+    if wy_f32.numel() != th:
+        raise ValueError(f"wy length {wy_f32.numel()} != th {th}")
+    strip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = strip_path.parent / f"{strip_path.name}.tmp"
+    header = _STRIP_MAGIC + struct.pack(_STRIP_HEADER_FMT, int(y0), int(y1), C, F_out, th, tw)
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(header)
+            wy_f32.numpy().tofile(f)
+            dec_bf.view(torch.uint16).numpy().tofile(f)
+        os.replace(tmp_path, strip_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return strip_path
+
+
+def _read_strip_bin(strip_path: Path) -> tuple[int, int, torch.Tensor, torch.Tensor]:
+    """Read binary strip written by `_write_strip_bin`; returns (y0, y1, bfloat16 dec [C,F,th,tw], wy)."""
+    with open(strip_path, "rb") as f:
+        magic = f.read(len(_STRIP_MAGIC))
+        if magic != _STRIP_MAGIC:
+            raise RuntimeError(f"Invalid strip magic in {strip_path}: {magic!r}")
+        header = f.read(struct.calcsize(_STRIP_HEADER_FMT))
+        if len(header) < struct.calcsize(_STRIP_HEADER_FMT):
+            raise RuntimeError(f"Truncated strip header in {strip_path}")
+        y0, y1, C, F_out, th, tw = struct.unpack(_STRIP_HEADER_FMT, header)
+        if y0 < 0 or y1 <= y0:
+            raise RuntimeError(f"Invalid strip row bounds in {strip_path}: y0={y0}, y1={y1}")
+        if C != 3:
+            raise RuntimeError(f"Invalid strip channels in {strip_path}: C={C}")
+        if F_out <= 0:
+            raise RuntimeError(f"Invalid strip F_out in {strip_path}: F_out={F_out}")
+        if th != (y1 - y0) * 16:
+            raise RuntimeError(
+                f"Invalid strip height in {strip_path}: th={th} != (y1-y0)*16={(y1 - y0) * 16}"
+            )
+        if tw <= 0:
+            raise RuntimeError(f"Invalid strip width in {strip_path}: tw={tw}")
+        expected_bytes = _STRIP_HEADER_BYTES + th * 4 + C * F_out * th * tw * 2
+        actual_bytes = os.fstat(f.fileno()).st_size
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"Strip size mismatch in {strip_path}: file has {actual_bytes} bytes, "
+                f"expected {expected_bytes} (C={C}, F_out={F_out}, th={th}, tw={tw})"
+            )
+        wy_np = np.fromfile(f, dtype=np.float32, count=th)
+        dec_u16_np = np.fromfile(f, dtype=np.uint16, count=C * F_out * th * tw)
+        extra = f.read(1)
+    if wy_np.size != th:
+        raise RuntimeError(f"Truncated wy payload in {strip_path}: {wy_np.size} != {th}")
+    if dec_u16_np.size != C * F_out * th * tw:
+        raise RuntimeError(
+            f"Truncated bf16 payload in {strip_path}: {dec_u16_np.size} != {C * F_out * th * tw}"
+        )
+    if extra:
+        raise RuntimeError(f"Trailing bytes after strip payload in {strip_path}")
+    wy = torch.from_numpy(wy_np)
+    dec = torch.from_numpy(dec_u16_np).view(torch.bfloat16).reshape(C, F_out, th, tw)
+    return int(y0), int(y1), dec, wy
+
+
+@torch.no_grad()
 def _decode_rank_strip(
     turbo_vae,
     job: dict,
@@ -259,9 +435,10 @@ def _decode_rank_strip(
     tile_size: int,
     out_p: Path,
     strip_tag: str,
+    strip_dir: Optional[Path] = None,
 ) -> Path:
-    """Decode rank's overlapping horizontal latent strip, feather vertically, atomically save strip tuple."""
-    _, _, H_lat, _ = video_cpu.shape
+    """Decode rank's overlapping horizontal latent strip, feather vertically, atomically save binary strip."""
+    _, _, H_lat, W_lat = video_cpu.shape
     min_strip = max(1, H_lat // ws)
     ov_lat = max(1, min(4, min_strip // 2))
     bounds = [(r * H_lat) // ws for r in range(ws + 1)]
@@ -277,14 +454,17 @@ def _decode_rank_strip(
         wy[:ov_px] = torch.linspace(0.0, 1.0, ov_px)
     if y1 < H_lat and ov_px > 0:
         wy[-ov_px:] = torch.linspace(1.0, 0.0, ov_px)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_p.parent / f".magi2_dec_{strip_tag}_r{rank}.pt.tmp"
-    strip_path = out_p.parent / f".magi2_dec_{strip_tag}_r{rank}.pt"
-    torch.save((y0, y1, dec_strip, wy), tmp_path)
-    os.replace(tmp_path, strip_path)
-    return strip_path
+    ipc_dir = Path(strip_dir) if strip_dir is not None else _strip_ipc_dir(
+        out_p,
+        min_free_bytes=_strip_ipc_min_free_bytes(
+            int(dec_strip.shape[1]), H_lat * 16, W_lat * 16, ws, ov_lat
+        ),
+    )
+    strip_path = ipc_dir / _strip_bin_name(strip_tag, rank)
+    return _write_strip_bin(strip_path, y0, y1, dec_strip, wy)
 
 
+@torch.no_grad()
 def _blend_and_save_single_clip(
     job: dict,
     audio_cpu: torch.Tensor,
@@ -293,48 +473,89 @@ def _blend_and_save_single_clip(
     models_root: Path,
     out_p: Path,
     denoise_s: float,
-    t_dec: float,
     strip_tag: str,
+    strip_dir: Optional[Path] = None,
 ) -> None:
-    """Rank 0: load per-rank strips, blend vertical feather weights, decode audio, write MP4, clean up."""
+    """Rank 0: blend per-rank strips on CPU while AudioVAE decodes on GPU, write MP4, clean up."""
     from inference.model.ear_vae import AudioVAE
 
-    strips: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
-    try:
-        for r in range(ws):
-            cands = sorted(
-                out_p.parent.glob(f".magi2_dec_{strip_tag}_r{r}.pt"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if not cands:
-                raise RuntimeError(f"Missing decoded strip file for rank {r} in {out_p.parent}")
-            y0, y1, dec_strip, wy = torch.load(cands[0], map_location="cpu", weights_only=True)
-            strips.append((int(y0), int(y1), dec_strip, wy))
-        H_lat = max(y1 for _, y1, _, _ in strips)
-        W_lat = int(strips[0][2].shape[3]) // 16
-        H_out, W_out = H_lat * 16, W_lat * 16
-        F_out = int(strips[0][2].shape[1])
-        acc = torch.zeros((3, F_out, H_out, W_out), dtype=torch.float32)
-        wsum = torch.zeros((1, 1, H_out, W_out), dtype=torch.float32)
-        for y0, y1, dec_strip, wy in strips:
-            py0, py1 = y0 * 16, y1 * 16
-            w = wy[None, None, :, None]
-            acc[:, :, py0:py1, :] += dec_strip * w
-            wsum[:, :, py0:py1, :] += w
-        video = (acc / wsum.clamp(min=1e-6)).mul(0.5).add(0.5).clamp(0, 1).mul(255)
-        frames_u8 = video.permute(1, 2, 3, 0).to(torch.uint8).numpy()
-        del acc, wsum, video, strips
-        strips = []
+    ipc_dir = Path(strip_dir) if strip_dir is not None else _strip_ipc_dir(out_p)
 
-        audio_vae = AudioVAE(str(models_root / "ear_vae"), str(models_root / "audio_latent_stats.safetensors"), device)
-        try:
-            sr = audio_vae.sample_rate
-            wav = audio_vae.decode(audio_cpu.to(device)).T.float().cpu().numpy()
-        finally:
-            del audio_vae
-            gc.collect()
-            torch.cuda.empty_cache()
+    def _decode_audio_gpu() -> tuple[int, np.ndarray]:
+        torch.cuda.set_device(device)
+        with torch.no_grad():
+            audio_vae = AudioVAE(
+                str(models_root / "ear_vae"),
+                str(models_root / "audio_latent_stats.safetensors"),
+                device,
+            )
+            try:
+                sr_l = audio_vae.sample_rate
+                wav_l = audio_vae.decode(audio_cpu.to(device)).T.float().cpu().numpy()
+                return sr_l, wav_l
+            finally:
+                try:
+                    torch.cuda.synchronize(device)
+                except Exception:
+                    pass
+                del audio_vae
+                torch.cuda.empty_cache()
+
+    try:
+        # GPU AudioVAE decode runs concurrently while CPU threads read & feather-blend video strips.
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            audio_fut = ex.submit(_decode_audio_gpu)
+
+            # Header pass: discover global output geometry from compact 28-byte headers.
+            meta: list[tuple[int, int, int, int, int, int]] = []
+            for r in range(ws):
+                p = ipc_dir / _strip_bin_name(strip_tag, r)
+                if not p.is_file():
+                    raise RuntimeError(f"Missing decoded strip file for rank {r} in {ipc_dir}")
+                with open(p, "rb") as f:
+                    magic = f.read(len(_STRIP_MAGIC))
+                    if magic != _STRIP_MAGIC:
+                        raise RuntimeError(f"Invalid strip magic for rank {r} in {ipc_dir}: {magic!r}")
+                    header = f.read(struct.calcsize(_STRIP_HEADER_FMT))
+                if len(header) < struct.calcsize(_STRIP_HEADER_FMT):
+                    raise RuntimeError(f"Truncated strip header for rank {r} in {ipc_dir}")
+                meta.append(struct.unpack(_STRIP_HEADER_FMT, header))
+            H_lat = max(int(m[1]) for m in meta)
+            C = int(meta[0][2])
+            F_out = int(meta[0][3])
+            tw = int(meta[0][5])
+            if not (H_lat > 0 and C == 3 and F_out > 0 and tw > 0):
+                raise RuntimeError(
+                    f"Invalid strip metadata in {ipc_dir}: H_lat={H_lat}, C={C}, "
+                    f"F_out={F_out}, tw={tw}"
+                )
+            H_out, W_out = H_lat * 16, tw
+            acc = torch.zeros((C, F_out, H_out, W_out), dtype=torch.float32)
+            wsum = torch.zeros((1, 1, H_out, W_out), dtype=torch.float32)
+
+            # Streaming pass: only one strip's float32 slice lives at a time.
+            for r in range(ws):
+                y0, y1, dec_strip, wy = _read_strip_bin(ipc_dir / _strip_bin_name(strip_tag, r))
+                if not (0 <= y0 < y1 <= H_lat):
+                    raise RuntimeError(
+                        f"Strip rank {r} row bounds invalid: y0={y0}, y1={y1}, H_lat={H_lat}"
+                    )
+                if tuple(dec_strip.shape) != (C, F_out, (y1 - y0) * 16, tw):
+                    raise RuntimeError(
+                        f"Strip rank {r} shape {tuple(dec_strip.shape)} mismatch expected "
+                        f"{(C, F_out, (y1 - y0) * 16, tw)}"
+                    )
+                py0, py1 = y0 * 16, y1 * 16
+                w = wy[None, None, :, None]
+                acc[:, :, py0:py1, :] += dec_strip.float() * w
+                wsum[:, :, py0:py1, :] += w
+                del dec_strip, wy
+            video = (acc / wsum.clamp(min=1e-6)).mul(0.5).add(0.5).clamp(0, 1).mul(255)
+            frames_u8 = video.permute(1, 2, 3, 0).to(torch.uint8).contiguous().numpy()
+            del acc, wsum, video
+
+            sr, wav = audio_fut.result()
+        gc.collect()
         _save_mp4(frames_u8, wav, job["fps"], sr, out_p)
         print(
             f"[magi2-4gpu] DONE [{job['name']}] -> {out_p} | denoise={denoise_s:.1f}s | "
@@ -342,11 +563,7 @@ def _blend_and_save_single_clip(
             flush=True,
         )
     finally:
-        for stale in out_p.parent.glob(f".magi2_dec_{strip_tag}_r*.pt*"):
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _cleanup_strip_files(ipc_dir, strip_tag)
 
 
 @torch.no_grad()
@@ -527,13 +744,17 @@ def _auto_resident_layers(
     moe_int8: bool = False,
     moe_v3: bool = False,
     moe_v31: bool = False,
+    moe_v32: bool = False,
     cache_mode: str = "Off",
 ) -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
     # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
-    # Single monotonic budget across all MoE variants (v0.2/v3/v3.1) and cache modes:
+    # Single monotonic budget across all MoE variants (v0.2/v3/v3.1/v3.2) and cache modes:
     # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens;
     # with cache ON (or BF16 MoE) the 36-layer ceiling is 68K tokens.
+    # v0.5 MoE v3.2 frees 96 MiB (_moe_hrot_scratch 192 -> 96 MiB) vs v3.1, so it must never reserve
+    # MORE resident layers than v3.1: it inherits the exact same monotonic layer budget table below.
+    _ = moe_v32  # strict monotonicity: v3.2 reserve <= v3.1 reserve
     if moe_int8 and cache_mode == "Off":
         if max_valid <= 78_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom)
@@ -816,11 +1037,43 @@ def main() -> int:
     ap.add_argument("--no-moe-v31", action="store_true", help="Disable v0.4.1 per-token INT8 MoE v3.1 (sets MAGI2_MOE_V31=0)")
     ap.add_argument("--no-moe-v3-gpu-plan", action="store_true", help="Disable zero-host-sync GPU batch plan v2 (sets MAGI2_MOE_V3_GPU_PLAN=0)")
     ap.add_argument("--no-split-proj", action="store_true", help="Disable Track D3 split projections (sets MAGI2_SPLIT_PROJ=0)")
+    # v0.5 feature flags (synchronized to env BEFORE DiT load)
+    ap.add_argument(
+        "--a2a-i8", default=None, choices=["0", "off", "h2s", "all"],
+        help="Cross-island INT8 grp128 A2A mode (sets MAGI2_A2A_I8; default: off)",
+    )
+    ap.add_argument("--no-a2a-i8", action="store_true", help="Disable INT8 grp128 cross-island A2A (sets MAGI2_A2A_I8=0)")
+    ap.add_argument(
+        "--no-split-out", action="store_true",
+        help="Disable zero-extra-VRAM tail-split linear_proj/merge_linear (sets MAGI2_SPLIT_OUT=0)",
+    )
+    ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0; default: 0)")
+    ap.add_argument("--moe-v32", action="store_true", help="Enable opt-in MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=1; default: 0)")
+    ap.add_argument(
+        "--moe-gu-sim64", action="store_true",
+        help="Force 1-pass simultaneous Gate+Up 64+64 kernel: sim64_bf16 on MoE v3.1 (default ON) or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+    )
+    ap.add_argument(
+        "--no-moe-gu-sim64", action="store_true",
+        help="Disable 1-pass sim64 Gate+Up and revert to 2-pass v3.1 BN=128 (sets MAGI2_MOE_GU_SIM64=0)",
+    )
+    ap.add_argument(
+        "--moe-async-unpack", action="store_true",
+        help="Overlap W_down unpack on dedicated unpack stream during W_gate_up on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+    )
+    ap.add_argument(
+        "--sage-step-schedule", action="store_true",
+        help="Enable step-adaptive block-sparse schedule (sets MAGI2_SAGE_STEP_SCHEDULE=1)",
+    )
     ap.add_argument("--parallel-single-decode", action="store_true", help="Force 4-GPU spatial-strip Stage 4 video decode for single clip")
     ap.add_argument("--no-parallel-single-decode", action="store_true", help="Disable auto 4-GPU spatial-strip single-clip decode")
     ap.add_argument("--serve-queue", default="", help="Persistent daemon queue directory (pending/*.json, done/, failed/, STOP sentinel)")
     ap.add_argument("--output", default="")
     args = ap.parse_args()
+    try:
+        _resolve_ffmpeg_preset()
+    except ValueError as exc:
+        ap.error(str(exc))
     if not args.output and not args.serve_queue:
         ap.error("--output is required unless --serve-queue is set")
     if args.serve_queue and not args.output:
@@ -857,6 +1110,25 @@ def main() -> int:
         os.environ["MAGI2_MOE_V3_GPU_PLAN"] = "0"
     if args.no_split_proj:
         os.environ["MAGI2_SPLIT_PROJ"] = "0"
+    # v0.5 env synchronization BEFORE DiT load
+    if args.no_a2a_i8:
+        os.environ["MAGI2_A2A_I8"] = "0"
+    elif args.a2a_i8 is not None:
+        os.environ["MAGI2_A2A_I8"] = str(args.a2a_i8)
+    if args.no_split_out:
+        os.environ["MAGI2_SPLIT_OUT"] = "0"
+    if args.no_moe_v32:
+        os.environ["MAGI2_MOE_V32"] = "0"
+    elif args.moe_v32:
+        os.environ["MAGI2_MOE_V32"] = "1"
+    if args.no_moe_gu_sim64:
+        os.environ["MAGI2_MOE_GU_SIM64"] = "0"
+    elif args.moe_gu_sim64:
+        os.environ["MAGI2_MOE_GU_SIM64"] = "1"
+    if args.moe_async_unpack:
+        os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
+    if args.sage_step_schedule:
+        os.environ["MAGI2_SAGE_STEP_SCHEDULE"] = "1"
     if args.attention_backend is None:
         args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
 
@@ -907,9 +1179,22 @@ def main() -> int:
     sage_sparse_eff = _v03_flag("sm80_sage_sparse_enabled", False) and sage_v4_eff
     sage_top_p_eff = _v03_val("sm80_sage_top_p", args.sage_top_p)
     sage_local_radius_eff = _v03_val("sm80_sage_local_radius", args.sage_local_radius)
+    _on = lambda v: v.strip().lower() not in ("0", "", "false", "no", "off")
     moe_v2_eff = _v03_flag("sm80_moe_v2_enabled", False) and moe_int8_eff
     moe_v3_eff = _v03_flag("sm80_moe_v3_enabled", False) and moe_int8_eff and not moe_v2_eff
-    moe_v31_eff = _v03_flag("sm80_moe_v31_enabled", True) and moe_int8_eff and not moe_v2_eff and not moe_v3_eff
+    moe_v32_eff = (
+        _v03_flag("sm80_moe_v32_enabled", _on(os.environ.get("MAGI2_MOE_V32", "0")))
+        and moe_int8_eff
+        and not moe_v2_eff
+        and not moe_v3_eff
+    )
+    moe_v31_eff = (
+        _v03_flag("sm80_moe_v31_enabled", True)
+        and moe_int8_eff
+        and not moe_v2_eff
+        and not moe_v3_eff
+        and not moe_v32_eff
+    )
     moe_v3_gpu_plan_eff = _v03_flag("sm80_moe_v3_gpu_plan_enabled", True) and moe_v3_eff
     moe_v3_down_tile_eff = _v03_val("sm80_moe_v3_down_tile_mode", 0)
     split_proj_eff = _v03_val("sm80_split_proj_mode", "off")
@@ -917,6 +1202,31 @@ def main() -> int:
     a2a_fp8_eff = _v03_flag("sm80_a2a_fp8_enabled", False)
     cache_i8_eff = _v03_flag("sm80_cache_i8_vram_enabled", False)
     w4a16_cpp_eff = _v03_flag("sm80_w4a16_cpp_enabled", False)
+    a2a_i8_eff = _v03_val("sm80_a2a_i8_mode", os.environ.get("MAGI2_A2A_I8", "off").strip().lower() or "off")
+    split_out_eff = _v03_flag("sm80_split_out_enabled", _on(os.environ.get("MAGI2_SPLIT_OUT", "1")))
+    moe_gu_sim64_eff = (
+        _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "1")))
+        and (moe_v31_eff or moe_v32_eff)
+    )
+    moe_async_unpack_eff = (
+        _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "0")))
+        and (moe_v31_eff or moe_v32_eff)
+    )
+    sage_step_sched_eff = (
+        _v03_flag(
+            "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))
+        )
+        and sage_sparse_eff
+    )
+    step_sched_req = args.sage_step_schedule or _v03_flag(
+        "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))
+    )
+    if step_sched_req and (not sage_step_sched_eff or args.attention_backend != "Sage H8") and parallel.is_main():
+        print(
+            "[magi2-4gpu] WARNING: --sage-step-schedule requires --attention-backend 'Sage H8', Sage v4, "
+            "and --sage-sparse (or MAGI2_SAGE_SPARSE=1); step-adaptive sparsity disabled",
+            flush=True,
+        )
     if args.experts_per_batch <= 0:
         if moe_int8_eff and moe_v3_eff:
             # L2-resident: w_gu = 32 MiB < 40 MiB L2, w_dn = 16 MiB < 40 MiB L2!
@@ -953,6 +1263,8 @@ def main() -> int:
             f"a2a_fp8={a2a_fp8_eff} cache_i8={cache_i8_eff} w4a16_cpp={w4a16_cpp_eff} | "
             f"v0.4: moe_v3={moe_v3_eff} moe_v31={moe_v31_eff} gpu_plan={moe_v3_gpu_plan_eff} "
             f"down_tile={moe_v3_down_tile_eff} split_proj={split_proj_eff} | "
+            f"v0.5: a2a_i8={a2a_i8_eff} split_out={split_out_eff} moe_v32={moe_v32_eff} "
+            f"sim64={moe_gu_sim64_eff} async_unpack={moe_async_unpack_eff} step_sched={sage_step_sched_eff} | "
             f"serve_queue={args.serve_queue or 'off'} | pe={pe_desc}",
             flush=True,
         )
@@ -1014,6 +1326,7 @@ def main() -> int:
             moe_int8=moe_int8_eff,
             moe_v3=moe_v3_eff,
             moe_v31=moe_v31_eff,
+            moe_v32=moe_v32_eff,
             cache_mode=args.cache_mode,
         )
         if serve_mode:
@@ -1172,7 +1485,6 @@ def main() -> int:
                     verbose=True,
                 )
                 out_p = Path(job["output"]).expanduser().resolve()
-                t_dec = time.time()
                 H_lat = int(grid[1])
                 if args.no_parallel_single_decode or H_lat < 4 * ws:
                     use_strip = False
@@ -1184,46 +1496,57 @@ def main() -> int:
                 tile = args.decode_tile_size if args.decode_tile_size > 0 else 256
                 if use_strip:
                     strip_tag = None
+                    strip_dir_str = None
                     if parallel.rank() == 0:
                         strip_tag = f"{os.getpid()}_{int(time.time() * 1000)}"
-                    strip_tag = parallel.broadcast_object(strip_tag)
-                    parallel.barrier()
-                    turbo_vae = None
-                    strip_err = None
-                    try:
-                        turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
-                        _decode_rank_strip(
-                            turbo_vae, job, video_cpu, device, parallel.rank(), ws,
-                            tail_frames(job["fps"]), tile, out_p, strip_tag,
+                        strip_dir_str = str(
+                            _strip_ipc_dir(
+                                out_p,
+                                min_free_bytes=_strip_ipc_min_free_for_latent(
+                                    video_cpu, ws, int(ec.vae_stride[0]), int(tail_frames(job["fps"]))
+                                ),
+                            )
                         )
-                    except Exception as exc:
-                        strip_err = f"{type(exc).__name__}: {exc}"
-                        print(
-                            f"[magi2-serve] Rank {parallel.rank()} strip decode failed: {strip_err}",
-                            flush=True,
-                        )
-                    finally:
-                        if turbo_vae is not None:
-                            del turbo_vae
-                        gc.collect()
-                        torch.cuda.empty_cache()
-                    parallel.barrier()
-                    all_errs = [None] * ws
-                    if dist.is_available() and dist.is_initialized():
-                        dist.all_gather_object(all_errs, strip_err)
-                    else:
-                        all_errs[parallel.rank()] = strip_err
-                    first_err = next(((k, e) for k, e in enumerate(all_errs) if e is not None), None)
-                    blend_err = None
+                    strip_tag, strip_dir_str = parallel.broadcast_object((strip_tag, strip_dir_str))
+                    is_main_rank = parallel.is_main()
+                    strip_dir = Path(strip_dir_str)
                     try:
+                        parallel.barrier()
+                        turbo_vae = None
+                        strip_err = None
+                        try:
+                            turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
+                            _decode_rank_strip(
+                                turbo_vae, job, video_cpu, device, parallel.rank(), ws,
+                                tail_frames(job["fps"]), tile, out_p, strip_tag, strip_dir,
+                            )
+                        except Exception as exc:
+                            strip_err = f"{type(exc).__name__}: {exc}"
+                            print(
+                                f"[magi2-serve] Rank {parallel.rank()} strip decode failed: {strip_err}",
+                                flush=True,
+                            )
+                        finally:
+                            if turbo_vae is not None:
+                                del turbo_vae
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                        parallel.barrier()
+                        all_errs = [None] * ws
+                        if dist.is_available() and dist.is_initialized():
+                            dist.all_gather_object(all_errs, strip_err)
+                        else:
+                            all_errs[parallel.rank()] = strip_err
+                        first_err = next(((k, e) for k, e in enumerate(all_errs) if e is not None), None)
+                        blend_err = None
                         if first_err is not None:
                             blend_err = f"Rank {first_err[0]} strip decode failed: {first_err[1]}"
-                            if parallel.is_main():
+                            if is_main_rank:
                                 print(f"[magi2-serve] {blend_err}", flush=True)
-                        elif parallel.is_main():
+                        elif is_main_rank:
                             try:
                                 _blend_and_save_single_clip(
-                                    job, audio_cpu, ws, device, models_root, out_p, denoise_s, t_dec, strip_tag
+                                    job, audio_cpu, ws, device, models_root, out_p, denoise_s, strip_tag, strip_dir
                                 )
                             except Exception as exc:
                                 blend_err = f"{type(exc).__name__}: {exc}"
@@ -1231,12 +1554,8 @@ def main() -> int:
                         if blend_err is not None:
                             raise RuntimeError(f"blend failed: {blend_err}")
                     finally:
-                        if parallel.is_main():
-                            for stale in out_p.parent.glob(f".magi2_dec_{strip_tag}_r*.pt*"):
-                                try:
-                                    stale.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
+                        if is_main_rank:
+                            _cleanup_strip_files(strip_dir, strip_tag)
                 else:
                     dec_err = None
                     turbo_vae = None
@@ -1369,61 +1688,62 @@ def main() -> int:
         job, video_cpu, audio_cpu, denoise_s = single_clip_payload
         out_p = Path(job["output"]).expanduser().resolve()
         strip_tag = None
+        strip_dir_str = None
         if parallel.rank() == 0:
             strip_tag = f"{os.getpid()}_{int(time.time() * 1000)}"
-        strip_tag = parallel.broadcast_object(strip_tag)
-        parallel.barrier()
-        t_dec = time.time()
-        strip_err = None
-        try:
-            turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
-            try:
-                _decode_rank_strip(
-                    turbo_vae, job, video_cpu, device, parallel.rank(), ws,
-                    tail_frames(job["fps"]), args.decode_tile_size, out_p, strip_tag,
+            strip_dir_str = str(
+                _strip_ipc_dir(
+                    out_p,
+                    min_free_bytes=_strip_ipc_min_free_for_latent(
+                        video_cpu, ws, int(ec.vae_stride[0]), int(tail_frames(job["fps"]))
+                    ),
                 )
-            finally:
-                del turbo_vae
-                gc.collect()
-                torch.cuda.empty_cache()
-        except Exception as exc:
-            strip_err = f"{type(exc).__name__}: {exc}"
-            print(f"[magi2-4gpu] Rank {parallel.rank()} strip decode failed: {strip_err}", flush=True)
-        parallel.barrier()
-        # Collect per-rank strip errors BEFORE tearing down NCCL so Rank 0 reports the exact failing rank.
-        all_errs = [None] * ws
-        if dist.is_available() and dist.is_initialized():
-            dist.all_gather_object(all_errs, strip_err)
-        else:
-            all_errs[parallel.rank()] = strip_err
-        first_err = next(((k, e) for k, e in enumerate(all_errs) if e is not None), None)
+            )
+        strip_tag, strip_dir_str = parallel.broadcast_object((strip_tag, strip_dir_str))
         is_main_rank = parallel.is_main()
-        if dist.is_initialized():
-            dist.destroy_process_group()
-        if first_err is not None:
-            if is_main_rank:
-                for stale in out_p.parent.glob(f".magi2_dec_{strip_tag}_r*.pt*"):
-                    try:
-                        stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            raise RuntimeError(f"Rank {first_err[0]} strip decode failed: {first_err[1]}")
-        if is_main_rank:
+        strip_dir = Path(strip_dir_str)
+        try:
+            parallel.barrier()
+            t_dec = time.time()
+            strip_err = None
             try:
+                turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
+                try:
+                    _decode_rank_strip(
+                        turbo_vae, job, video_cpu, device, parallel.rank(), ws,
+                        tail_frames(job["fps"]), args.decode_tile_size, out_p, strip_tag, strip_dir,
+                    )
+                finally:
+                    del turbo_vae
+                    gc.collect()
+                    torch.cuda.empty_cache()
+            except Exception as exc:
+                strip_err = f"{type(exc).__name__}: {exc}"
+                print(f"[magi2-4gpu] Rank {parallel.rank()} strip decode failed: {strip_err}", flush=True)
+            parallel.barrier()
+            # Collect per-rank strip errors BEFORE tearing down NCCL so Rank 0 reports the exact failing rank.
+            all_errs = [None] * ws
+            if dist.is_available() and dist.is_initialized():
+                dist.all_gather_object(all_errs, strip_err)
+            else:
+                all_errs[parallel.rank()] = strip_err
+            first_err = next(((k, e) for k, e in enumerate(all_errs) if e is not None), None)
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            if first_err is not None:
+                raise RuntimeError(f"Rank {first_err[0]} strip decode failed: {first_err[1]}")
+            if is_main_rank:
                 _blend_and_save_single_clip(
-                    job, audio_cpu, ws, device, models_root, out_p, denoise_s, t_dec, strip_tag
+                    job, audio_cpu, ws, device, models_root, out_p, denoise_s, strip_tag, strip_dir
                 )
                 print(
                     f"[magi2-4gpu] Rank 0 finished 1 clip(s) | decode={time.time() - t_dec:.1f}s | "
                     f"wall_total={time.time() - t_total:.1f}s",
                     flush=True,
                 )
-            finally:
-                for stale in out_p.parent.glob(f".magi2_dec_{strip_tag}_r*.pt*"):
-                    try:
-                        stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        finally:
+            if is_main_rank:
+                _cleanup_strip_files(strip_dir, strip_tag)
         return 0
 
     # Tear down NCCL BEFORE uneven Stage 4 decode; torchrun cleanly joins all worker exits.

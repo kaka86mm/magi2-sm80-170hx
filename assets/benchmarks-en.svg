@@ -1,148 +1,155 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" width="1200" height="650">
-  <rect width="1200" height="650" rx="12" fill="#0f172a"/>
-  <rect x="1" y="1" width="1198" height="648" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680">
+  <rect width="1200" height="680" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="678" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="19.5" font-weight="700">MAGI-2 W4A8 Four-Generation Progression on 4× NVIDIA CMP 170HX 80GB (270 W PL)</text>
-  <text x="32" y="60" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Same-boot ABBA verified · Gray = Baseline · Slate = v0.1 · Teal = v0.2 · Indigo = v0.3 · Bright = v0.4.0 Tier-1 (Dense) / Tier-2 (Sparse+Taylor)</text>
+  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="18.5" font-weight="700">MAGI-2 W4A8 Five-Generation Progression on 4× NVIDIA CMP 170HX 80GB (270 W PL)</text>
+  <text x="32" y="60" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10.5">Same-boot ABBA verified · Gray = Baseline · Slate = v0.1 · Teal = v0.2 · Indigo = v0.3 · Emerald/Sky = v0.4 · Bright = v0.5.0 Tier-1 / Tier-2</text>
 
-  <!-- Left Panel: End-to-End 16-Step Denoise & Step Latency -->
+  <!-- Left Panel: 540p T2V 16-Step Denoise -->
   <g transform="translate(32,80)">
-    <rect width="556" height="540" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="15" font-weight="700">End-to-End 16-Step Denoise &amp; Step Latency (Lower is Better)</text>
+    <rect width="556" height="462" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="14.5" font-weight="700">540p T2V 16-Step Denoise (s, lower is faster)</text>
 
-    <!-- 1. 540p T2V 16-step -->
-    <g transform="translate(20,46)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">540p T2V 16-Step (T1 / T2)</text>
-      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">141.7 → 79.7 → 73.6 → 72.6 / 66.3s (2.14×)</text>
-      <rect x="0" y="19" width="218" height="6" rx="2" fill="#64748b" opacity="0.50"/>
-      <rect x="0" y="27" width="150" height="6" rx="2" fill="#475569" opacity="0.80"/>
-      <rect x="0" y="35" width="123" height="6" rx="2" fill="#0d9488" opacity="0.80"/>
-      <rect x="0" y="43" width="113" height="6" rx="2" fill="#6366f1" opacity="0.85"/>
-      <rect x="0" y="51" width="112" height="6" rx="2" fill="#10b981"/>
-      <rect x="0" y="59" width="102" height="7" rx="2" fill="#34d399"/>
-    </g>
+    <g transform="translate(20,44)">
+      <!-- Baseline -->
+      <text x="0" y="11" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">Baseline (Triton+NCCL)</text>
+      <text x="516" y="11" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">141.7 s (1.00×)</text>
+      <rect x="0" y="17" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
 
-    <!-- 2. 720p I2V 16-step -->
-    <g transform="translate(20,128)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p I2V 16-Step (Sparse+Taylor)</text>
-      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">335.0 → 184.2 → 126.4 → 120.8s (2.77×)</text>
-      <rect x="0" y="19" width="516" height="7" rx="2" fill="#64748b" opacity="0.50"/>
-      <rect x="0" y="28" width="333" height="7" rx="2" fill="#475569" opacity="0.80"/>
-      <rect x="0" y="37" width="284" height="7" rx="2" fill="#0284c7" opacity="0.80"/>
-      <rect x="0" y="46" width="195" height="7" rx="2" fill="#6366f1" opacity="0.85"/>
-      <rect x="0" y="55" width="186" height="9" rx="2" fill="#38bdf8"/>
-    </g>
+      <!-- v0.1.0 -->
+      <text x="0" y="45" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.1.0 (Dual-Island + C++)</text>
+      <text x="516" y="45" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">97.6 s (1.45×)</text>
+      <rect x="0" y="51" width="206.6" height="6" rx="2" fill="#475569" opacity="0.90"/>
 
-    <!-- 3. 540p Steady Step -->
-    <g transform="translate(20,208)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">540p Steady Step (32.3K tok)</text>
-      <text x="516" y="13" text-anchor="end" fill="#10b981" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">8.40 → 4.80 → 4.33 / 3.89s (2.16×)</text>
-      <rect x="0" y="19" width="193" height="6" rx="2" fill="#64748b" opacity="0.50"/>
-      <rect x="0" y="27" width="134" height="6" rx="2" fill="#475569" opacity="0.80"/>
-      <rect x="0" y="35" width="110" height="6" rx="2" fill="#0d9488" opacity="0.80"/>
-      <rect x="0" y="43" width="100" height="6" rx="2" fill="#6366f1" opacity="0.85"/>
-      <rect x="0" y="51" width="99" height="6" rx="2" fill="#10b981"/>
-      <rect x="0" y="59" width="89" height="7" rx="2" fill="#34d399"/>
-    </g>
+      <!-- v0.2.0 -->
+      <text x="0" y="79" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.2.0 (INT8 MoE + Sage H8)</text>
+      <text x="516" y="79" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">79.7 s (1.78×)</text>
+      <rect x="0" y="85" width="168.7" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
 
-    <!-- 4. 720p Full Step -->
-    <g transform="translate(20,290)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p Full Step (T1 / T2 Sparse)</text>
-      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">22.5 → 12.5 → 10.95 / 8.96s (2.51×)</text>
-      <rect x="0" y="19" width="516" height="6" rx="2" fill="#64748b" opacity="0.50"/>
-      <rect x="0" y="27" width="337" height="6" rx="2" fill="#475569" opacity="0.80"/>
-      <rect x="0" y="35" width="286" height="6" rx="2" fill="#0284c7" opacity="0.80"/>
-      <rect x="0" y="43" width="259" height="6" rx="2" fill="#6366f1" opacity="0.85"/>
-      <rect x="0" y="51" width="251" height="6" rx="2" fill="#38bdf8"/>
-      <rect x="0" y="59" width="205" height="7" rx="2" fill="#7dd3fc"/>
-    </g>
+      <!-- v0.3.0 dual -->
+      <text x="0" y="113" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.3.0 (Sage v4 + 4-Chunk T1 / T2)</text>
+      <text x="516" y="113" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">73.6 s / 69.4 s</text>
+      <rect x="0" y="119" width="155.8" height="6" rx="2" fill="#6366f1" opacity="0.60"/>
+      <rect x="0" y="128" width="146.9" height="6" rx="2" fill="#818cf8" opacity="0.95"/>
 
-    <!-- 5. 720p Cache HIT -->
-    <g transform="translate(20,372)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p Cache HIT (INT8 Taylor)</text>
-      <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">4.35 → 1.22 → 1.17 → 0.87s (5.00×)</text>
-      <rect x="0" y="19" width="200" height="7" rx="2" fill="#64748b" opacity="0.50"/>
-      <rect x="0" y="28" width="56" height="7" rx="2" fill="#475569" opacity="0.80"/>
-      <rect x="0" y="37" width="54" height="7" rx="2" fill="#7c3aed" opacity="0.80"/>
-      <rect x="0" y="46" width="40" height="10" rx="2" fill="#a78bfa"/>
-    </g>
+      <!-- v0.4.0 dual -->
+      <text x="0" y="159" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.4.0 (MoE v3.1 + BN=128 T1 / T2)</text>
+      <text x="516" y="159" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">72.6 s / 66.3 s</text>
+      <rect x="0" y="165" width="153.7" height="6" rx="2" fill="#10b981" opacity="0.55"/>
+      <rect x="0" y="174" width="140.4" height="6" rx="2" fill="#34d399" opacity="0.95"/>
 
-    <!-- 6. 720p Stage 4 VAE Decode -->
-    <g transform="translate(20,446)">
-      <text x="0" y="13" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="12" font-weight="600">720p Stage 4 VAE (4-GPU Strip)</text>
-      <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-family="ui-monospace,monospace" font-size="10.2" font-weight="700">~32s (1 GPU) → 8.3–11.0s (~3–3.9×)</text>
-      <rect x="0" y="20" width="340" height="9" rx="2" fill="#64748b" opacity="0.55"/>
-      <rect x="0" y="33" width="117" height="11" rx="2" fill="#f59e0b"/>
-      <text x="0" y="60" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="10">Zero horizontal seam artifacts · Partition-of-unity vertical feathering</text>
+      <!-- v0.5.0 Tier-1 -->
+      <rect x="-6" y="190" width="528" height="76" rx="6" fill="#0f172a" opacity="0.65"/>
+      <text x="0" y="205" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-1 Default (sim64_bf16 + Split-Out)</text>
+      <text x="516" y="205" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">69.8 s (2.03×, SSIM 0.934)</text>
+      <rect x="0" y="211" width="147.8" height="7" rx="2" fill="#10b981"/>
+
+      <!-- v0.5.0 Tier-2 -->
+      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-2 (--sage-sparse, top_p=0.92, Off / Taylor)</text>
+      <text x="516" y="243" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">62.4 s (2.27×) / 53.0 s (2.67×)</text>
+      <rect x="0" y="249" width="132.1" height="6" rx="2" fill="#f59e0b" opacity="0.75"/>
+      <rect x="0" y="258" width="112.2" height="7" rx="2" fill="#fbbf24"/>
+
+      <!-- Fidelity & Gate Box -->
+      <g transform="translate(0,280)">
+        <rect x="0" y="0" width="516" height="132" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="21" fill="#34d399" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-1 Default (1-Pass sim64_bf16 + Split-Out A2A):</text>
+        <text x="12" y="37" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 69.8 s (2.03×) · SSIM 0.934 · 720p 179.6 s (1.87×) · SSIM 0.962</text>
+        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2 (--sage-sparse, top_p=0.92, Off / Taylor + StepSched):</text>
+        <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 62.4 s (2.27×) / 53.0 s (2.67×) · 720p 116.9 s (2.87×) / 114.3 s (2.93×)</text>
+        <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">Gate: 94/94 SM80 Kernels (0B spill) · 73 C ABI · 39/39 Tier-1 · 40L cos 0.9989</text>
+        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">Fidelity vs Flash H8 (seed=42); bars = 16-step denoise only (Stage 4 VAE separate)</text>
+      </g>
     </g>
   </g>
 
-  <!-- Right Panel: 40-Layer Same-Boot ABBA Breakdown (540p) -->
+  <!-- Right Panel: 720p I2V 16-Step Denoise -->
   <g transform="translate(612,80)">
-    <rect width="556" height="540" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="30" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="14.5" font-weight="700">40-Layer 540p ABBA: 8,373 → 4,467 (v0.3) → 4,332 / 3,865 ms</text>
+    <rect width="556" height="462" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="14.5" font-weight="700">720p I2V 16-Step Denoise (s, lower is faster)</text>
 
-    <g transform="translate(20,46)" font-family="ui-monospace,monospace" font-size="10.5">
-      <!-- 1. Attention Total -->
-      <text x="0" y="13" fill="#e2e8f0">Attention Total (40L: v0.2 → v0.3 → v0.4 T2)</text>
-      <text x="516" y="13" text-anchor="end" fill="#38bdf8" font-weight="700">2,624 → 2,182 → 1,703 ms (1.54×)</text>
-      <rect x="0" y="19" width="440" height="8" rx="2" fill="#0284c7" opacity="0.70"/>
-      <rect x="0" y="29" width="366" height="8" rx="2" fill="#6366f1" opacity="0.85"/>
-      <rect x="0" y="39" width="286" height="9" rx="2" fill="#38bdf8"/>
+    <g transform="translate(20,44)">
+      <!-- Baseline -->
+      <text x="0" y="11" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">Baseline (Triton+NCCL)</text>
+      <text x="516" y="11" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">335.0 s (1.00×)</text>
+      <rect x="0" y="17" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
 
-      <!-- 2. Sage-2 Core -->
-      <g transform="translate(0,60)">
-        <text x="0" y="13" fill="#e2e8f0">Sage-2 Core (v0.2 → v0.3 → Paired BN=128)</text>
-        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">1,924 → 1,627 → 1,027 ms (1.87×)</text>
-        <rect x="0" y="19" width="323" height="8" rx="2" fill="#0d9488" opacity="0.70"/>
-        <rect x="0" y="29" width="273" height="8" rx="2" fill="#6366f1" opacity="0.85"/>
-        <rect x="0" y="39" width="172" height="9" rx="2" fill="#34d399"/>
-      </g>
+      <!-- v0.1.0 -->
+      <text x="0" y="45" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.1.0 (Dual-Island + C++)</text>
+      <text x="516" y="45" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">216.1 s (1.55×)</text>
+      <rect x="0" y="51" width="193.5" height="6" rx="2" fill="#475569" opacity="0.90"/>
 
-      <!-- 3. MoE MLP -->
-      <g transform="translate(0,120)">
-        <text x="0" y="13" fill="#e2e8f0">MoE MLP (36L: Base → v0.3 → v0.4 MoE v3.1)</text>
-        <text x="516" y="13" text-anchor="end" fill="#10b981" font-weight="700">4,210 → 2,122 → 1,984 ms (2.12×)</text>
-        <rect x="0" y="19" width="440" height="8" rx="2" fill="#64748b" opacity="0.50"/>
-        <rect x="0" y="29" width="222" height="8" rx="2" fill="#6366f1" opacity="0.85"/>
-        <rect x="0" y="39" width="207" height="9" rx="2" fill="#10b981"/>
-      </g>
+      <!-- v0.2.0 -->
+      <text x="0" y="79" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.2.0 (INT8 MoE + Sage H8)</text>
+      <text x="516" y="79" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">184.2 s (1.82×)</text>
+      <rect x="0" y="85" width="165.0" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
 
-      <!-- 4. Exposed A2A Wait -->
-      <g transform="translate(0,180)">
-        <text x="0" y="13" fill="#e2e8f0">Exposed A2A Wait (v0.1 → 2Ch → 4Ch+SplitQKV)</text>
-        <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-weight="700">1,454 → 740 → 582 ms (2.50×)</text>
-        <rect x="0" y="19" width="440" height="8" rx="2" fill="#64748b" opacity="0.50"/>
-        <rect x="0" y="29" width="224" height="8" rx="2" fill="#b45309" opacity="0.80"/>
-        <rect x="0" y="39" width="176" height="9" rx="2" fill="#f59e0b"/>
-      </g>
+      <!-- v0.3.0 dual -->
+      <text x="0" y="113" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.3.0 (T1 / T2+Taylor)</text>
+      <text x="516" y="113" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">183.9 s / 126.4 s</text>
+      <rect x="0" y="119" width="164.7" height="6" rx="2" fill="#6366f1" opacity="0.60"/>
+      <rect x="0" y="128" width="113.2" height="6" rx="2" fill="#818cf8" opacity="0.95"/>
 
-      <!-- 5. Paired BN=128 Sparse -->
-      <g transform="translate(0,240)">
-        <text x="0" y="13" fill="#e2e8f0">Paired BN=128 Sparse (16K, 4-Head Chunk)</text>
-        <text x="516" y="13" text-anchor="end" fill="#a78bfa" font-weight="700">2.35 → 0.35 ms (6.62×; cos 1.000)</text>
-        <rect x="0" y="19" width="360" height="8" rx="2" fill="#64748b" opacity="0.55"/>
-        <rect x="0" y="29" width="54" height="10" rx="2" fill="#a78bfa"/>
-      </g>
+      <!-- v0.4.0 dual -->
+      <text x="0" y="159" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.4.0 (T1 / T2+Taylor)</text>
+      <text x="516" y="159" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">181.0 s / 120.8 s</text>
+      <rect x="0" y="165" width="162.1" height="6" rx="2" fill="#0284c7" opacity="0.60"/>
+      <rect x="0" y="174" width="108.2" height="6" rx="2" fill="#38bdf8" opacity="0.95"/>
 
-      <!-- 6. Attn linear_g -->
-      <g transform="translate(0,294)">
-        <text x="0" y="13" fill="#e2e8f0">Attn linear_g (Pre-QKV vs Post-qkv_rest)</text>
-        <text x="516" y="13" text-anchor="end" fill="#f59e0b" font-weight="700">37.2 → 7.5 ms (4.96×; +0.01 GiB)</text>
-        <rect x="0" y="19" width="360" height="8" rx="2" fill="#64748b" opacity="0.55"/>
-        <rect x="0" y="29" width="73" height="10" rx="2" fill="#fbbf24"/>
-      </g>
+      <!-- v0.5.0 Tier-1 -->
+      <rect x="-6" y="190" width="528" height="76" rx="6" fill="#0f172a" opacity="0.65"/>
+      <text x="0" y="205" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-1 (Fast)</text>
+      <text x="516" y="205" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">179.6 s (1.87×, SSIM 0.962)</text>
+      <rect x="0" y="211" width="160.8" height="7" rx="2" fill="#10b981"/>
 
-      <!-- 7. Fidelity & Verification Box -->
-      <g transform="translate(0,350)">
-        <rect width="516" height="122" rx="6" fill="#0f172a" stroke="#334155"/>
-        <text x="12" y="20" fill="#34d399" font-size="10" font-weight="700">v0.4.0 Tier-1 Default (MoE v3.1 + Sage v4.1 + Split-QKV):</text>
-        <text x="12" y="36" fill="#cbd5e1" font-size="9.2">540p SSIM 0.9553 / 30.9dB / Aud 0.993 · 720p SSIM 0.9612 / 30.9dB / Aud 0.998</text>
-        <text x="12" y="58" fill="#7dd3fc" font-size="10" font-weight="700">v0.4.0 Tier-2 (--sage-sparse --sage-top-p 0.92 + Taylor):</text>
-        <text x="12" y="74" fill="#cbd5e1" font-size="9.2">540p 66.3s (2.14×, SSIM 0.874/Aud 0.986) · 720p 120.8s (2.77×, SSIM 0.929/0.996)</text>
-        <text x="12" y="96" fill="#c4b5fd" font-size="9.5" font-weight="700">Gate: 81/81 SM80 Kernels (0B spill) · 67 C ABI · 35/35 Tier-1 · 40L cos &gt;= 0.996</text>
-        <text x="12" y="112" fill="#94a3b8" font-size="8.8">All metrics vs Flash H8 (seed=42); Tier-1 FP32 scatter lifts SSIM +0.010 to +0.014</text>
+      <!-- v0.5.0 Tier-2 -->
+      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-2 (Taylor / +StepSched)</text>
+      <text x="516" y="243" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">116.9 s (2.87×) / 114.3 s (2.93×)</text>
+      <rect x="0" y="249" width="104.7" height="6" rx="2" fill="#f59e0b" opacity="0.75"/>
+      <rect x="0" y="258" width="102.4" height="7" rx="2" fill="#fbbf24"/>
+
+      <!-- Fidelity & Gate Box -->
+      <g transform="translate(0,280)">
+        <rect x="0" y="0" width="516" height="132" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="21" fill="#34d399" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-1 (Fast) — All-VRAM Ulysses SP=4 + MoE EP=4:</text>
+        <text x="12" y="37" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">720p 179.6 s (1.87×) · SSIM 0.962 · 540p 69.8 s (2.03×) · SSIM 0.934</text>
+        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2 (Taylor / +StepSched, 4-Chunk Sage-2 v4.1):</text>
+        <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">720p 116.9 s (2.87×, SSIM 0.932) / 114.3 s (2.93×) · 540p 62.4 s / 53.0 s</text>
+        <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">Stage 4: /dev/shm M2ST BF16 4-GPU Strip VAE ∥ AudioVAE + ffmpeg (5.6–8.4 s)</text>
+        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">MoE GU + Step 2 ABBA: 4.11 s / 3.66 s · moe_gu -132 ms · Combined -213 ms</text>
       </g>
     </g>
+  </g>
+
+  <!-- Footer Strip: Same-Boot 540p Step 2 ABBA & Stage 4 Decode -->
+  <g transform="translate(32,558)">
+    <rect width="1136" height="106" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="22" fill="#f1f5f9" font-family="-apple-system,sans-serif" font-size="12.5" font-weight="700">Same-Boot 540p Step 2 ABBA &amp; Stage 4 Decode (40-Layer, 4× CMP 170HX)</text>
+
+    <!-- ABBA rows -->
+    <text x="20" y="40" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">8A v0.4 ref</text>
+    <rect x="150" y="32" width="220" height="8" rx="2" fill="#64748b" opacity="0.60"/>
+    <text x="630" y="40" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,328 ms (1.00×)</text>
+
+    <text x="20" y="58" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">8D +Split-Out</text>
+    <rect x="150" y="50" width="217.0" height="8" rx="2" fill="#818cf8" opacity="0.85"/>
+    <text x="630" y="58" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,270 ms (-59 ms)</text>
+
+    <text x="20" y="76" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">v0.5 Tier-1</text>
+    <rect x="150" y="68" width="209.2" height="8" rx="2" fill="#10b981" opacity="0.80"/>
+    <text x="630" y="76" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,115 ms (-213 ms)</text>
+
+    <text x="20" y="94" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">v0.5 Tier-2</text>
+    <rect x="150" y="86" width="186.0" height="8" rx="2" fill="#fbbf24"/>
+    <text x="630" y="94" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">3,659 ms (-669 ms)</text>
+
+    <!-- Separator -->
+    <line x1="652" y1="18" x2="652" y2="90" stroke="#334155" stroke-width="1"/>
+
+    <!-- Stage 4 Decode -->
+    <text x="672" y="22" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">Stage 4 VAE + AudioVAE + MP4 (4-GPU Strip)</text>
+    <text x="672" y="50" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">540p: 8.5 → 5.6 s (-34%) · 720p: 32 → 11.0 → 8.0 s (4.0×)</text>
+    <text x="672" y="72" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">720p auto 4-GPU /dev/shm M2ST; 540p BF16 VAE ∥ AudioVAE</text>
+    <text x="672" y="90" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">+ Streaming ffmpeg veryfast (5.6–8.4 s)</text>
   </g>
 </svg>

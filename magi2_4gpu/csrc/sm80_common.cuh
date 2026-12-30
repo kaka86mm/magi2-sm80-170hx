@@ -37,15 +37,19 @@ namespace magi2_sm80 {
 // RAII device guard: switches to `dev` when needed and restores the caller's device on scope exit.
 struct DeviceGuard {
   int prev_ = -1;
+  bool changed_ = false;
   explicit DeviceGuard(int dev) {
     if (cudaGetDevice(&prev_) != cudaSuccess) {
       (void)cudaGetLastError();
       prev_ = -1;
     }
-    if (dev >= 0 && dev != prev_) CK_CUDA(cudaSetDevice(dev));
+    if (dev >= 0 && dev != prev_) {
+      CK_CUDA(cudaSetDevice(dev));
+      changed_ = true;
+    }
   }
   ~DeviceGuard() {
-    if (prev_ >= 0) (void)cudaSetDevice(prev_);
+    if (changed_ && prev_ >= 0) (void)cudaSetDevice(prev_);
   }
   DeviceGuard(const DeviceGuard&) = delete;
   DeviceGuard& operator=(const DeviceGuard&) = delete;
