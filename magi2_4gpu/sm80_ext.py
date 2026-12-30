@@ -134,8 +134,14 @@ def sm80_w4a16_cpp_enabled() -> bool:
 # --- v0.4 runtime toggles ---
 
 def sm80_moe_v3_enabled() -> bool:
-    """Runtime switch: v0.4 Track D1 2-CTA fused INT8 MoE v3 engine (default ON; MAGI2_MOE_V3=0 -> v0.2)."""
-    return _env_flag("MAGI2_MOE_V3", "1")
+    """Runtime switch: experimental v0.4 Track D1 BM=64 2-stage grp256 INT8 MoE v3 (opt-in; default OFF)."""
+    return _env_flag("MAGI2_MOE_V3", "0")
+
+
+def sm80_moe_v31_enabled() -> bool:
+    """Runtime switch: v0.4.0 default ON 3-stage 2-CTA/SM champion-tile fused gather + coalesced uint4
+    writeback + coalesced FP32 scatter (MAGI2_MOE_V31=0 -> classic v0.2)."""
+    return _env_flag("MAGI2_MOE_V31", "1")
 
 
 def sm80_moe_v3_gpu_plan_enabled() -> bool:
@@ -307,6 +313,12 @@ def get_lib() -> Optional[ctypes.CDLL]:
         )
         lib.magi2_moe_down_scatter_i8_v3.argtypes = (
             [c_vp] * 6 + [c_i] + [c_vp] * 5 + [c_i64] + [c_i] * 4 + [c_vp]
+        )
+        lib.magi2_moe_gate_up_swiglu_fwht_i8_v31.argtypes = (
+            [c_vp] * 7 + [c_i] + [c_vp] * 3 + [c_i] * 3 + [c_vp]
+        )
+        lib.magi2_moe_down_scatter_i8_64x256_pertok.argtypes = (
+            [c_vp] * 6 + [c_i] + [c_vp] * 3 + [c_i64] + [c_i] * 3 + [c_vp]
         )
     except AttributeError as exc:
         raise RuntimeError(
@@ -2103,6 +2115,239 @@ def moe_down_scatter_i8_v3_cpp(
             d_out,
             d_exp,
             int(mode_tile),
+            _stream_ptr(dev),
+        )
+    return out
+
+
+def moe_gate_up_swiglu_fwht_i8_v31_cpp(
+    head_x_i8: Tensor,
+    head_x_scales: Tensor,
+    w_gu_i8: Tensor,
+    w_gu_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    *,
+    tok_idx: Optional[Tensor] = None,
+    tmp_h_bf16: Optional[Tensor] = None,
+    out_h_i8: Optional[Tensor] = None,
+    out_h_scales: Optional[Tensor] = None,
+    max_rows: Optional[int] = None,
+) -> tuple[Tensor, Tensor]:
+    """v0.4.0 Track D1-v3.1: BM=128 3-stage 2-CTA/SM fused indirect gather + W_gu + SwiGLU7 + FWHT-256."""
+    lib = get_lib()
+    assert lib is not None
+    assert head_x_i8.is_cuda, "moe_gate_up_swiglu_fwht_i8_v31_cpp requires CUDA tensors"
+    dev = head_x_i8.device
+    assert head_x_i8.ndim == 2 and head_x_i8.dtype == torch.int8 and head_x_i8.is_contiguous(), (
+        "head_x_i8 must be contiguous int8 2D [src_rows, d_in]"
+    )
+    src_rows, d_in = int(head_x_i8.shape[0]), int(head_x_i8.shape[1])
+    assert d_in >= 128 and d_in % 64 == 0, (
+        f"moe_gate_up_swiglu_fwht_i8_v31_cpp requires d_in>=128,d_in%64==0; got d_in={d_in}"
+    )
+    assert head_x_scales.ndim == 1 and head_x_scales.dtype == torch.float32 and head_x_scales.is_contiguous(), (
+        "head_x_scales must be contiguous float32 1D"
+    )
+    assert int(head_x_scales.numel()) >= src_rows, (
+        f"head_x_scales numel {int(head_x_scales.numel())} < src_rows {src_rows}"
+    )
+    assert w_gu_i8.ndim == 3 and w_gu_i8.dtype == torch.int8 and w_gu_i8.is_contiguous(), (
+        "w_gu_i8 must be contiguous int8 3D [b_act, 2*d_exp, d_in]"
+    )
+    assert int(w_gu_i8.shape[2]) == d_in, (
+        f"w_gu_i8 shape[2] {int(w_gu_i8.shape[2])} != d_in {d_in}"
+    )
+    d_exp = int(w_gu_i8.shape[1]) // 2
+    assert d_exp >= 256 and d_exp % 256 == 0, (
+        f"moe_gate_up_swiglu_fwht_i8_v31_cpp requires d_exp>=256,d_exp%256==0; got d_exp={d_exp}"
+    )
+    assert w_gu_sc.ndim == 2 and w_gu_sc.dtype == torch.float32 and w_gu_sc.is_contiguous(), (
+        "w_gu_sc must be contiguous float32 2D"
+    )
+    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    assert (
+        tile_table.dtype == torch.int32
+        and tile_table.is_contiguous()
+        and tile_table.ndim == 2
+        and int(tile_table.shape[1]) == 3
+    ), "tile_table must be contiguous int32 [num_tiles, 3]"
+    for name, t in (
+        ("head_x_scales", head_x_scales),
+        ("w_gu_i8", w_gu_i8),
+        ("w_gu_sc", w_gu_sc),
+        ("e_ids", e_ids),
+        ("tile_table", tile_table),
+    ):
+        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if tok_idx is not None:
+        assert tok_idx.dtype == torch.int32 and tok_idx.is_contiguous(), (
+            "tok_idx must be contiguous int32"
+        )
+        assert tok_idx.device == dev, f"tok_idx device {tok_idx.device} != {dev}"
+        m = int(max_rows) if max_rows is not None else int(tok_idx.numel())
+        assert int(tok_idx.numel()) >= m, (
+            f"tok_idx numel {int(tok_idx.numel())} < m {m}"
+        )
+    else:
+        m = src_rows if max_rows is None else int(max_rows)
+    assert m <= src_rows, f"m {m} > src_rows {src_rows}"
+    if tmp_h_bf16 is not None:
+        _require_buf(tmp_h_bf16, m * d_exp, torch.bfloat16, "tmp_h_bf16", device=dev)
+        h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_tmp = torch.empty((m, d_exp), dtype=torch.bfloat16, device=dev)
+    if out_h_i8 is not None:
+        _require_buf(out_h_i8, m * d_exp, torch.int8, "out_h_i8", device=dev)
+        h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_i8 = torch.empty((m, d_exp), dtype=torch.int8, device=dev)
+    if out_h_scales is not None:
+        _require_buf(out_h_scales, m, torch.float32, "out_h_scales", device=dev)
+        h_sc = out_h_scales.view(-1)[:m]
+    else:
+        h_sc = torch.empty((m,), dtype=torch.float32, device=dev)
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        tok_ptr = tok_idx.data_ptr() if tok_idx is not None else 0
+        lib.magi2_moe_gate_up_swiglu_fwht_i8_v31(
+            head_x_i8.data_ptr(),
+            head_x_scales.data_ptr(),
+            tok_ptr,
+            w_gu_i8.data_ptr(),
+            w_gu_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            h_tmp.data_ptr(),
+            h_i8.data_ptr(),
+            h_sc.data_ptr(),
+            int(m),
+            d_in,
+            d_exp,
+            _stream_ptr(dev),
+        )
+    return h_i8, h_sc
+
+
+def moe_down_scatter_i8_64x256_pertok_cpp(
+    h_i8: Tensor,
+    h_scales: Tensor,
+    w_dn_i8: Tensor,
+    w_dn_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    *,
+    out_buf: Optional[Tensor] = None,
+    tok_idx: Optional[Tensor] = None,
+    wts: Optional[Tensor] = None,
+) -> Tensor:
+    """v0.4.0 Track D1-v3.1: BM=64 3-stage 2-CTA/SM W_down + coalesced FP32 scatter / BF16 writeback."""
+    lib = get_lib()
+    assert lib is not None
+    assert h_i8.is_cuda, "moe_down_scatter_i8_64x256_pertok_cpp requires CUDA tensors"
+    dev = h_i8.device
+    assert h_i8.ndim == 2 and h_i8.dtype == torch.int8 and h_i8.is_contiguous(), (
+        "h_i8 must be contiguous int8 2D [m, d_exp]"
+    )
+    m, d_exp = int(h_i8.shape[0]), int(h_i8.shape[1])
+    assert d_exp >= 128 and d_exp % 64 == 0, (
+        f"moe_down_scatter_i8_64x256_pertok_cpp requires d_exp>=128,d_exp%64==0; got d_exp={d_exp}"
+    )
+    assert h_scales.ndim == 1 and h_scales.dtype == torch.float32 and h_scales.is_contiguous(), (
+        "h_scales must be contiguous float32 1D"
+    )
+    assert int(h_scales.numel()) >= m, (
+        f"h_scales numel {int(h_scales.numel())} < m {m}"
+    )
+    assert w_dn_i8.ndim == 3 and w_dn_i8.dtype == torch.int8 and w_dn_i8.is_contiguous(), (
+        "w_dn_i8 must be contiguous int8 3D [b_act, d_out, d_exp]"
+    )
+    assert int(w_dn_i8.shape[2]) == d_exp, (
+        f"w_dn_i8 shape[2] {int(w_dn_i8.shape[2])} != d_exp {d_exp}"
+    )
+    d_out = int(w_dn_i8.shape[1])
+    assert d_out >= 256 and d_out % 256 == 0, (
+        f"moe_down_scatter_i8_64x256_pertok_cpp requires d_out>=256,d_out%256==0; got d_out={d_out}"
+    )
+    assert w_dn_sc.ndim == 2 and w_dn_sc.dtype == torch.float32 and w_dn_sc.is_contiguous(), (
+        "w_dn_sc must be contiguous float32 2D"
+    )
+    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    assert (
+        tile_table.dtype == torch.int32
+        and tile_table.is_contiguous()
+        and tile_table.ndim == 2
+        and int(tile_table.shape[1]) == 3
+    ), "tile_table must be contiguous int32 [num_tiles, 3]"
+    assert (tok_idx is None) == (wts is None), (
+        "moe_down_scatter_i8_64x256_pertok_cpp requires BOTH tok_idx and wts for fused scatter-add"
+    )
+    for name, t in (
+        ("h_scales", h_scales),
+        ("w_dn_i8", w_dn_i8),
+        ("w_dn_sc", w_dn_sc),
+        ("e_ids", e_ids),
+        ("tile_table", tile_table),
+    ):
+        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if tok_idx is not None:
+        assert tok_idx.dtype == torch.int32 and tok_idx.is_contiguous(), (
+            "tok_idx must be contiguous int32"
+        )
+        assert tok_idx.device == dev, f"tok_idx device {tok_idx.device} != {dev}"
+        assert int(tok_idx.numel()) >= m, (
+            f"tok_idx numel {int(tok_idx.numel())} < m {m}"
+        )
+        assert wts.dtype == torch.float32 and wts.is_contiguous(), (
+            "wts must be contiguous float32"
+        )
+        assert wts.device == dev, f"wts device {wts.device} != {dev}"
+        assert int(wts.numel()) >= m, f"wts numel {int(wts.numel())} < m {m}"
+        assert out_buf is not None, (
+            "moe_down_scatter_i8_64x256_pertok_cpp fused scatter-add requires out_buf (2D fp32)"
+        )
+        assert (
+            out_buf.ndim == 2
+            and out_buf.is_contiguous()
+            and out_buf.dtype == torch.float32
+            and out_buf.device == dev
+        ), (
+            "out_buf must be 2D contiguous float32 on same device; got "
+            f"shape={tuple(out_buf.shape)}, dtype={out_buf.dtype}, "
+            f"contiguous={out_buf.is_contiguous()}, device={out_buf.device}"
+        )
+        assert int(out_buf.shape[1]) == d_out, (
+            f"out_buf shape[1] {int(out_buf.shape[1])} != d_out {d_out}"
+        )
+        out = out_buf
+        dst_row_stride = int(out_buf.stride(0))
+    else:
+        if out_buf is not None:
+            _require_buf(out_buf, m * d_out, torch.bfloat16, "out_buf", device=dev)
+            out = out_buf.view(-1)[: m * d_out].view(m, d_out)
+        else:
+            out = torch.empty((m, d_out), dtype=torch.bfloat16, device=dev)
+        dst_row_stride = d_out
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        tok_ptr = tok_idx.data_ptr() if tok_idx is not None else 0
+        wts_ptr = wts.data_ptr() if wts is not None else 0
+        lib.magi2_moe_down_scatter_i8_64x256_pertok(
+            h_i8.data_ptr(),
+            h_scales.data_ptr(),
+            w_dn_i8.data_ptr(),
+            w_dn_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            tok_ptr,
+            wts_ptr,
+            out.data_ptr(),
+            int(dst_row_stride),
+            int(m),
+            d_out,
+            d_exp,
             _stream_ptr(dev),
         )
     return out

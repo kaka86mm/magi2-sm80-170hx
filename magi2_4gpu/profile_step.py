@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--no-w4a16-cpp", action="store_true", help="Disable zero-copy C++ W4A16 dense linear (sets MAGI2_W4A16_CPP=0)")
     # v0.4 feature flags (synchronized to env BEFORE loading DiT)
     ap.add_argument("--no-moe-v3", action="store_true", help="Disable Track D1 fused MoE v3 (sets MAGI2_MOE_V3=0)")
+    ap.add_argument("--no-moe-v31", action="store_true", help="Disable v0.4.1 per-token INT8 MoE v3.1 (sets MAGI2_MOE_V31=0)")
     ap.add_argument("--no-moe-v3-gpu-plan", action="store_true", help="Disable zero-host-sync GPU batch plan v2 (sets MAGI2_MOE_V3_GPU_PLAN=0)")
     ap.add_argument("--moe-v3-down-tile", type=int, default=-1, help="Force MoE v3 down tile mode (sets MAGI2_MOE_V3_DOWN_TILE if >=0)")
     ap.add_argument("--no-split-proj", action="store_true", help="Disable Track D3 split projections (sets MAGI2_SPLIT_PROJ=0)")
@@ -90,6 +91,8 @@ def main() -> int:
     # v0.4 env synchronization BEFORE DiT load
     if args.no_moe_v3:
         os.environ["MAGI2_MOE_V3"] = "0"
+    if args.no_moe_v31:
+        os.environ["MAGI2_MOE_V31"] = "0"
     if args.no_moe_v3_gpu_plan:
         os.environ["MAGI2_MOE_V3_GPU_PLAN"] = "0"
     if args.moe_v3_down_tile >= 0:
@@ -151,6 +154,7 @@ def main() -> int:
     cache_i8 = _v02_flag("sm80_cache_i8_vram_enabled")
     w4a16_cpp = _v02_flag("sm80_w4a16_cpp_enabled")
     moe_v3 = _v02_flag("sm80_moe_v3_enabled")
+    moe_v31 = _v02_flag("sm80_moe_v31_enabled")
     moe_v3_gpu_plan = _v02_flag("sm80_moe_v3_gpu_plan_enabled")
     moe_v3_down_tile = _v03_val("sm80_moe_v3_down_tile_mode", 0)
     split_proj = _v02_flag("sm80_split_proj_enabled")
@@ -165,7 +169,7 @@ def main() -> int:
             f"v0.3: sage_v4={sage_v4} sage_sparse={sage_sparse} top_p={sage_top_p} "
             f"local_radius={sage_local_radius} moe_v2={moe_v2} attn_4chunk={attn_4chunk} "
             f"a2a_fp8={a2a_fp8} cache_i8={cache_i8} w4a16_cpp={w4a16_cpp} | "
-            f"v0.4: moe_v3={moe_v3} gpu_plan={moe_v3_gpu_plan} "
+            f"v0.4: moe_v3={moe_v3} moe_v31={moe_v31} gpu_plan={moe_v3_gpu_plan} "
             f"down_tile={moe_v3_down_tile} split_proj={split_proj} sparse_bn64={sparse_bn64} ===",
             flush=True,
         )
@@ -234,6 +238,26 @@ def main() -> int:
             return _f
         layer.attention.forward = _mk_attn(orig_attn_fwd)
 
+        orig_qkv_fwd = layer.attention.linear_qkv.forward
+        orig_qkv_pair = getattr(layer.attention.linear_qkv, "_fwd_split_pair", None)
+        if isinstance(orig_qkv_pair, tuple) and len(orig_qkv_pair) == 2 and all(
+            callable(p) for p in orig_qkv_pair
+        ):
+            # Track D3 split W_qkv is a 2-tuple (part0, part1); wrap BOTH elements.
+            layer.attention.linear_qkv._fwd_split_pair = tuple(
+                (lambda *a, _f=p, **kw: _rec("attn_qkv_proj", lambda: _f(*a, **kw)))
+                for p in orig_qkv_pair
+            )
+        elif orig_qkv_pair is None:
+            # Non-split mode: time the monolithic QKV GEMM via forward.
+            layer.attention.linear_qkv.forward = lambda *a, _f=orig_qkv_fwd, **kw: _rec(
+                "attn_qkv_proj", lambda: _f(*a, **kw)
+            )
+        elif callable(orig_qkv_pair):
+            layer.attention.linear_qkv._fwd_split_pair = lambda *a, _f=orig_qkv_pair, **kw: _rec(
+                "attn_qkv_proj", lambda: _f(*a, **kw)
+            )
+
         orig_mlp_fwd = layer.mlp.forward
         is_moe = hasattr(layer.mlp, "moe_mlp")
         def _mk_mlp(f, moe_flag):
@@ -258,10 +282,19 @@ def main() -> int:
                 return _f
 
             layer.mlp.split_linear.forward = _mk_split(orig_split)
-            if callable(orig_split_pair):
+            if isinstance(orig_split_pair, tuple) and len(orig_split_pair) == 2 and all(
+                callable(p) for p in orig_split_pair
+            ):
+                # Track D3 _fwd_split_pair is a 2-tuple (part0, part1), not a single callable.
+                # Wrap BOTH elements so moe_split_merge reports 36*2 + 36 = 108 calls with SPLIT_PROJ=1.
+                layer.mlp.split_linear._fwd_split_pair = tuple(
+                    (lambda *a, _f=p, **kw: _rec("moe_split_merge", lambda: _f(*a, **kw)))
+                    for p in orig_split_pair
+                )
+            elif callable(orig_split_pair):
                 # Preserve (and time) the Track D3 split-pair attribute; never drop it when wrapping forward.
                 layer.mlp.split_linear._fwd_split_pair = lambda *a, _f=orig_split_pair, **kw: _rec(
-                    "moe_split_pair", lambda: _f(*a, **kw)
+                    "moe_split_merge", lambda: _f(*a, **kw)
                 )
             orig_merge = layer.mlp.merge_linear.forward
             layer.mlp.merge_linear.forward = lambda x, s=None, f=orig_merge: _rec("moe_split_merge", lambda: f(x, s))
@@ -315,6 +348,9 @@ def main() -> int:
         ("moe_build_batch_plan_gpu_v2_cpp", "moe_plan_v2"),
         ("moe_gate_up_swiglu_fwht_i8_v3_cpp", "moe_gu_v3"),
         ("moe_down_scatter_i8_v3_cpp", "moe_dn_scatter_v3"),
+        # v0.4.1 MoE v3.1 wrappers (guarded via hasattr)
+        ("moe_gate_up_swiglu_fwht_i8_v31_cpp", "moe_gu_v31"),
+        ("moe_down_scatter_i8_64x256_pertok_cpp", "moe_dn_scatter_v31"),
     ]:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)

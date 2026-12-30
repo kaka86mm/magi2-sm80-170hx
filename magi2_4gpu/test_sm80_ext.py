@@ -1852,6 +1852,156 @@ def main():
         )
     print("[34b] split W_split [512,8192]->(2048,6144): 4/4 head-extract Send tensors bit-exact", flush=True)
 
+    # 35. v0.4.1 Track D1-v3.1 Per-Token INT8 MoE Exact Parity & Coalesced Scatter Gate
+    # [35a] Exact parity: unaligned tail sizes, uneven expert counts, indirect + contiguous gather
+    S_35, M_35, E_35, D_in_35, D_exp_35, D_out_35 = 768, 2111, 8, 512, 2048, 512
+    cb_35 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    e_ids_35 = torch.arange(E_35, dtype=torch.int32, device=dev)
+    gu_q_35 = torch.randint(0, 256, (E_35, 2 * D_exp_35, D_in_35 // 2), dtype=torch.uint8, device=dev)
+    gu_sr_35 = torch.randn((E_35, 2 * D_exp_35, D_in_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc_35 = torch.randn((E_35, 2 * D_exp_35), dtype=torch.float32, device=dev) * 0.02
+    dn_q_35 = torch.randint(0, 256, (E_35, D_out_35, D_exp_35 // 2), dtype=torch.uint8, device=dev)
+    dn_sr_35 = torch.randn((E_35, D_out_35, D_exp_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc_35 = torch.randn((E_35, D_out_35), dtype=torch.float32, device=dev) * 0.02
+    w_gu_i8_35 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_35, gu_sr_35, cb_35, e_ids_35)
+    w_dn_i8_35 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_35, dn_sr_35, cb_35, e_ids_35)
+    head_x_i8_35 = torch.randint(-127, 128, (S_35, D_in_35), dtype=torch.int8, device=dev)
+    head_x_sc_35 = torch.rand((S_35,), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    counts_35 = [int(160 + (e * 53) % 180) for e in range(E_35)]
+    counts_35[-1] += M_35 - sum(counts_35)
+    assert sum(counts_35) == M_35 and all(c > 0 for c in counts_35)
+    tab_128_35 = build_tile_table_bm64_fast(counts_35, dev, bm=128)
+    sorted_toks_35 = torch.randint(0, S_35, (M_35,), dtype=torch.int32, device=dev)
+    sorted_wts_35 = torch.rand((M_35,), dtype=torch.float32, device=dev) / E_35
+
+    # v0.2 reference chain (gather -> gate_up -> down -> weighted scatter)
+    x_i8_v02_35, x_sc_v02_35 = sm80_ext.gather_rows_i8_blk256_cpp(head_x_i8_35, head_x_sc_35, sorted_toks_35)
+    h_i8_v02_35, h_sc_v02_35 = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
+        x_i8_v02_35, x_sc_v02_35, w_gu_i8_35, gu_sc_35, e_ids_35, tab_128_35
+    )
+    # v3.1 indirect gather gate_up bit-exact vs v0.2
+    h_i8_v31_35, h_sc_v31_35 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+        head_x_i8_35, head_x_sc_35, w_gu_i8_35, gu_sc_35, e_ids_35, tab_128_35,
+        tok_idx=sorted_toks_35, max_rows=M_35,
+    )
+    assert torch.equal(h_i8_v31_35, h_i8_v02_35), "[35a] gate_up_v31 indirect gather h_i8 not bit-exact vs v0.2!"
+    assert torch.equal(h_sc_v31_35, h_sc_v02_35), "[35a] gate_up_v31 indirect gather h_sc not bit-exact vs v0.2!"
+    # v3.1 contiguous mode (tok_idx=None) on gathered rows bit-exact vs v0.2
+    h_i8_v31c_35, h_sc_v31c_35 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+        x_i8_v02_35, x_sc_v02_35, w_gu_i8_35, gu_sc_35, e_ids_35, tab_128_35,
+        tok_idx=None, max_rows=M_35,
+    )
+    assert torch.equal(h_i8_v31c_35, h_i8_v02_35), "[35a] gate_up_v31 contiguous h_i8 not bit-exact vs v0.2!"
+    assert torch.equal(h_sc_v31c_35, h_sc_v02_35), "[35a] gate_up_v31 contiguous h_sc not bit-exact vs v0.2!"
+
+    # BF16 down mode (tok_idx=None) bit-exact vs v0.2
+    dn_bf16_v02_35 = sm80_ext.moe_down_i8_blk256_cpp(
+        h_i8_v02_35, h_sc_v02_35, w_dn_i8_35, dn_sc_35, e_ids_35, tab_128_35
+    )
+    dn_bf16_v31_35 = sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+        h_i8_v31_35, h_sc_v31_35, w_dn_i8_35, dn_sc_35, e_ids_35, tab_128_35,
+        out_buf=None, tok_idx=None, wts=None,
+    )
+    assert torch.equal(dn_bf16_v31_35, dn_bf16_v02_35), "[35a] down_scatter_64x256_pertok BF16 not bit-exact vs v0.2!"
+
+    # FP32 scatter mode vs exact FP32 reference and vs v0.2 + weighted_scatter_add
+    out_v31_f32_35 = torch.zeros((S_35, D_out_35), dtype=torch.float32, device=dev)
+    sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+        h_i8_v31_35, h_sc_v31_35, w_dn_i8_35, dn_sc_35, e_ids_35, tab_128_35,
+        out_buf=out_v31_f32_35, tok_idx=sorted_toks_35, wts=sorted_wts_35,
+    )
+    out_v02_f32_35 = torch.zeros((S_35, D_out_35), dtype=torch.float32, device=dev)
+    sm80_ext.weighted_scatter_add_i32_cpp(dn_bf16_v02_35, sorted_toks_35, sorted_wts_35, out_v02_f32_35)
+
+    h_f32_35 = h_i8_v31_35.float() * h_sc_v31_35.unsqueeze(1)
+    w_dn_f32_35 = w_dn_i8_35.float() * dn_sc_35.unsqueeze(-1)
+    out_ref_f32_35 = torch.zeros((S_35, D_out_35), dtype=torch.float32, device=dev)
+    prev_tf32_35 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        row_off_35 = 0
+        for e_35, cnt_35 in enumerate(counts_35):
+            r0_35, r1_35 = row_off_35, row_off_35 + cnt_35
+            y_e_35 = h_f32_35[r0_35:r1_35] @ w_dn_f32_35[e_35].t()
+            out_ref_f32_35.index_add_(
+                0,
+                sorted_toks_35[r0_35:r1_35].long(),
+                y_e_35 * sorted_wts_35[r0_35:r1_35].unsqueeze(1),
+            )
+            row_off_35 = r1_35
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32_35
+    cos_f32_35 = F.cosine_similarity(out_v31_f32_35.flatten(), out_ref_f32_35.flatten(), dim=0).item()
+    cos_v02_35 = F.cosine_similarity(out_v31_f32_35.flatten(), out_v02_f32_35.flatten(), dim=0).item()
+    print(
+        f"[35a] MoE v3.1 per-token exact parity: gate_up bit-exact (indirect+contiguous) | "
+        f"down BF16 bit-exact | scatter cos_f32={cos_f32_35:.6f} cos_v02={cos_v02_35:.6f}",
+        flush=True,
+    )
+    assert cos_f32_35 >= 0.9999, f"[35a] scatter vs FP32 ref cosine too low: {cos_f32_35}"
+    assert cos_v02_35 >= 0.9995, f"[35a] scatter vs v0.2 cosine too low: {cos_v02_35}"
+
+    # [35b] 540p Realistic Single-Batch Microbench (S=M=32344, E=32, D_in=512, D_exp=2048, D_out=512)
+    S_35b, M_35b, E_35b, D_in_35b, D_exp_35b, D_out_35b = 32344, 32344, 32, 512, 2048, 512
+    counts_35b = [int(1010 + ((e * 137) % 41) - 20) for e in range(E_35b)]
+    counts_35b[-1] += M_35b - sum(counts_35b)
+    tab_128_35b = build_tile_table_bm64_fast(counts_35b, dev, bm=128)
+    e_ids_35b = torch.arange(E_35b, dtype=torch.int32, device=dev)
+    head_x_i8_35b = torch.randint(-127, 128, (S_35b, D_in_35b), dtype=torch.int8, device=dev)
+    head_x_sc_35b = torch.rand((S_35b,), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    sorted_toks_35b = torch.randint(0, S_35b, (M_35b,), dtype=torch.int32, device=dev)
+    sorted_wts_35b = torch.rand((M_35b,), dtype=torch.float32, device=dev) / E_35b
+    gu_sc_35b = torch.randn((E_35b, 2 * D_exp_35b), dtype=torch.float32, device=dev) * 0.02
+    dn_sc_35b = torch.randn((E_35b, D_out_35b), dtype=torch.float32, device=dev) * 0.02
+    w_gu_i8_35b = torch.randint(-127, 128, (E_35b, 2 * D_exp_35b, D_in_35b), dtype=torch.int8, device=dev)
+    w_dn_i8_35b = torch.randint(-127, 128, (E_35b, D_out_35b, D_exp_35b), dtype=torch.int8, device=dev)
+    tmp_h_bf16_35b = torch.empty((M_35b, D_exp_35b), dtype=torch.bfloat16, device=dev)
+    h_i8_35b = torch.empty((M_35b, D_exp_35b), dtype=torch.int8, device=dev)
+    h_sc_35b = torch.empty((M_35b,), dtype=torch.float32, device=dev)
+    x_i8_g_35b = torch.empty((M_35b, D_in_35b), dtype=torch.int8, device=dev)
+    x_sc_g_35b = torch.empty((M_35b,), dtype=torch.float32, device=dev)
+    dn_bf16_35b = torch.empty((M_35b, D_out_35b), dtype=torch.bfloat16, device=dev)
+    out_f32_35b = torch.zeros((S_35b, D_out_35b), dtype=torch.float32, device=dev)
+
+    def _v02_bench_35b():
+        out_f32_35b.zero_()
+        xi8, xsc = sm80_ext.gather_rows_i8_blk256_cpp(
+            head_x_i8_35b, head_x_sc_35b, sorted_toks_35b,
+            dst_i8=x_i8_g_35b, dst_scales=x_sc_g_35b,
+        )
+        hi8, hsc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
+            xi8, xsc, w_gu_i8_35b, gu_sc_35b, e_ids_35b, tab_128_35b,
+            out_h_i8=h_i8_35b, out_h_scales=h_sc_35b, tmp_h_bf16=tmp_h_bf16_35b,
+        )
+        dn = sm80_ext.moe_down_i8_blk256_cpp(
+            hi8, hsc, w_dn_i8_35b, dn_sc_35b, e_ids_35b, tab_128_35b, out_bf16=dn_bf16_35b
+        )
+        sm80_ext.weighted_scatter_add_i32_cpp(dn, sorted_toks_35b, sorted_wts_35b, out_f32_35b)
+
+    def _v31_bench_35b():
+        out_f32_35b.zero_()
+        hi8, hsc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+            head_x_i8_35b, head_x_sc_35b, w_gu_i8_35b, gu_sc_35b, e_ids_35b, tab_128_35b,
+            tok_idx=sorted_toks_35b, tmp_h_bf16=tmp_h_bf16_35b,
+            out_h_i8=h_i8_35b, out_h_scales=h_sc_35b, max_rows=M_35b,
+        )
+        sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            hi8, hsc, w_dn_i8_35b, dn_sc_35b, e_ids_35b, tab_128_35b,
+            out_buf=out_f32_35b, tok_idx=sorted_toks_35b, wts=sorted_wts_35b,
+        )
+
+    ms_v02_35b = bench(_v02_bench_35b, 3, 10)
+    ms_v31_35b = bench(_v31_bench_35b, 3, 10)
+    tops_v02_35b = 6.0 * M_35b * D_exp_35b * D_in_35b / (ms_v02_35b * 1e-3) / 1e12
+    tops_v31_35b = 6.0 * M_35b * D_exp_35b * D_in_35b / (ms_v31_35b * 1e-3) / 1e12
+    print(
+        f"[35b] MoE v3.1 microbench S={S_35b} M={M_35b} E={E_35b}: "
+        f"v0.2={ms_v02_35b:.2f}ms ({tops_v02_35b:.1f} TOPS) | "
+        f"v3.1={ms_v31_35b:.2f}ms ({tops_v31_35b:.1f} TOPS) | "
+        f"speedup={ms_v02_35b / ms_v31_35b:.2f}x",
+        flush=True,
+    )
+
     sm80_ext.shutdown_sm80_ext()
     print("\nALL TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
 

@@ -522,7 +522,12 @@ def _encode_all_conditions_rank0(
 
 
 def _auto_resident_layers(
-    max_valid: int, *, moe_int8: bool = False, moe_v3: bool = False, cache_mode: str = "Off"
+    max_valid: int,
+    *,
+    moe_int8: bool = False,
+    moe_v3: bool = False,
+    moe_v31: bool = False,
+    cache_mode: str = "Off",
 ) -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
     # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
@@ -533,6 +538,17 @@ def _auto_resident_layers(
     if moe_int8 and moe_v3:
         if max_valid <= 90_000:
             return 36
+    if moe_int8 and moe_v31:
+        # v0.4.1 MoE v3.1 shares the proven safe envelope: <=78K with cache=Off, <=68K with cache ON
+        # -> 36/36 resident at 720p (63.3K tokens) with ~104 MiB extra margin.
+        if cache_mode == "Off":
+            if max_valid <= 78_000:
+                return 36
+        else:
+            if max_valid <= 68_000:
+                return 36
+            if max_valid <= 90_000:
+                return 32
     if moe_int8 and cache_mode == "Off":
         if max_valid <= 78_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom)
@@ -773,7 +789,7 @@ def main() -> int:
     ap.add_argument("--resident-moe-layers", default="auto", help="auto or integer 0..36 (36 = all 40 layers in VRAM)")
     ap.add_argument(
         "--experts-per-batch", type=int, default=int(os.environ.get("MAGI2_EPB", "0")),
-        help="0=auto (16 for v0.4 MoE v3 L2-resident, 32 for INT8 MoE v0.2, 128 for BF16); "
+        help="0=auto (32 for INT8 MoE v3.1/v0.2, 16 for opt-in MAGI2_MOE_V3=1, 128 for BF16); "
              "explicit --experts-per-batch N / MAGI2_EPB always wins",
     )
     ap.add_argument("--token-chunk", type=int, default=8192)
@@ -810,6 +826,7 @@ def main() -> int:
     ap.add_argument("--no-cache-i8", action="store_true", help="Disable INT8 VRAM cache (sets MAGI2_CACHE_I8_VRAM=0)")
     # v0.4 feature flags (synchronized to env BEFORE DiT load)
     ap.add_argument("--no-moe-v3", action="store_true", help="Disable Track D1 fused MoE v3 (sets MAGI2_MOE_V3=0)")
+    ap.add_argument("--no-moe-v31", action="store_true", help="Disable v0.4.1 per-token INT8 MoE v3.1 (sets MAGI2_MOE_V31=0)")
     ap.add_argument("--no-moe-v3-gpu-plan", action="store_true", help="Disable zero-host-sync GPU batch plan v2 (sets MAGI2_MOE_V3_GPU_PLAN=0)")
     ap.add_argument("--no-split-proj", action="store_true", help="Disable Track D3 split projections (sets MAGI2_SPLIT_PROJ=0)")
     ap.add_argument("--parallel-single-decode", action="store_true", help="Force 4-GPU spatial-strip Stage 4 video decode for single clip")
@@ -847,6 +864,8 @@ def main() -> int:
     # v0.4 env synchronization BEFORE DiT load
     if args.no_moe_v3:
         os.environ["MAGI2_MOE_V3"] = "0"
+    if args.no_moe_v31:
+        os.environ["MAGI2_MOE_V31"] = "0"
     if args.no_moe_v3_gpu_plan:
         os.environ["MAGI2_MOE_V3_GPU_PLAN"] = "0"
     if args.no_split_proj:
@@ -902,7 +921,8 @@ def main() -> int:
     sage_top_p_eff = _v03_val("sm80_sage_top_p", args.sage_top_p)
     sage_local_radius_eff = _v03_val("sm80_sage_local_radius", args.sage_local_radius)
     moe_v2_eff = _v03_flag("sm80_moe_v2_enabled", False) and moe_int8_eff
-    moe_v3_eff = _v03_flag("sm80_moe_v3_enabled", True) and moe_int8_eff and not moe_v2_eff
+    moe_v3_eff = _v03_flag("sm80_moe_v3_enabled", False) and moe_int8_eff and not moe_v2_eff
+    moe_v31_eff = _v03_flag("sm80_moe_v31_enabled", True) and moe_int8_eff and not moe_v2_eff and not moe_v3_eff
     moe_v3_gpu_plan_eff = _v03_flag("sm80_moe_v3_gpu_plan_enabled", True) and moe_v3_eff
     moe_v3_down_tile_eff = _v03_val("sm80_moe_v3_down_tile_mode", 0)
     split_proj_eff = _v03_flag("sm80_split_proj_enabled", True)
@@ -944,7 +964,7 @@ def main() -> int:
             f"v0.3: sage_v4={sage_v4_eff} sage_sparse={sage_sparse_eff} top_p={sage_top_p_eff} "
             f"local_radius={sage_local_radius_eff} moe_v2={moe_v2_eff} attn_4chunk={attn_4chunk_eff} "
             f"a2a_fp8={a2a_fp8_eff} cache_i8={cache_i8_eff} w4a16_cpp={w4a16_cpp_eff} | "
-            f"v0.4: moe_v3={moe_v3_eff} gpu_plan={moe_v3_gpu_plan_eff} "
+            f"v0.4: moe_v3={moe_v3_eff} moe_v31={moe_v31_eff} gpu_plan={moe_v3_gpu_plan_eff} "
             f"down_tile={moe_v3_down_tile_eff} split_proj={split_proj_eff} | "
             f"serve_queue={args.serve_queue or 'off'} | pe={pe_desc}",
             flush=True,
@@ -1003,7 +1023,11 @@ def main() -> int:
 
     if args.resident_moe_layers == "auto":
         res_layers = _auto_resident_layers(
-            max_valid, moe_int8=moe_int8_eff, moe_v3=moe_v3_eff, cache_mode=args.cache_mode
+            max_valid,
+            moe_int8=moe_int8_eff,
+            moe_v3=moe_v3_eff,
+            moe_v31=moe_v31_eff,
+            cache_mode=args.cache_mode,
         )
         if serve_mode:
             # Reserve ~10.5 GiB on Rank 0 so Qwen3.5-27B W4A8 + tiled TurboVAED never OOM alongside resident DiT.

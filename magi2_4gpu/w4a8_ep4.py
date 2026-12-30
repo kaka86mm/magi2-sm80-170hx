@@ -297,6 +297,15 @@ class DistributedW4A8Magi2:
             and sm80_ext.sm80_moe_v3_enabled()
             and not self._use_moe_v2
         )
+        # v0.4.0 default: 3-stage 2-CTA/SM champion-tile fused gather + coalesced uint4
+        # writeback + coalesced FP32 scatter (MAGI2_MOE_V31=0 -> classic v0.2).
+        self._use_moe_v31 = bool(
+            self.moe_int8
+            and self._use_sm80_cpp
+            and sm80_ext.sm80_moe_v31_enabled()
+            and not self._use_moe_v2
+            and not self._use_moe_v3
+        )
         self._use_moe_v3_gpu_plan = bool(
             self._use_moe_v3 and sm80_ext.sm80_moe_v3_gpu_plan_enabled()
         )
@@ -570,6 +579,16 @@ class DistributedW4A8Magi2:
                 # BF16 dn_out staging buffer for weighted_scatter_add_i32_cpp
                 if self._moe_x_scratch is None or self._moe_x_scratch.numel() < need_x:
                     self._moe_x_scratch = torch.empty((need_x,), dtype=torch.bfloat16, device=dev)
+            elif self._use_moe_v31:
+                # v0.4.0 Track D1-v3.1: fused indirect gather + coalesced uint4 writeback +
+                # per-token [M] H scales. Only _moe_h_sc_scratch + _moe_hrot_scratch (Tmp_h_bf16)
+                # are needed up front (no _moe_x_i8/_moe_x_sc/_moe_x/_moe_wdn_i8 -> ~104 MiB saved).
+                if self._moe_h_sc_scratch is None or self._moe_h_sc_scratch.numel() < hot_limit:
+                    self._moe_h_sc_scratch = torch.empty(
+                        (hot_limit,), dtype=torch.float32, device=dev
+                    )
+                if self._moe_hrot_scratch is None or self._moe_hrot_scratch.numel() < need_h:
+                    self._moe_hrot_scratch = torch.empty((need_h,), dtype=torch.bfloat16, device=dev)
             else:
                 need_x = hot_limit * d_head
                 if self._moe_x_i8_scratch is None or self._moe_x_i8_scratch.numel() < need_x:
@@ -1575,6 +1594,97 @@ class DistributedW4A8Magi2:
                                 )
                                 sm80_ext.weighted_scatter_add_i32_cpp(
                                     dn_out, sl_toks, sl_wts, out_h_f32
+                                )
+                    elif self._use_moe_v31:
+                        # v0.4.0 Track D1-v3.1: 3-stage 2-CTA/SM champion-tile fused gather +
+                        # coalesced uint4 writeback + coalesced FP32 scatter (per-token [M] H scales).
+                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        if n_tok <= hot_limit:
+                            tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
+                            w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
+                            h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+                                head_x_i8,
+                                head_x_sc,
+                                w_gu_i8,
+                                gu_sc,
+                                e_ids,
+                                tile_table,
+                                tok_idx=sub_toks,
+                                tmp_h_bf16=self._moe_hrot_scratch,
+                                out_h_i8=self._moe_h_i8_scratch,
+                                out_h_scales=self._moe_h_sc_scratch,
+                            )
+                            w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
+                            sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+                                h_i8,
+                                h_sc,
+                                w_dn_i8,
+                                dn_sc,
+                                e_ids,
+                                tile_table,
+                                out_buf=out_h_f32,
+                                tok_idx=sub_toks,
+                                wts=sub_wts,
+                            )
+                        else:
+                            # Large-token slicing: both unpacked weight matrices stay resident.
+                            w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                            )
+                            need_wdn = int(e_ids.numel()) * d_head * d_exp
+                            if (
+                                self._moe_wdn_i8_scratch is None
+                                or self._moe_wdn_i8_scratch.numel() < need_wdn
+                            ):
+                                self._moe_wdn_i8_scratch = torch.empty(
+                                    (need_wdn,), dtype=torch.int8, device=dev
+                                )
+                            w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                            )
+                            for s_off in range(0, n_tok, hot_limit):
+                                s_end = min(s_off + hot_limit, n_tok)
+                                sl_toks = sub_toks[s_off:s_end]
+                                sl_wts = sub_wts[s_off:s_end]
+                                if s_off == 0 and s_end == n_tok:
+                                    s_counts = batch_counts
+                                else:
+                                    s_counts = []
+                                    cursor = 0
+                                    for n in batch_counts:
+                                        s_counts.append(max(0, min(cursor + n, s_end) - max(cursor, s_off)))
+                                        cursor += n
+                                tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
+                                if int(tile_table.shape[0]) == 0:
+                                    continue
+                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    w_gu_i8,
+                                    gu_sc,
+                                    e_ids,
+                                    tile_table,
+                                    tok_idx=sl_toks,
+                                    tmp_h_bf16=self._moe_hrot_scratch,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales=self._moe_h_sc_scratch,
+                                )
+                                sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+                                    h_i8,
+                                    h_sc,
+                                    w_dn_i8,
+                                    dn_sc,
+                                    e_ids,
+                                    tile_table,
+                                    out_buf=out_h_f32,
+                                    tok_idx=sl_toks,
+                                    wts=sl_wts,
                                 )
                     else:
                         e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
@@ -3237,23 +3347,30 @@ class DistributedW4A8Magi2:
         model.pre_adapter.rope.to_empty(device=device)
         model.reset_buffers()
 
-        for (li, local_prefix), qdict in non_moe_qbuf.items():
+        for (li, local_prefix) in list(non_moe_qbuf.keys()):
+            qdict = non_moe_qbuf.pop((li, local_prefix))
             prefix = f"block.layers.{li}.{local_prefix}"
             marker = layer_markers[li][prefix]
             bits = _BITS_BY_FORMAT[marker["format"]]
             gs = int(marker.get("group_size", 16))
             rot = int(marker.get("convrot_groupsize", 256))
+            q_w = qdict.pop("weight")
+            q_sr = qdict.pop("weight_s_rel")
+            q_sc = qdict.pop("weight_s_channel")
+            q_cb = qdict.pop("weight_codebook", None)
             holder._bind_quantized_linear(
                 model.block.layers[li],
                 local_prefix,
-                qdict["weight"],
-                qdict["weight_s_rel"],
-                qdict["weight_s_channel"],
-                qdict.get("weight_codebook"),
+                q_w,
+                q_sr,
+                q_sc,
+                q_cb,
                 gs,
                 rot,
                 bits,
             )
+            del q_w, q_sr, q_sc, q_cb, qdict
+        del non_moe_qbuf
 
         # Initialize Dual-Island NV12+DMA all_to_all (4-GPU) & pre-split mHC proj weights (0 extra VRAM!)
         if holder._use_sm80_cpp:
