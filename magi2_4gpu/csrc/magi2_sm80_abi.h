@@ -277,7 +277,9 @@ void magi2_moe_down_scatter_i8_64x256_pertok(const void* H_i8, const void* H_sca
 // mode == 0: 2-pass BM=128, BN=128 (80 KiB SMEM, per-128-col fp16 scales Tmp_h_sc_f16 [M, D_exp/128]).
 // mode == 1: 1-pass simultaneous Gate+Up BM=128, BN=64+64 (48 KiB SMEM, zero sGate BF16 truncation,
 //            per-64-col fp16 scales Tmp_h_sc_f16 [M, D_exp/64]).
-// Both emit per-token [M] Out_h_i8 [M, D_exp] + Out_h_scales [M] fp32 for champion 64x256 W_down+scatter.
+// mode == 2: 1-pass simultaneous Gate+Up sim64 BF16 epilogue + 2D G=8 L2-swizzle (48 KiB SMEM),
+//            Tmp_h_i8 is bf16[M, D_exp], Tmp_h_sc_f16 unused (NULL allowed), FWHT-256 quantizes to i8.
+// All modes emit per-token [M] Out_h_i8 [M, D_exp] + Out_h_scales [M] fp32 for champion 64x256 W_down+scatter.
 void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Head_x_scales,
                                           const void* Tok_idx_i32_opt,
                                           const void* W_gu_i8, const void* W_gu_sc,

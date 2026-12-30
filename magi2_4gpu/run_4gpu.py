@@ -925,21 +925,21 @@ def main() -> int:
     # v0.5 feature flags (synchronized to env BEFORE DiT load)
     ap.add_argument(
         "--a2a-i8", default=None, choices=["0", "off", "h2s", "all"],
-        help="Cross-island INT8 grp128 A2A mode (sets MAGI2_A2A_I8; default: h2s)",
+        help="Cross-island INT8 grp128 A2A mode (sets MAGI2_A2A_I8; default: off)",
     )
     ap.add_argument("--no-a2a-i8", action="store_true", help="Disable INT8 grp128 cross-island A2A (sets MAGI2_A2A_I8=0)")
     ap.add_argument(
         "--no-split-out", action="store_true",
         help="Disable zero-extra-VRAM tail-split linear_proj/merge_linear (sets MAGI2_SPLIT_OUT=0)",
     )
-    ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0)")
+    ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0; default: 0)")
     ap.add_argument(
         "--moe-gu-sim64", action="store_true",
-        help="Use 1-pass simultaneous Gate+Up 64+64 kernel in MoE v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+        help="Use 1-pass simultaneous Gate+Up 64+64 kernel: sim64_bf16 on MoE v3.1 or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
-        help="Overlap W_down unpack on copy stream during W_gate_up (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+        help="Overlap W_down unpack on copy stream during W_gate_up on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
     )
     ap.add_argument(
         "--sage-step-schedule", action="store_true",
@@ -1061,13 +1061,17 @@ def main() -> int:
     a2a_fp8_eff = _v03_flag("sm80_a2a_fp8_enabled", False)
     cache_i8_eff = _v03_flag("sm80_cache_i8_vram_enabled", False)
     w4a16_cpp_eff = _v03_flag("sm80_w4a16_cpp_enabled", False)
-    a2a_i8_eff = _v03_val("sm80_a2a_i8_mode", os.environ.get("MAGI2_A2A_I8", "h2s").strip().lower() or "h2s")
+    a2a_i8_eff = _v03_val("sm80_a2a_i8_mode", os.environ.get("MAGI2_A2A_I8", "off").strip().lower() or "off")
     _on = lambda v: v.strip().lower() not in ("0", "", "false", "no", "off")
     split_out_eff = _v03_flag("sm80_split_out_enabled", _on(os.environ.get("MAGI2_SPLIT_OUT", "1")))
-    moe_v32_eff = _v03_flag("sm80_moe_v32_enabled", _on(os.environ.get("MAGI2_MOE_V32", "1"))) and moe_int8_eff
-    moe_gu_sim64_eff = _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "0"))) and moe_v32_eff
+    moe_v32_eff = _v03_flag("sm80_moe_v32_enabled", _on(os.environ.get("MAGI2_MOE_V32", "0"))) and moe_int8_eff
+    moe_gu_sim64_eff = (
+        _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "0")))
+        and (moe_v31_eff or moe_v32_eff)
+    )
     moe_async_unpack_eff = (
-        _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "0"))) and moe_v32_eff
+        _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "0")))
+        and (moe_v31_eff or moe_v32_eff)
     )
     sage_step_sched_eff = _v03_flag(
         "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))

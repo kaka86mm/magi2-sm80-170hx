@@ -75,11 +75,11 @@ def main() -> int:
     ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0)")
     ap.add_argument(
         "--moe-gu-sim64", action="store_true",
-        help="Enable 1-pass simultaneous Gate+Up 64+64 in MoE v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+        help="Enable 1-pass simultaneous Gate+Up 64+64: sim64_bf16 on MoE v3.1 or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
-        help="Overlap W_down unpack on copy stream (sets MAGI2_MOE_ASYNC_UNPACK=1)",
+        help="Overlap W_down unpack on copy stream on MoE v3.1 or v3.2 (sets MAGI2_MOE_ASYNC_UNPACK=1)",
     )
     ap.add_argument(
         "--sage-step-schedule", action="store_true",
@@ -200,8 +200,8 @@ def main() -> int:
     sparse_bn64 = os.environ.get("MAGI2_SAGE_SPARSE_BN64", "0").strip() == "1"
     a2a_i8 = _v03_val("sm80_a2a_i8_mode", "off")
     split_out = _v02_flag("sm80_split_out_enabled")
-    moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and moe_v32
-    moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and moe_int8
+    moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and (moe_v31 or moe_v32)
+    moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and (moe_v31 or moe_v32)
     sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled")
 
     if is_main:

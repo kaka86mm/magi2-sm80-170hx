@@ -3129,6 +3129,229 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64(
 }
 
 // =========================================================================
+// 12a2. v0.5 Track E2: 1-Pass sim64 BF16 Epilogue + 2D G=8 L2-Swizzle
+//       Same 48 KiB SMEM / 3-stage 1-sync cp.async mainloop as sim64, but
+//       writes 4 coalesced uint4 (STG.128) BF16 stores per thread directly
+//       to Tmp_h_bf16 (no INT8 quant epilogue), then FWHT-256 quantizes.
+// =========================================================================
+template <bool kIndirect>
+__global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_sim64_bf16(
+    const int8_t* __restrict__ Head_x_i8,
+    const float* __restrict__ Head_x_scales,
+    const int32_t* __restrict__ Tok_idx_i32_opt,
+    const int8_t* __restrict__ W_gu_i8,
+    const float* __restrict__ W_gu_sc,
+    const int32_t* __restrict__ E_ids,
+    const int32_t* __restrict__ Tile_table,
+    int num_tiles,
+    uint16_t* __restrict__ Out_h_bf16,
+    int D_in, int D_exp) {
+  extern __shared__ uint8_t smem[];
+  int8_t* sA = reinterpret_cast<int8_t*>(smem);          // 3 * 8192 = 24576 B
+  int8_t* sB = reinterpret_cast<int8_t*>(smem + 24576);  // 3 * 8192 = 24576 B
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int groupID = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp >> 1;  // 0..3 (32 rows = 2 M-tiles each)
+  const int warp_n = warp & 1;   // 0..1 (32 gate cols + 32 up cols each)
+
+  // 2D G=8 L2-swizzle: bijection over [0, num_tiles) x [0, num_nblk).
+  // All num_nblk N-blocks share A; 8 consecutive M-tiles share W_gu in L2.
+  const int num_nblk = D_exp >> 6;
+  const int total_grp_ctas = num_nblk << 3;  // 8 M-tiles per L2 group
+  const int gm = blockIdx.x / total_grp_ctas;
+  const int gm_start = gm << 3;
+  const int gm_len = (num_tiles - gm_start < 8) ? (num_tiles - gm_start) : 8;
+  const int rem = blockIdx.x - gm * total_grp_ctas;
+  const int n_blk = rem / gm_len;
+  const int tile_id = gm_start + (rem - n_blk * gm_len);
+
+  const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
+  const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
+  const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
+
+  int32_t acc[2][8][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[mt][nt][j] = 0;
+    }
+  }
+
+  // Preload K-tiles 0 and 1 into stages 0 and 1.
+#pragma unroll
+  for (int kt0 = 0; kt0 < 2; ++kt0) {
+    int8_t* sa = sA + kt0 * 8192;
+    int8_t* sb = sB + kt0 * 8192;
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int row = (c * 256 + tid) >> 2;
+      const int c16 = tid & 3;
+      const int swz = swizzle_c16_4(row, c16);
+      const bool ok = (m0 + row) < row_end;
+      const int64_t src_row =
+          ok ? (kIndirect ? static_cast<int64_t>(__ldg(Tok_idx_i32_opt + m0 + row))
+                          : static_cast<int64_t>(m0 + row))
+             : 0;
+      cp_async16(sa + row * 64 + swz * 16,
+                 ok ? (Head_x_i8 + src_row * D_in + kt0 * 64 + c16 * 16) : Head_x_i8, ok);
+      const int half_n = row >> 6;
+      const int is_up = (row >> 5) & 1;
+      const int r32 = row & 31;
+      const int w_row = is_up * D_exp + n_blk * 64 + half_n * 32 + r32;
+      cp_async16(sb + row * 64 + swz * 16,
+                 W_gu_i8 + (static_cast<int64_t>(local_e) * (2 * D_exp) + w_row) * D_in +
+                     kt0 * 64 + c16 * 16,
+                 true);
+    }
+    cp_commit();
+  }
+
+  int st = 0;
+  int pst = 2;
+#pragma unroll 1
+  for (int kt = 0; kt < total_k_tiles; ++kt) {
+    if (kt + 1 < total_k_tiles) {
+      cp_wait<1>();
+    } else {
+      cp_wait<0>();
+    }
+    __syncthreads();  // SINGLE sync per K-tile!
+
+    const int pf = kt + 2;
+    if (pf < total_k_tiles) {
+      int8_t* sa_p = sA + pst * 8192;
+      int8_t* sb_p = sB + pst * 8192;
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int row = (c * 256 + tid) >> 2;
+        const int c16 = tid & 3;
+        const int swz = swizzle_c16_4(row, c16);
+        const bool ok = (m0 + row) < row_end;
+        const int64_t src_row =
+            ok ? (kIndirect ? static_cast<int64_t>(__ldg(Tok_idx_i32_opt + m0 + row))
+                            : static_cast<int64_t>(m0 + row))
+               : 0;
+        cp_async16(sa_p + row * 64 + swz * 16,
+                   ok ? (Head_x_i8 + src_row * D_in + pf * 64 + c16 * 16) : Head_x_i8, ok);
+        const int half_n = row >> 6;
+        const int is_up = (row >> 5) & 1;
+        const int r32 = row & 31;
+        const int w_row = is_up * D_exp + n_blk * 64 + half_n * 32 + r32;
+        cp_async16(sb_p + row * 64 + swz * 16,
+                   W_gu_i8 + (static_cast<int64_t>(local_e) * (2 * D_exp) + w_row) * D_in +
+                       pf * 64 + c16 * 16,
+                   true);
+      }
+      cp_commit();
+    }
+
+    const int8_t* sa_cur = sA + st * 8192;
+    const int8_t* sb_cur = sB + st * 8192;
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      uint32_t a0[4], a1[4], b_cur[4], b_nxt[4];
+      const int a_row0 = warp_m * 32 + (lane & 15);
+      const int a_row1 = a_row0 + 16;
+      const int a_c16 = (lane >> 4) + 2 * kk;
+      const int b_c16 = ((lane >> 3) & 1) + 2 * kk;
+      const int b_row_base = warp_n * 64 + ((lane >> 4) * 8) + (lane & 7);
+      ldsm_x4(a0, sa_cur + a_row0 * 64 + swizzle_c16_4(a_row0, a_c16) * 16);
+      ldsm_x4(a1, sa_cur + a_row1 * 64 + swizzle_c16_4(a_row1, a_c16) * 16);
+      ldsm_x4(b_cur, sb_cur + b_row_base * 64 + swizzle_c16_4(b_row_base, b_c16) * 16);
+
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        if (nt < 3) {
+          const int brn = b_row_base + (nt + 1) * 16;
+          ldsm_x4(b_nxt, sb_cur + brn * 64 + swizzle_c16_4(brn, b_c16) * 16);
+        }
+        mma_s8(acc[0][2 * nt], a0, b_cur[0], b_cur[1]);
+        mma_s8(acc[0][2 * nt + 1], a0, b_cur[2], b_cur[3]);
+        mma_s8(acc[1][2 * nt], a1, b_cur[0], b_cur[1]);
+        mma_s8(acc[1][2 * nt + 1], a1, b_cur[2], b_cur[3]);
+        if (nt < 3) {
+          b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
+          b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+        }
+      }
+    }
+
+    st = (st == 2) ? 0 : (st + 1);
+    pst = (pst == 2) ? 0 : (pst + 1);
+  }
+
+  // sA (24 KiB) is now free: reuse first 16 KiB as sOut [128, 64] bf16.
+  __syncthreads();
+  uint16_t* sOut = reinterpret_cast<uint16_t*>(smem);
+
+  const int64_t src_e = __ldg(E_ids + local_e);
+  const float* wsc_g = W_gu_sc + src_e * (2 * D_exp) + n_blk * 64;
+  const float* wsc_u = wsc_g + D_exp;
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    const int r0 = warp_m * 32 + mt * 16 + groupID;
+    const int r1 = r0 + 8;
+    const bool v0_ok = (m0 + r0) < row_end;
+    const bool v1_ok = (m0 + r1) < row_end;
+    const int64_t src_r0 =
+        v0_ok ? (kIndirect ? static_cast<int64_t>(__ldg(Tok_idx_i32_opt + m0 + r0))
+                           : static_cast<int64_t>(m0 + r0))
+              : 0;
+    const int64_t src_r1 =
+        v1_ok ? (kIndirect ? static_cast<int64_t>(__ldg(Tok_idx_i32_opt + m0 + r1))
+                           : static_cast<int64_t>(m0 + r1))
+              : 0;
+    const float xs0 = v0_ok ? __ldg(Head_x_scales + src_r0) : 0.0f;
+    const float xs1 = v1_ok ? __ldg(Head_x_scales + src_r1) : 0.0f;
+
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+      const int nt = idx >> 1;
+      const int t = idx & 1;
+      const int col_w = warp_n * 32 + nt * 16 + t * 8 + 2 * tid_in_group;
+      const float wg0 = __ldg(wsc_g + col_w);
+      const float wg1 = __ldg(wsc_g + col_w + 1);
+      const float wu0 = __ldg(wsc_u + col_w);
+      const float wu1 = __ldg(wsc_u + col_w + 1);
+      const float g0 = static_cast<float>(acc[mt][idx][0]) * xs0 * wg0;
+      const float g1 = static_cast<float>(acc[mt][idx][1]) * xs0 * wg1;
+      const float g2 = static_cast<float>(acc[mt][idx][2]) * xs1 * wg0;
+      const float g3 = static_cast<float>(acc[mt][idx][3]) * xs1 * wg1;
+      const float u0 = static_cast<float>(acc[mt][idx + 4][0]) * xs0 * wu0;
+      const float u1 = static_cast<float>(acc[mt][idx + 4][1]) * xs0 * wu1;
+      const float u2 = static_cast<float>(acc[mt][idx + 4][2]) * xs1 * wu0;
+      const float u3 = static_cast<float>(acc[mt][idx + 4][3]) * xs1 * wu1;
+      *reinterpret_cast<uint32_t*>(sOut + r0 * 64 + col_w) =
+          pack_bf16x2_rn(swiglu7_f32(g0, u0), swiglu7_f32(g1, u1));
+      *reinterpret_cast<uint32_t*>(sOut + r1 * 64 + col_w) =
+          pack_bf16x2_rn(swiglu7_f32(g2, u2), swiglu7_f32(g3, u3));
+    }
+  }
+  __syncthreads();
+
+  // Coalesced uint4 (STG.128): 8 BF16 = 16 B/thread, 8 threads = 64 cols = 128 B line.
+  const int c8 = tid & 7;        // 0..7 -> 8 bf16 = 16 B -> 64 cols
+  const int r_base = tid >> 3;   // 0..31 -> 32 rows/pass
+  const int g_col_base = n_blk * 64 + c8 * 8;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int row = r_base + k * 32;
+    if (m0 + row < row_end) {
+      *reinterpret_cast<uint4*>(
+          Out_h_bf16 + static_cast<int64_t>(m0 + row) * D_exp + g_col_base) =
+          *reinterpret_cast<const uint4*>(sOut + row * 64 + c8 * 8);
+    }
+  }
+}
+
+// =========================================================================
 // 12b. v0.5 Track E2: INT8 Tmp_h -> FWHT-256 -> per-token [M] INT8 + FP32 scales
 //      kScPer256 = 2 (mode 0, 128-col fp16 scales) or 4 (mode 1, 64-col fp16 scales).
 // =========================================================================
@@ -3779,10 +4002,10 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
                                           int M, int D_in, int D_exp, int mode, void* stream) {
   if (num_tiles <= 0 || M <= 0) return;
   if (D_in < 128 || (D_in & 63) != 0 || D_exp < 256 || (D_exp & 255) != 0 ||
-      (mode != 0 && mode != 1)) {
+      (mode != 0 && mode != 1 && mode != 2)) {
     fprintf(stderr,
             "[magi2_moe_int8] bad gate_up_v32 dims/mode: D_in=%d (>=128, 64-aligned), "
-            "D_exp=%d (>=256, 256-aligned), mode=%d (0 or 1)\n",
+            "D_exp=%d (>=256, 256-aligned), mode=%d (0, 1 or 2)\n",
             D_in, D_exp, mode);
     std::abort();
   }
@@ -3822,7 +4045,7 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
           static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
           static_cast<int8_t*>(Tmp_h_i8), static_cast<__half*>(Tmp_h_sc_f16), D_in, D_exp);
     }
-  } else {
+  } else if (mode == 1) {
     const int num_nblk = D_exp >> 6;
     const dim3 grid(num_tiles * num_nblk);
     if (indirect) {
@@ -3852,6 +4075,48 @@ void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Hea
           static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
           static_cast<int8_t*>(Tmp_h_i8), static_cast<__half*>(Tmp_h_sc_f16), D_in, D_exp);
     }
+  } else {
+    const int num_nblk = D_exp >> 6;
+    const dim3 grid(num_tiles * num_nblk);
+    if (indirect) {
+      static std::atomic<uint32_t> attr_set_sim64_bf16_i{0u};
+      if (!track || !(attr_set_sim64_bf16_i.load(std::memory_order_acquire) & (1u << dev))) {
+        CK_CUDA(cudaFuncSetAttribute(k_sm80_moe_gate_up_swiglu_i8_sim64_bf16<true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+        if (track) attr_set_sim64_bf16_i.fetch_or(1u << dev, std::memory_order_release);
+      }
+      k_sm80_moe_gate_up_swiglu_i8_sim64_bf16<true><<<grid, 256, 49152, st>>>(
+          static_cast<const int8_t*>(Head_x_i8), static_cast<const float*>(Head_x_scales),
+          static_cast<const int32_t*>(Tok_idx_i32_opt),
+          static_cast<const int8_t*>(W_gu_i8), static_cast<const float*>(W_gu_sc),
+          static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
+          static_cast<uint16_t*>(Tmp_h_i8), D_in, D_exp);
+    } else {
+      static std::atomic<uint32_t> attr_set_sim64_bf16_c{0u};
+      if (!track || !(attr_set_sim64_bf16_c.load(std::memory_order_acquire) & (1u << dev))) {
+        CK_CUDA(cudaFuncSetAttribute(k_sm80_moe_gate_up_swiglu_i8_sim64_bf16<false>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+        if (track) attr_set_sim64_bf16_c.fetch_or(1u << dev, std::memory_order_release);
+      }
+      k_sm80_moe_gate_up_swiglu_i8_sim64_bf16<false><<<grid, 256, 49152, st>>>(
+          static_cast<const int8_t*>(Head_x_i8), static_cast<const float*>(Head_x_scales),
+          static_cast<const int32_t*>(Tok_idx_i32_opt),
+          static_cast<const int8_t*>(W_gu_i8), static_cast<const float*>(W_gu_sc),
+          static_cast<const int32_t*>(E_ids), static_cast<const int32_t*>(Tile_table), num_tiles,
+          static_cast<uint16_t*>(Tmp_h_i8), D_in, D_exp);
+    }
+    CK_CUDA(cudaGetLastError());
+    if (D_exp == 2048) {
+      k_sm80_fwht256_to_i8_d2048<<<M, 256, 0, st>>>(
+          static_cast<const uint16_t*>(Tmp_h_i8), static_cast<int8_t*>(Out_h_i8),
+          static_cast<float*>(Out_h_scales), M, static_cast<int64_t>(D_exp));
+    } else {
+      k_sm80_fwht256_to_i8_generic<<<M, 256, 0, st>>>(
+          static_cast<const uint16_t*>(Tmp_h_i8), static_cast<int8_t*>(Out_h_i8),
+          static_cast<float*>(Out_h_scales), M, D_exp, static_cast<int64_t>(D_exp));
+    }
+    CK_CUDA(cudaGetLastError());
+    return;
   }
   CK_CUDA(cudaGetLastError());
 

@@ -2210,22 +2210,35 @@ def main():
         out_buf=out_v31_38, tok_idx=sorted_toks_38, wts=sorted_wts_38,
     )
 
-    for mode_38 in (0, 1):
+    tmp_h_bf16_38 = torch.empty((M_38, D_exp_38), dtype=torch.bfloat16, device=dev)
+    for mode_38 in (0, 1, 2):
         # Indirect tok_idx chain (v3.2 gate_up + champion 64x256 down/scatter)
         out_v32_ind_38 = torch.zeros((S_38, D_out_38), dtype=torch.float32, device=dev)
-        h_i8_ind_38, h_sc_ind_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-            head_x_i8_38, head_x_sc_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
-            tok_idx=sorted_toks_38, max_rows=M_38, mode=mode_38,
-        )
+        if mode_38 == 2:
+            h_i8_ind_38, h_sc_ind_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_38, head_x_sc_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
+                tok_idx=sorted_toks_38, tmp_h_bf16=tmp_h_bf16_38, max_rows=M_38, mode=2,
+            )
+        else:
+            h_i8_ind_38, h_sc_ind_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_38, head_x_sc_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
+                tok_idx=sorted_toks_38, max_rows=M_38, mode=mode_38,
+            )
         sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
             h_i8_ind_38, h_sc_ind_38, w_dn_i8_38, dn_sc_38, e_ids_38, tab_128_38,
             out_buf=out_v32_ind_38, tok_idx=sorted_toks_38, wts=sorted_wts_38,
         )
         # Contiguous chain (tok_idx=None on gathered rows + BF16 down + scatter)
-        h_i8_cont_38, h_sc_cont_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-            x_i8_g_38, x_sc_g_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
-            tok_idx=None, max_rows=M_38, mode=mode_38,
-        )
+        if mode_38 == 2:
+            h_i8_cont_38, h_sc_cont_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                x_i8_g_38, x_sc_g_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
+                tok_idx=None, tmp_h_bf16=tmp_h_bf16_38, max_rows=M_38, mode=2,
+            )
+        else:
+            h_i8_cont_38, h_sc_cont_38 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                x_i8_g_38, x_sc_g_38, w_gu_i8_38, gu_sc_38, e_ids_38, tab_128_38,
+                tok_idx=None, max_rows=M_38, mode=mode_38,
+            )
         dn_bf16_cont_38 = sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
             h_i8_cont_38, h_sc_cont_38, w_dn_i8_38, dn_sc_38, e_ids_38, tab_128_38,
             out_buf=None, tok_idx=None, wts=None,
@@ -2246,9 +2259,10 @@ def main():
             f"contiguous cos_v31={cos_v31_cont_38:.6f} cos_f32={cos_f32_cont_38:.6f}",
             flush=True,
         )
-        assert cos_v31_ind_38 >= 0.999, f"[38a] mode={mode_38} indirect cos_v31 too low: {cos_v31_ind_38}"
+        thr_v31_38 = 0.9995 if mode_38 == 2 else 0.999
+        assert cos_v31_ind_38 >= thr_v31_38, f"[38a] mode={mode_38} indirect cos_v31 too low: {cos_v31_ind_38}"
         assert cos_f32_ind_38 >= 0.9985, f"[38a] mode={mode_38} indirect cos_f32 too low: {cos_f32_ind_38}"
-        assert cos_v31_cont_38 >= 0.999, f"[38a] mode={mode_38} contiguous cos_v31 too low: {cos_v31_cont_38}"
+        assert cos_v31_cont_38 >= thr_v31_38, f"[38a] mode={mode_38} contiguous cos_v31 too low: {cos_v31_cont_38}"
         assert cos_f32_cont_38 >= 0.9985, f"[38a] mode={mode_38} contiguous cos_f32 too low: {cos_f32_cont_38}"
 
     # [38b] Single-batch 540p microbench: v3.1 (BF16 Tmp_h) vs v3.2 mode=0 (INT8 128x128) vs mode=1 (sim64)
@@ -2288,12 +2302,19 @@ def main():
 
     def _v32_bench_38b(mode_38b):
         out_f32_38b.zero_()
-        tmp_sc_38b = tmp_h_sc0_38b if mode_38b == 0 else tmp_h_sc1_38b
-        hi8, hsc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
-            head_x_i8_38b, head_x_sc_38b, w_gu_i8_38b, gu_sc_38b, e_ids_38b, tab_128_38b,
-            tok_idx=sorted_toks_38b, tmp_h_i8=tmp_h_i8_38b, tmp_h_sc_f16=tmp_sc_38b,
-            out_h_i8=h_i8_38b, out_h_scales=h_sc_38b, max_rows=M_38b, mode=mode_38b,
-        )
+        if mode_38b == 2:
+            hi8, hsc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_38b, head_x_sc_38b, w_gu_i8_38b, gu_sc_38b, e_ids_38b, tab_128_38b,
+                tok_idx=sorted_toks_38b, tmp_h_bf16=tmp_h_bf16_38b,
+                out_h_i8=h_i8_38b, out_h_scales=h_sc_38b, max_rows=M_38b, mode=2,
+            )
+        else:
+            tmp_sc_38b = tmp_h_sc0_38b if mode_38b == 0 else tmp_h_sc1_38b
+            hi8, hsc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                head_x_i8_38b, head_x_sc_38b, w_gu_i8_38b, gu_sc_38b, e_ids_38b, tab_128_38b,
+                tok_idx=sorted_toks_38b, tmp_h_i8=tmp_h_i8_38b, tmp_h_sc_f16=tmp_sc_38b,
+                out_h_i8=h_i8_38b, out_h_scales=h_sc_38b, max_rows=M_38b, mode=mode_38b,
+            )
         sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
             hi8, hsc, w_dn_i8_38b, dn_sc_38b, e_ids_38b, tab_128_38b,
             out_buf=out_f32_38b, tok_idx=sorted_toks_38b, wts=sorted_wts_38b,
@@ -2302,14 +2323,17 @@ def main():
     ms_v31_38b = bench(_v31_bench_38b, 3, 10)
     ms_v32m0_38b = bench(lambda: _v32_bench_38b(0), 3, 10)
     ms_v32m1_38b = bench(lambda: _v32_bench_38b(1), 3, 10)
+    ms_v32m2_38b = bench(lambda: _v32_bench_38b(2), 3, 10)
     tops_v31_38b = 6.0 * M_38b * D_exp_38b * D_in_38b / (ms_v31_38b * 1e-3) / 1e12
     tops_v32m0_38b = 6.0 * M_38b * D_exp_38b * D_in_38b / (ms_v32m0_38b * 1e-3) / 1e12
     tops_v32m1_38b = 6.0 * M_38b * D_exp_38b * D_in_38b / (ms_v32m1_38b * 1e-3) / 1e12
+    tops_v32m2_38b = 6.0 * M_38b * D_exp_38b * D_in_38b / (ms_v32m2_38b * 1e-3) / 1e12
     print(
         f"[38b] MoE 540p microbench S=M={M_38b} E={E_38b}: "
         f"v3.1={ms_v31_38b:.2f}ms ({tops_v31_38b:.1f} TOPS) | "
         f"v3.2 mode=0={ms_v32m0_38b:.2f}ms ({tops_v32m0_38b:.1f} TOPS, {ms_v31_38b / ms_v32m0_38b:.2f}x) | "
-        f"v3.2 mode=1 sim64={ms_v32m1_38b:.2f}ms ({tops_v32m1_38b:.1f} TOPS, {ms_v31_38b / ms_v32m1_38b:.2f}x)",
+        f"v3.2 mode=1 sim64={ms_v32m1_38b:.2f}ms ({tops_v32m1_38b:.1f} TOPS, {ms_v31_38b / ms_v32m1_38b:.2f}x) | "
+        f"v3.2 mode=2 sim64_bf16={ms_v32m2_38b:.2f}ms ({tops_v32m2_38b:.1f} TOPS, {ms_v31_38b / ms_v32m2_38b:.2f}x)",
         flush=True,
     )
 

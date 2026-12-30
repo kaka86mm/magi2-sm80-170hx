@@ -182,10 +182,10 @@ def sm80_split_proj_enabled() -> bool:
 # --- v0.5 runtime toggles ---
 
 def sm80_a2a_i8_mode() -> str:
-    """v0.5 cross-island INT8 grp128 DualIslandA2A mode: 'off', 'h2s' (default), or 'all'."""
+    """v0.5 cross-island INT8 grp128 DualIslandA2A mode: 'off' (default), 'h2s', or 'all'."""
     if not sm80_cpp_enabled():
         return "off"
-    val = os.environ.get("MAGI2_A2A_I8", "h2s").strip().lower()
+    val = os.environ.get("MAGI2_A2A_I8", "off").strip().lower()
     if val in ("0", "", "false", "no", "off"):
         return "off"
     if val == "all":
@@ -204,9 +204,7 @@ def sm80_moe_v32_enabled() -> bool:
 
 
 def sm80_moe_gu_sim64_enabled() -> bool:
-    """Runtime switch: v0.5 MoE v3.2 1-pass simultaneous Gate+Up BN=64+64 (default OFF)."""
-    if not sm80_moe_v32_enabled():
-        return False
+    """Runtime switch: v0.5 1-pass simultaneous Gate+Up BN=64+64 (v3.1 mode=2 BF16 / v3.2 mode=1 INT8; default OFF)."""
     return _env_flag("MAGI2_MOE_GU_SIM64", "0")
 
 
@@ -2478,15 +2476,16 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
     tok_idx: Optional[Tensor] = None,
     tmp_h_i8: Optional[Tensor] = None,
     tmp_h_sc_f16: Optional[Tensor] = None,
+    tmp_h_bf16: Optional[Tensor] = None,
     out_h_i8: Optional[Tensor] = None,
     out_h_scales: Optional[Tensor] = None,
     max_rows: Optional[int] = None,
     mode: int = 0,
 ) -> tuple[Tensor, Tensor]:
-    """v0.5 Track E2: INT8-staged W_gu + SwiGLU7 -> FWHT-256 -> per-token INT8 H (mode 0=2-pass, 1=sim64)."""
+    """v0.5 Track E2: INT8-staged W_gu + SwiGLU7 -> FWHT-256 -> per-token INT8 H (mode 0=2-pass, 1=sim64, 2=sim64_bf16)."""
     lib = get_lib()
     assert lib is not None
-    assert mode in (0, 1), f"moe_gate_up_swiglu_fwht_i8_v32_cpp mode must be 0 or 1; got {mode}"
+    assert mode in (0, 1, 2), f"moe_gate_up_swiglu_fwht_i8_v32_cpp mode must be 0, 1 or 2; got {mode}"
     assert head_x_i8.is_cuda, "moe_gate_up_swiglu_fwht_i8_v32_cpp requires CUDA tensors"
     dev = head_x_i8.device
     assert head_x_i8.ndim == 2 and head_x_i8.dtype == torch.int8 and head_x_i8.is_contiguous(), (
@@ -2542,17 +2541,27 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
     else:
         m = src_rows if max_rows is None else int(max_rows)
         assert m <= src_rows, f"m {m} > src_rows {src_rows}"
-    sc_cols = d_exp // 128 if mode == 0 else d_exp // 64
-    if tmp_h_i8 is not None:
-        _require_buf(tmp_h_i8, m * d_exp, torch.int8, "tmp_h_i8", device=dev)
-        h_tmp = tmp_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+    if mode == 2:
+        # 1-pass sim64_bf16: Tmp_h_i8 holds [M, D_exp] bf16, Tmp_h_sc_f16 is nullptr (0).
+        if tmp_h_bf16 is not None:
+            _require_buf(tmp_h_bf16, m * d_exp, torch.bfloat16, "tmp_h_bf16", device=dev)
+            h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
+        else:
+            h_tmp = torch.empty((m, d_exp), dtype=torch.bfloat16, device=dev)
+        h_tmp_sc_ptr = 0
     else:
-        h_tmp = torch.empty((m, d_exp), dtype=torch.int8, device=dev)
-    if tmp_h_sc_f16 is not None:
-        _require_buf(tmp_h_sc_f16, m * sc_cols, torch.float16, "tmp_h_sc_f16", device=dev)
-        h_tmp_sc = tmp_h_sc_f16.view(-1)[: m * sc_cols].view(m, sc_cols)
-    else:
-        h_tmp_sc = torch.empty((m, sc_cols), dtype=torch.float16, device=dev)
+        sc_cols = d_exp // 128 if mode == 0 else d_exp // 64
+        if tmp_h_i8 is not None:
+            _require_buf(tmp_h_i8, m * d_exp, torch.int8, "tmp_h_i8", device=dev)
+            h_tmp = tmp_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+        else:
+            h_tmp = torch.empty((m, d_exp), dtype=torch.int8, device=dev)
+        if tmp_h_sc_f16 is not None:
+            _require_buf(tmp_h_sc_f16, m * sc_cols, torch.float16, "tmp_h_sc_f16", device=dev)
+            h_tmp_sc = tmp_h_sc_f16.view(-1)[: m * sc_cols].view(m, sc_cols)
+        else:
+            h_tmp_sc = torch.empty((m, sc_cols), dtype=torch.float16, device=dev)
+        h_tmp_sc_ptr = h_tmp_sc.data_ptr()
     if out_h_i8 is not None:
         _require_buf(out_h_i8, m * d_exp, torch.int8, "out_h_i8", device=dev)
         h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
@@ -2576,7 +2585,7 @@ def moe_gate_up_swiglu_fwht_i8_v32_cpp(
             tile_table.data_ptr(),
             num_tiles,
             h_tmp.data_ptr(),
-            h_tmp_sc.data_ptr(),
+            h_tmp_sc_ptr,
             h_i8.data_ptr(),
             h_sc.data_ptr(),
             int(m),

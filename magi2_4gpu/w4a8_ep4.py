@@ -320,7 +320,7 @@ class DistributedW4A8Magi2:
             and not self._use_moe_v3
         )
         self._use_moe_gu_sim64: bool = bool(
-            self._use_moe_v32 and sm80_ext.sm80_moe_gu_sim64_enabled()
+            (self._use_moe_v32 or self._use_moe_v31) and sm80_ext.sm80_moe_gu_sim64_enabled()
         )
         self._use_moe_async_unpack: bool = bool(
             self.moe_int8
@@ -1950,6 +1950,7 @@ class DistributedW4A8Magi2:
                     elif self._use_moe_v31:
                         # v0.4.0 Track D1-v3.1: 3-stage 2-CTA/SM champion-tile fused gather +
                         # coalesced uint4 writeback + coalesced FP32 scatter (per-token [M] H scales).
+                        # v0.5: optional 1-pass sim64_bf16 Gate+Up (mode=2) and async W_dn unpack.
                         e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
                         if n_tok <= hot_limit:
                             tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
@@ -1958,21 +1959,66 @@ class DistributedW4A8Magi2:
                             w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                 gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                             )
-                            h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
-                                head_x_i8,
-                                head_x_sc,
-                                w_gu_i8,
-                                gu_sc,
-                                e_ids,
-                                tile_table,
-                                tok_idx=sub_toks,
-                                tmp_h_bf16=self._moe_hrot_scratch,
-                                out_h_i8=self._moe_h_i8_scratch,
-                                out_h_scales=self._moe_h_sc_scratch,
+                            do_async = bool(
+                                self._use_moe_async_unpack
+                                and self._moe_is_resident.get(layer_idx, False)
+                                and self._copy_stream is not None
+                                and self._ev_unpack_start is not None
+                                and self._ev_unpack_done is not None
                             )
-                            w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                                dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                            )
+                            if do_async:
+                                need_wdn = max(epb, int(e_ids.numel())) * d_head * d_exp
+                                if (
+                                    self._moe_wdn_i8_scratch is None
+                                    or self._moe_wdn_i8_scratch.numel() < need_wdn
+                                ):
+                                    self._moe_wdn_i8_scratch = torch.empty(
+                                        (need_wdn,), dtype=torch.int8, device=dev
+                                    )
+                                main_s = torch.cuda.current_stream(dev)
+                                self._ev_unpack_start.record(main_s)
+                                self._copy_stream.wait_event(self._ev_unpack_start)
+                                # e_ids lives in the 64-slot event-fenced ring (or _iota_e);
+                                # record_stream keeps it alive until the copy stream finishes.
+                                e_ids.record_stream(self._copy_stream)
+                                with torch.cuda.stream(self._copy_stream):
+                                    w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                        dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_wdn_i8_scratch
+                                    )
+                                    self._ev_unpack_done.record(self._copy_stream)
+                            if self._use_moe_gu_sim64:
+                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    w_gu_i8,
+                                    gu_sc,
+                                    e_ids,
+                                    tile_table,
+                                    tok_idx=sub_toks,
+                                    tmp_h_bf16=self._moe_hrot_scratch,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales=self._moe_h_sc_scratch,
+                                    mode=2,
+                                )
+                            else:
+                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    w_gu_i8,
+                                    gu_sc,
+                                    e_ids,
+                                    tile_table,
+                                    tok_idx=sub_toks,
+                                    tmp_h_bf16=self._moe_hrot_scratch,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales=self._moe_h_sc_scratch,
+                                )
+                            if do_async:
+                                main_s.wait_event(self._ev_unpack_done)
+                            else:
+                                w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                    dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                                )
                             sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
                                 h_i8,
                                 h_sc,
@@ -2015,18 +2061,33 @@ class DistributedW4A8Magi2:
                                 tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
                                 if int(tile_table.shape[0]) == 0:
                                     continue
-                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
-                                    head_x_i8,
-                                    head_x_sc,
-                                    w_gu_i8,
-                                    gu_sc,
-                                    e_ids,
-                                    tile_table,
-                                    tok_idx=sl_toks,
-                                    tmp_h_bf16=self._moe_hrot_scratch,
-                                    out_h_i8=self._moe_h_i8_scratch,
-                                    out_h_scales=self._moe_h_sc_scratch,
-                                )
+                                if self._use_moe_gu_sim64:
+                                    h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+                                        head_x_i8,
+                                        head_x_sc,
+                                        w_gu_i8,
+                                        gu_sc,
+                                        e_ids,
+                                        tile_table,
+                                        tok_idx=sl_toks,
+                                        tmp_h_bf16=self._moe_hrot_scratch,
+                                        out_h_i8=self._moe_h_i8_scratch,
+                                        out_h_scales=self._moe_h_sc_scratch,
+                                        mode=2,
+                                    )
+                                else:
+                                    h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v31_cpp(
+                                        head_x_i8,
+                                        head_x_sc,
+                                        w_gu_i8,
+                                        gu_sc,
+                                        e_ids,
+                                        tile_table,
+                                        tok_idx=sl_toks,
+                                        tmp_h_bf16=self._moe_hrot_scratch,
+                                        out_h_i8=self._moe_h_i8_scratch,
+                                        out_h_scales=self._moe_h_sc_scratch,
+                                    )
                                 sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
                                     h_i8,
                                     h_sc,
