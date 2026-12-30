@@ -3377,6 +3377,8 @@ class DistributedW4A8Magi2:
             )
             del q_w, q_sr, q_sc, q_cb, qdict
         del non_moe_qbuf
+        if holder._use_split_proj and device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # Initialize Dual-Island NV12+DMA all_to_all (4-GPU) & pre-split mHC proj weights (0 extra VRAM!)
         if holder._use_sm80_cpp:
