@@ -46,6 +46,14 @@ def main() -> int:
         "--min-cosine", type=float, default=0.0,
         help="Fail with exit code 1 if v_video or v_audio cosine is NaN or below this threshold when --compare-out is set",
     )
+    # v0.3 feature flags (synchronized to env BEFORE loading DiT)
+    ap.add_argument("--sage-sparse", action="store_true", help="Enable native block-sparse Sage-2 v4 (sets MAGI2_SAGE_SPARSE=1)")
+    ap.add_argument("--sage-top-p", type=float, default=0.92, help="Block-sparse cumulative mass threshold (sets MAGI2_SAGE_TOP_P)")
+    ap.add_argument("--no-sage-v4", action="store_true", help="Disable 2-CTA Sage-2 v4 (sets MAGI2_SAGE_V4=0)")
+    ap.add_argument("--no-moe-v2", action="store_true", help="Disable single-pass fused MoE INT8 v2 (sets MAGI2_MOE_V2=0)")
+    ap.add_argument("--no-attn-4chunk", action="store_true", help="Disable 4-chunk attention pipeline (sets MAGI2_ATTN_4CHUNK=0)")
+    ap.add_argument("--a2a-fp8", action="store_true", help="Enable cross-island FP8 A2A (sets MAGI2_A2A_FP8=1)")
+    ap.add_argument("--no-w4a16-cpp", action="store_true", help="Disable zero-copy C++ W4A16 dense linear (sets MAGI2_W4A16_CPP=0)")
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
@@ -53,6 +61,20 @@ def main() -> int:
         os.environ["MAGI2_MOE_INT8"] = "0"
     if args.flash_attn:
         os.environ["MAGI2_SAGE_ATTN"] = "0"
+    # v0.3 env synchronization BEFORE DiT load
+    if args.sage_sparse:
+        os.environ["MAGI2_SAGE_SPARSE"] = "1"
+    os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
+    if args.no_sage_v4:
+        os.environ["MAGI2_SAGE_V4"] = "0"
+    if args.no_moe_v2:
+        os.environ["MAGI2_MOE_V2"] = "0"
+    if args.no_attn_4chunk:
+        os.environ["MAGI2_ATTN_4CHUNK"] = "0"
+    if args.a2a_fp8:
+        os.environ["MAGI2_A2A_FP8"] = "1"
+    if args.no_w4a16_cpp:
+        os.environ["MAGI2_W4A16_CPP"] = "0"
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -72,19 +94,41 @@ def main() -> int:
 
     def _v02_flag(name: str) -> bool:
         fn = getattr(sm80_ext, name, None)
-        return bool(fn()) if callable(fn) else False
+        try:
+            return bool(fn()) if callable(fn) else False
+        except Exception:
+            return False
+
+    def _v03_val(name: str, default=None):
+        fn = getattr(sm80_ext, name, None)
+        try:
+            return fn() if callable(fn) else default
+        except Exception:
+            return default
 
     pipe_a2a = _v02_flag("sm80_pipe_a2a_enabled")
     moe_int8 = (not args.no_moe_int8) and (bool(args.moe_int8) or _v02_flag("sm80_moe_int8_enabled"))
     sage_attn = (not args.flash_attn) and (bool(args.sage_attn) or _v02_flag("sm80_sage_attn_enabled"))
     vram_cache = _v02_flag("sm80_vram_cache_enabled")
+    sage_v4 = _v02_flag("sm80_sage_v4_enabled")
+    sage_sparse = _v02_flag("sm80_sage_sparse_enabled")
+    sage_top_p = _v03_val("sm80_sage_top_p", args.sage_top_p)
+    sage_local_radius = _v03_val("sm80_sage_local_radius", 16)
+    moe_v2 = _v02_flag("sm80_moe_v2_enabled")
+    attn_4chunk = _v02_flag("sm80_attn_4chunk_enabled")
+    a2a_fp8 = _v02_flag("sm80_a2a_fp8_enabled")
+    cache_i8 = _v02_flag("sm80_cache_i8_vram_enabled")
+    w4a16_cpp = _v02_flag("sm80_w4a16_cpp_enabled")
 
     if is_main:
         print(
             f"\n=== 4-GPU 540P 1-STEP PROFILER | sm80_cpp={sm80_ext.sm80_cpp_enabled()} "
             f"a2a={sm80_ext.sm80_a2a_enabled()} epb={args.epb} tchunk={args.token_chunk} | "
             f"v0.2: pipe_a2a={pipe_a2a} moe_int8={moe_int8} sage_attn={sage_attn} "
-            f"vram_cache={vram_cache} ===",
+            f"vram_cache={vram_cache} | "
+            f"v0.3: sage_v4={sage_v4} sage_sparse={sage_sparse} top_p={sage_top_p} "
+            f"local_radius={sage_local_radius} moe_v2={moe_v2} attn_4chunk={attn_4chunk} "
+            f"a2a_fp8={a2a_fp8} cache_i8={cache_i8} w4a16_cpp={w4a16_cpp} ===",
             flush=True,
         )
 
@@ -208,6 +252,13 @@ def main() -> int:
         ("moe_extract_head_s2h_cpp", "moe_head_pack"),
         ("moe_insert_head_h2s_cpp", "moe_head_pack"),
         ("linear_2part_bf16_cpp", "attn_linear_g"),
+        # v0.3 wrappers (guarded via hasattr)
+        ("moe_gate_up_swiglu_fwht_i8_v2_cpp", "moe_gu_v2"),
+        ("moe_down_i8_grp256_cpp", "moe_dn_grp256"),
+        ("moe_build_batch_plan_gpu_cpp", "moe_gpu_plan"),
+        ("sage_attn_from_packed_qkv_d128_cpp", "sage_v4_packed"),
+        ("dual_island_all_to_all_async_fp8", "a2a_fp8_enq"),
+        ("w4a16_linear_bf16_cpp", "w4a16_cpp"),
     ]:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)

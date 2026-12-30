@@ -726,6 +726,435 @@ def main():
                 f"SageAttention zero-Q padding leak: row0_diff={row0_diff} cos={cos_20}"
             )
 
+    # 21. v0.3 Single-Pass Fused MoE INT8 v2 vs FP32 reference + benchmark vs v0.2
+    lE_21, B_21, D_in_21, D_exp_21, D_out_21 = 64, 32, 512, 2048, 512
+    counts_21 = [int(360 + (i * 197) % 620) for i in range(B_21)]
+    M_21 = sum(counts_21)
+    cb_21 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    e_ids_21 = torch.randperm(lE_21, dtype=torch.int32, device=dev)[:B_21]
+    gu_q_21 = torch.randint(0, 256, (lE_21, 2 * D_exp_21, D_in_21 // 2), dtype=torch.uint8, device=dev)
+    gu_sr_21 = torch.randn((lE_21, 2 * D_exp_21, D_in_21 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc_21 = torch.randn((lE_21, 2 * D_exp_21), dtype=torch.float32, device=dev) * 0.02
+    dn_q_21 = torch.randint(0, 256, (lE_21, D_out_21, D_exp_21 // 2), dtype=torch.uint8, device=dev)
+    dn_sr_21 = torch.randn((lE_21, D_out_21, D_exp_21 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc_21 = torch.randn((lE_21, D_out_21), dtype=torch.float32, device=dev) * 0.02
+    x_21 = torch.randn((M_21, D_in_21), dtype=torch.bfloat16, device=dev) * 0.3
+    toks_21 = torch.randint(0, M_21, (M_21,), dtype=torch.int32, device=dev)
+    tab_v2_21 = build_tile_table_bm64_fast(counts_21, dev, bm=64)
+    tab_v1_21 = build_tile_table_bm64_fast(counts_21, dev, bm=128)
+
+    def _moe_v2_pipeline():
+        x_i8, x_sc = sm80_ext.fwht256_to_i8_blk256_cpp(x_21)
+        rows_i8, rows_sc = sm80_ext.gather_rows_i8_blk256_cpp(x_i8, x_sc, toks_21)
+        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_21, gu_sr_21, cb_21, e_ids_21)
+        h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_v2_cpp(
+            rows_i8, rows_sc, w_gu_i8, gu_sc_21, e_ids_21, tab_v2_21
+        )
+        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_21, dn_sr_21, cb_21, e_ids_21)
+        return sm80_ext.moe_down_i8_grp256_cpp(h_i8, h_sc, w_dn_i8, dn_sc_21, e_ids_21, tab_v2_21)
+
+    def _moe_v1_pipeline():
+        x_i8, x_sc = sm80_ext.fwht256_to_i8_blk256_cpp(x_21)
+        rows_i8, rows_sc = sm80_ext.gather_rows_i8_blk256_cpp(x_i8, x_sc, toks_21)
+        w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_21, gu_sr_21, cb_21, e_ids_21)
+        h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_i8_cpp(
+            rows_i8, rows_sc, w_gu_i8, gu_sc_21, e_ids_21, tab_v1_21
+        )
+        w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_21, dn_sr_21, cb_21, e_ids_21)
+        return sm80_ext.moe_down_i8_blk256_cpp(h_i8, h_sc, w_dn_i8, dn_sc_21, e_ids_21, tab_v1_21)
+
+    out_v2_21 = _moe_v2_pipeline()
+    out_v1_21 = _moe_v1_pipeline()
+
+    # FP32 reference: W_gu -> SwiGLU7 -> H256 -> W_down on exact dequantized W4A8 weights
+    w_gu_ref_21 = sm80_ext.unpack_w4a8_indexed_cpp(gu_q_21, gu_sr_21, gu_sc_21, cb_21, e_ids_21).float()
+    w_dn_ref_21 = sm80_ext.unpack_w4a8_indexed_cpp(dn_q_21, dn_sr_21, dn_sc_21, cb_21, e_ids_21).float()
+    h256_f_21 = get_hadamard(256, dev).float()
+    x_rows_f_21 = x_21.index_select(0, toks_21.long()).float()
+    x_rot_f_21 = (x_rows_f_21.reshape(M_21, D_in_21 // 256, 256) @ h256_f_21).reshape(M_21, D_in_21)
+    row_exp_21 = torch.empty((M_21,), dtype=torch.int64, device=dev)
+    cursor_21 = 0
+    for e_local, c in enumerate(counts_21):
+        row_exp_21[cursor_21 : cursor_21 + c] = e_local
+        cursor_21 += c
+    out_ref_21 = torch.empty((M_21, D_out_21), dtype=torch.float32, device=dev)
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for e_local, c in enumerate(counts_21):
+            if c <= 0:
+                continue
+            m = row_exp_21 == e_local
+            gu = x_rot_f_21[m] @ w_gu_ref_21[e_local].t()
+            g = gu[:, :D_exp_21].clamp(max=7.0)
+            u = gu[:, D_exp_21:].clamp(min=-7.0, max=7.0)
+            h = g * torch.sigmoid(1.702 * g) * (u + 1.0)
+            h_rot = (h.reshape(int(m.sum()), D_exp_21 // 256, 256) @ h256_f_21).reshape(int(m.sum()), D_exp_21)
+            out_ref_21[m] = h_rot @ w_dn_ref_21[e_local].t()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    cos_21 = F.cosine_similarity(out_v2_21.float().flatten(), out_ref_21.flatten(), dim=0).item()
+    cos_v1_21 = F.cosine_similarity(out_v1_21.float().flatten(), out_ref_21.flatten(), dim=0).item()
+    ms_v1_21 = bench(_moe_v1_pipeline, 3, 10)
+    ms_v2_21 = bench(_moe_v2_pipeline, 3, 10)
+    print(
+        f"[21] Fused MoE INT8 v2 (32e, M={M_21}): cosine_fp32={cos_21:.6f} (v0.2={cos_v1_21:.6f}) | "
+        f"v0.2={ms_v1_21:.2f}ms v0.3={ms_v2_21:.2f}ms ({ms_v1_21 / ms_v2_21:.2f}x)",
+        flush=True,
+    )
+    assert cos_21 >= 0.999, f"MoE v2 cosine too low: {cos_21}"
+
+    # 22. v0.3 GPU Batch Plan bit-exact vs _tile_table_bm64_ref (full, sparse, sliced, empty)
+    def _batch_plan_slice_ref(counts, lo, hi, bm, s_off, s_end):
+        sub = counts[lo:hi]
+        e_ids_ref = np.arange(lo, hi, dtype=np.int32)
+        entries = []
+        cursor = 0
+        slice_cursor = 0
+        for local_e, c in enumerate(sub):
+            e_lo = cursor
+            e_hi = cursor + c
+            cursor = e_hi
+            ov_lo = max(e_lo, s_off)
+            ov_hi = min(e_hi, s_end)
+            sc = max(0, ov_hi - ov_lo)
+            if sc > 0:
+                r_start = slice_cursor
+                r_end = slice_cursor + sc
+                slice_cursor = r_end
+                m0 = r_start
+                while m0 < r_end:
+                    entries.append((m0, r_end, local_e))
+                    m0 += bm
+        tab = np.asarray(entries, dtype=np.int32).reshape(-1, 3) if entries else np.empty((0, 3), dtype=np.int32)
+        return e_ids_ref, tab
+
+    counts_22_base = [0] * 256
+    for e in range(256):
+        if e % 7 == 0 or e % 11 == 0:
+            counts_22_base[e] = 0
+        else:
+            counts_22_base[e] = int(10 + (e * 131) % 190)
+    plan_cases_22 = [
+        ("full[0,32)", 0, 0, 32, 64, 0, sum(counts_22_base[0:32])),
+        ("sparse[16,96)", 5, 16, 96, 64, 0, sum(counts_22_base[16:96])),
+        ("sliced[32,128) mid", 7, 32, 128, 64, 137, 4113),
+        ("sliced[0,256) tail", 0, 0, 256, 64, 9999, sum(counts_22_base[0:256]) - 17),
+        ("empty slice", 3, 8, 24, 64, 500, 500),
+    ]
+    for tag_22, base_22, lo_22, hi_22, bm_22, s0_22, s1_22 in plan_cases_22:
+        cnts_gpu = torch.tensor(counts_22_base, dtype=torch.int32, device=dev)
+        e_ids_out = torch.full((hi_22 - lo_22,), -1, dtype=torch.int32, device=dev)
+        max_tiles_22 = sum((c + bm_22 - 1) // bm_22 for c in counts_22_base[lo_22:hi_22]) + 4
+        tab_out = torch.full((max_tiles_22, 3), -1, dtype=torch.int32, device=dev)
+        nt_out = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        sm80_ext.moe_build_batch_plan_gpu_cpp(
+            cnts_gpu, base_22, lo_22, hi_22, bm_22, s0_22, s1_22, e_ids_out, tab_out, nt_out
+        )
+        nt_got = int(nt_out.item())
+        e_ids_ref, tab_ref = _batch_plan_slice_ref(counts_22_base, lo_22, hi_22, bm_22, s0_22, s1_22)
+        if s0_22 == 0 and s1_22 == sum(counts_22_base[lo_22:hi_22]):
+            tab_ref2 = _tile_table_bm64_ref(counts_22_base[lo_22:hi_22], bm=bm_22)
+            assert np.array_equal(tab_ref, tab_ref2), f"internal slice ref mismatch {tag_22}"
+        assert nt_got == int(tab_ref.shape[0]), f"batch plan {tag_22}: num_tiles {nt_got} != {tab_ref.shape[0]}"
+        assert np.array_equal(e_ids_out.cpu().numpy(), base_22 + e_ids_ref), f"batch plan {tag_22}: e_ids mismatch"
+        if nt_got > 0:
+            assert np.array_equal(tab_out[:nt_got].cpu().numpy(), tab_ref), f"batch plan {tag_22}: tile_table mismatch"
+        else:
+            assert s0_22 == s1_22
+    print("[22] moe_build_batch_plan_gpu: bit-exact full/sparse/sliced/empty (bm=64)", flush=True)
+
+    # 23. v0.3 2-CTA Sage-2 v4 HND & Packed-QKV Direct (incl. kv_shared_reuse)
+    sm_scale_23 = 128 ** -0.5
+    hq_23, hkv_23 = 8, 1
+
+    def _flash_sink_ref_23(q, k, v, sinks):
+        y, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+            q.unsqueeze(0),
+            k.expand(q.shape[0], -1, -1).unsqueeze(0),
+            v.expand(q.shape[0], -1, -1).unsqueeze(0),
+            0.0, False, False, scale=sm_scale_23,
+        )
+        out_ref = torch.empty((q.shape[1], q.shape[0], 128), dtype=torch.bfloat16, device=dev)
+        sm80_ext.flash_sink_rescale_cpp(y[0].contiguous(), lse[0].contiguous(), sinks, out_ref, lo=0)
+        return out_ref
+
+    for valid_23 in (1, 65, 1025):
+        q_23 = torch.randn((hq_23, valid_23, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        k_23 = torch.randn((hkv_23, valid_23, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        v_23 = torch.randn((hkv_23, valid_23, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        sinks_23 = torch.randn((hq_23,), dtype=torch.float32, device=dev) * 0.5
+        ws_23 = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+        out_23 = torch.empty((valid_23, hq_23, 128), dtype=torch.bfloat16, device=dev)
+        sm80_ext.sage_attn_v4_d128_cpp(q_23, k_23, v_23, sinks_23, out_23, ws_23, out_h_lo=0, sm_scale=sm_scale_23)
+        ref_23 = _sage_fp32_ref(q_23, k_23, v_23, sinks_23, sm_scale_23)
+        cos_23 = F.cosine_similarity(out_23.float().flatten(), ref_23.flatten(), dim=0).item()
+        print(f"[23a] sage_v4 HND valid={valid_23}: cosine={cos_23:.6f}", flush=True)
+        assert cos_23 >= 0.9985, f"sage_v4 valid={valid_23} cosine too low: {cos_23}"
+
+        if valid_23 == 65:
+            recv6_23 = torch.cat([q_23[:4].transpose(0, 1), k_23.transpose(0, 1), v_23.transpose(0, 1)], dim=1).contiguous()
+            recv4_23 = q_23[4:8].transpose(0, 1).contiguous()
+            out_pack_23 = torch.zeros((valid_23, 8, 128), dtype=torch.bfloat16, device=dev)
+            ws_pack_23 = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+            sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+                recv6_23, sinks_23, out_pack_23, ws_pack_23, valid_23, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
+            )
+            sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+                recv4_23, sinks_23, out_pack_23, ws_pack_23, valid_23, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
+            )
+            cos_pack_23 = F.cosine_similarity(out_pack_23.float().flatten(), ref_23.flatten(), dim=0).item()
+            print(f"[23b] sage_v4 packed 4-chunk reuse valid={valid_23}: cosine={cos_pack_23:.6f}", flush=True)
+            assert cos_pack_23 >= 0.9985, f"sage_v4 packed cosine too low: {cos_pack_23}"
+
+    valid_23b = 32344
+    q_23b = torch.randn((hq_23, valid_23b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    k_23b = torch.randn((hkv_23, valid_23b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    v_23b = torch.randn((hkv_23, valid_23b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_23b = torch.randn((hq_23,), dtype=torch.float32, device=dev) * 0.5
+    ws_23b = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23b, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    out_23b = torch.empty((valid_23b, hq_23, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.sage_attn_v4_d128_cpp(q_23b, k_23b, v_23b, sinks_23b, out_23b, ws_23b, out_h_lo=0, sm_scale=sm_scale_23)
+    ref_23b = _flash_sink_ref_23(q_23b, k_23b, v_23b, sinks_23b)
+    cos_23b = F.cosine_similarity(out_23b.float().flatten(), ref_23b.float().flatten(), dim=0).item()
+    print(f"[23c] sage_v4 HND valid={valid_23b}: cosine={cos_23b:.6f}", flush=True)
+    assert cos_23b >= 0.9985, f"sage_v4 valid={valid_23b} cosine too low: {cos_23b}"
+
+    recv6_23b = torch.cat([q_23b[:4].transpose(0, 1), k_23b.transpose(0, 1), v_23b.transpose(0, 1)], dim=1).contiguous()
+    recv4_23b = q_23b[4:8].transpose(0, 1).contiguous()
+    out_4c_23b = torch.zeros((valid_23b, 8, 128), dtype=torch.bfloat16, device=dev)
+    ws_4c_23b = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23b, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+        recv6_23b, sinks_23b, out_4c_23b, ws_4c_23b, valid_23b, 4, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+        recv4_23b, sinks_23b, out_4c_23b, ws_4c_23b, valid_23b, 4, 0, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_23
+    )
+    recv_all_23b = torch.cat([q_23b.transpose(0, 1), k_23b.transpose(0, 1), v_23b.transpose(0, 1)], dim=1).contiguous()
+    out_8h_23b = torch.empty((valid_23b, 8, 128), dtype=torch.bfloat16, device=dev)
+    ws_8h_23b = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_23b, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+        recv_all_23b, sinks_23b, out_8h_23b, ws_8h_23b, valid_23b, 8, 1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_23
+    )
+    assert torch.equal(out_4c_23b, out_8h_23b), "kv_shared_reuse 4-chunk output != 8-head packed (must be bit-exact!)"
+    cos_pack_23b = F.cosine_similarity(out_4c_23b.float().flatten(), ref_23b.float().flatten(), dim=0).item()
+    print(f"[23d] sage_v4 packed 4-chunk reuse valid={valid_23b}: bit-exact vs 8-head packed | cosine={cos_pack_23b:.6f}", flush=True)
+    assert cos_pack_23b >= 0.9985
+
+    ws_v2_23b = torch.empty((sm80_ext.sage_attn_ws_bytes(valid_23b, hq_23, hkv_23),), dtype=torch.uint8, device=dev)
+    out_bench_23 = torch.empty((valid_23b, hq_23, 128), dtype=torch.bfloat16, device=dev)
+    ms_v2_23 = bench(lambda: sm80_ext.sage_attn_d128_cpp(q_23b, k_23b, v_23b, sinks_23b, out_bench_23, ws_v2_23b, out_h_lo=0, sm_scale=sm_scale_23), 3, 10)
+    ms_v4_23 = bench(lambda: sm80_ext.sage_attn_v4_d128_cpp(q_23b, k_23b, v_23b, sinks_23b, out_bench_23, ws_23b, out_h_lo=0, sm_scale=sm_scale_23), 3, 10)
+    flops_23 = 4.0 * hq_23 * valid_23b * valid_23b * 128
+    tops_v2_23 = flops_23 / (ms_v2_23 * 1e-3) / 1e12
+    tops_v4_23 = flops_23 / (ms_v4_23 * 1e-3) / 1e12
+    print(
+        f"[23e] valid={valid_23b}: v0.2={ms_v2_23:.2f}ms ({tops_v2_23:.1f} TOPS) v0.3 v4={ms_v4_23:.2f}ms "
+        f"({tops_v4_23:.1f} TOPS, {ms_v2_23 / ms_v4_23:.2f}x)",
+        flush=True,
+    )
+
+    # 24. v0.3 Native Block-Sparse Sage-2 v4
+    valid_24 = 1025
+    q_24 = torch.randn((hq_23, valid_24, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    k_24 = torch.randn((hkv_23, valid_24, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    v_24 = torch.randn((hkv_23, valid_24, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_24 = torch.randn((hq_23,), dtype=torch.float32, device=dev) * 0.5
+    ws_24_dense = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    ws_24_sparse = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24, hq_23, hkv_23, True),), dtype=torch.uint8, device=dev)
+    out_24_d = torch.empty((valid_24, hq_23, 128), dtype=torch.bfloat16, device=dev)
+    out_24_s = torch.empty_like(out_24_d)
+    sm80_ext.sage_attn_v4_d128_cpp(q_24, k_24, v_24, sinks_24, out_24_d, ws_24_dense, sm_scale=sm_scale_23, sparse_top_p=1.0)
+    sm80_ext.sage_attn_v4_d128_cpp(
+        q_24, k_24, v_24, sinks_24, out_24_s, ws_24_sparse,
+        sm_scale=sm_scale_23, sparse_top_p=1.0, sparse_local_radius=8, sparse_protected_tail=512,
+    )
+    assert torch.equal(out_24_d, out_24_s), "sparse_top_p=1.0 must be bit-exact with dense v4"
+    print("[24a] sage_v4 sparse_top_p=1.0: bit-exact vs dense v4", flush=True)
+
+    valid_24b = 4096
+    n_kblk_24b = (valid_24b + 63) // 64
+    blk_centers_24b = torch.randn((n_kblk_24b, 128), dtype=torch.float32, device=dev)
+    k_rows_24b = []
+    for kb in range(n_kblk_24b):
+        cnt = min(64, valid_24b - kb * 64)
+        if cnt <= 0:
+            break
+        rows = blk_centers_24b[kb].unsqueeze(0).expand(cnt, 128) + 0.05 * torch.randn((cnt, 128), device=dev)
+        k_rows_24b.append(rows)
+    k_24b = torch.cat(k_rows_24b, dim=0).bfloat16().unsqueeze(0)
+    q_rows_24b = []
+    for qb in range((valid_24b + 127) // 128):
+        cnt = min(128, valid_24b - qb * 128)
+        if cnt <= 0:
+            break
+        kb_dom = min(2 * qb + 1, n_kblk_24b - 1)
+        center = 2.0 * blk_centers_24b[kb_dom]
+        rows = center.unsqueeze(0).expand(cnt, 128) + 0.05 * torch.randn((cnt, 128), device=dev)
+        q_rows_24b.append(rows)
+    q_24b = torch.cat(q_rows_24b, dim=0).bfloat16().unsqueeze(0).expand(hq_23, -1, -1).contiguous()
+    v_24b = torch.randn((hkv_23, valid_24b, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_24b = torch.randn((hq_23,), dtype=torch.float32, device=dev) * 0.5
+    ws_24b_dense = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24b, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    ws_24b_sparse = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24b, hq_23, hkv_23, True),), dtype=torch.uint8, device=dev)
+    out_24b_dense = torch.empty((valid_24b, hq_23, 128), dtype=torch.bfloat16, device=dev)
+    out_24b_sparse = torch.empty_like(out_24b_dense)
+    sm80_ext.sage_attn_v4_d128_cpp(q_24b, k_24b, v_24b, sinks_24b, out_24b_dense, ws_24b_dense, sm_scale=sm_scale_23, sparse_top_p=1.0)
+    sm80_ext.sage_attn_v4_d128_cpp(
+        q_24b, k_24b, v_24b, sinks_24b, out_24b_sparse, ws_24b_sparse,
+        sm_scale=sm_scale_23, sparse_top_p=0.92, sparse_local_radius=8, sparse_protected_tail=512,
+    )
+    ref_24b = _sage_fp32_ref(q_24b, k_24b, v_24b, sinks_24b, sm_scale_23)
+    cos_24b_global = F.cosine_similarity(out_24b_sparse.float().flatten(), ref_24b.flatten(), dim=0).item()
+    tail_24b = slice(valid_24b - 512, valid_24b)
+    cos_24b_tail = F.cosine_similarity(out_24b_sparse[tail_24b].float().flatten(), ref_24b[tail_24b].flatten(), dim=0).item()
+    print(
+        f"[24b] sparse top_p=0.92 r=8 tail=512 valid={valid_24b}: cosine_global={cos_24b_global:.6f} "
+        f"cosine_tail={cos_24b_tail:.6f}",
+        flush=True,
+    )
+    assert cos_24b_global >= 0.990, f"sparse global cosine too low: {cos_24b_global}"
+    assert cos_24b_tail >= 0.998, f"sparse protected-tail cosine too low: {cos_24b_tail}"
+
+    valid_24c = 16384
+    n_kblk_24c = valid_24c // 64
+    blk_centers_24c = torch.randn((n_kblk_24c, 128), dtype=torch.float32, device=dev)
+    k_24c = blk_centers_24c.repeat_interleave(64, dim=0).bfloat16().unsqueeze(0)
+    q_rows_24c = []
+    for qb in range(valid_24c // 128):
+        kb_dom = min(2 * qb + 1, n_kblk_24c - 1)
+        center = 2.0 * blk_centers_24c[kb_dom]
+        q_rows_24c.append(center.unsqueeze(0).expand(128, 128) + 0.05 * torch.randn((128, 128), device=dev))
+    q_24c = torch.cat(q_rows_24c, dim=0).bfloat16().unsqueeze(0).expand(hq_23, -1, -1).contiguous()
+    v_24c = torch.randn((hkv_23, valid_24c, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    sinks_24c = torch.randn((hq_23,), dtype=torch.float32, device=dev) * 0.5
+    ws_24c_dense = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24c, hq_23, hkv_23, False),), dtype=torch.uint8, device=dev)
+    ws_24c_sparse = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_24c, hq_23, hkv_23, True),), dtype=torch.uint8, device=dev)
+    out_24c = torch.empty((valid_24c, hq_23, 128), dtype=torch.bfloat16, device=dev)
+    ms_24c_dense = bench(
+        lambda: sm80_ext.sage_attn_v4_d128_cpp(q_24c, k_24c, v_24c, sinks_24c, out_24c, ws_24c_dense, sm_scale=sm_scale_23, sparse_top_p=1.0),
+        2, 5,
+    )
+    ms_24c_sparse = bench(
+        lambda: sm80_ext.sage_attn_v4_d128_cpp(
+            q_24c, k_24c, v_24c, sinks_24c, out_24c, ws_24c_sparse,
+            sm_scale=sm_scale_23, sparse_top_p=0.92, sparse_local_radius=8, sparse_protected_tail=512,
+        ),
+        2, 5,
+    )
+    print(
+        f"[24c] valid={valid_24c}: dense={ms_24c_dense:.2f}ms sparse(0.92,r=8,tail=512)={ms_24c_sparse:.2f}ms "
+        f"({ms_24c_dense / ms_24c_sparse:.2f}x)",
+        flush=True,
+    )
+
+    # 25. v0.3 FP8 E4M3 group-128 pack/unpack + zero-copy W4A16 dense linear
+    rows_25, cols_25 = 512, 512
+    x_fp8 = torch.randn((rows_25, cols_25), dtype=torch.bfloat16, device=dev)
+    x_fp8[0:8].zero_()
+    x_fp8[8:16] = (torch.randn((8, cols_25), device=dev) * 1e-3).bfloat16()
+    x_fp8[16:24, :32] *= 35.0
+    x_fp8[24:32] = torch.tensor(1e-39, dtype=torch.bfloat16, device=dev)
+    fp8_u8, sc_f16 = sm80_ext.bf16_to_fp8_grp128_cpp(x_fp8)
+    assert fp8_u8.dtype == torch.uint8 and sc_f16.dtype == torch.float16
+    out_fp8 = sm80_ext.fp8_to_bf16_grp128_cpp(fp8_u8, sc_f16)
+    assert torch.isfinite(out_fp8.float()).all(), "FP8 pack/unpack produced NaN/Inf"
+    in_f_25 = x_fp8.float().flatten()
+    out_f_25 = out_fp8.reshape(-1)[: in_f_25.numel()].float()
+    cos_25a = F.cosine_similarity(out_f_25, in_f_25, dim=0).item()
+    rel_25a = ((out_f_25 - in_f_25).pow(2).sum().sqrt() / in_f_25.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+    zero_rows_err_25 = out_fp8.reshape(rows_25, cols_25)[0:8].abs().max().item()
+    print(f"[25a] fp8 grp128 round-trip: cosine={cos_25a:.6f} rel_L2={rel_25a:.6f} zero_rows_max={zero_rows_err_25:.6f}", flush=True)
+    assert cos_25a >= 0.9995, f"FP8 round-trip cosine too low: {cos_25a}"
+    assert zero_rows_err_25 == 0.0
+
+    M_25, K_25, N_25 = 4096, 2048, 2048
+    x_25 = torch.randn((M_25, K_25), dtype=torch.bfloat16, device=dev) * 0.2
+    q_25 = torch.randint(0, 256, (N_25, K_25 // 2), dtype=torch.uint8, device=dev)
+    sr_25 = torch.randn((N_25, K_25 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    sc_25 = torch.randn((N_25,), dtype=torch.float32, device=dev) * 0.02
+    cb_25 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    w_ref_25 = sm80_ext.unpack_w4a8_indexed_cpp(
+        q_25.unsqueeze(0).contiguous(), sr_25.unsqueeze(0).contiguous(), sc_25.unsqueeze(0).contiguous(),
+        cb_25, torch.zeros((1,), dtype=torch.int32, device=dev),
+    )[0]
+    for rot_25 in (0, 256):
+        x_ref_in_25 = sm80_ext.fwht256_cpp(x_25) if rot_25 == 256 else x_25
+        y_ref_25 = F.linear(x_ref_in_25, w_ref_25)
+        y_cpp_25 = sm80_ext.w4a16_linear_bf16_cpp(x_25, q_25, sr_25, sc_25, cb_25, rot_size=rot_25)
+        diff_25 = (y_cpp_25.float() - y_ref_25.float()).abs().max().item()
+        cos_25b = F.cosine_similarity(y_cpp_25.float().flatten(), y_ref_25.float().flatten(), dim=0).item()
+        print(f"[25b] w4a16_linear rot={rot_25}: max_diff={diff_25:.6f} cosine={cos_25b:.6f}", flush=True)
+        assert diff_25 <= 0.125, f"w4a16 rot={rot_25} max_diff {diff_25}"
+        assert cos_25b >= 0.9999, f"w4a16 rot={rot_25} cosine {cos_25b}"
+    x_rot_25 = sm80_ext.fwht256_cpp(x_25)
+    z0_25 = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+    def _tri_w4a16_25():
+        w_t = unpack_w4a8_indexed_triton(
+            q_25.unsqueeze(0), sr_25.unsqueeze(0), sc_25.unsqueeze(0), cb_25, z0_25, group_size=16
+        )[0]
+        return F.linear(x_rot_25, w_t)
+
+    ms_tri_25 = bench(_tri_w4a16_25, 3, 10)
+    ms_cpp_25 = bench(lambda: sm80_ext.w4a16_linear_bf16_cpp(x_25, q_25, sr_25, sc_25, cb_25, rot_size=256), 3, 10)
+    print(f"[25c] w4a16 M={M_25} K={K_25} N={N_25} rot=256: triton={ms_tri_25:.2f}ms cpp={ms_cpp_25:.2f}ms ({ms_tri_25 / ms_cpp_25:.2f}x)", flush=True)
+
+    # 26. v0.3 INT8 VRAM cache & TaylorSeer 2nd-order residual kernels
+    rows_26, D_26 = 1024, 6144
+    cur_26 = torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev)
+    i8_26, sc_26 = sm80_ext.cache_quant_bf16_to_i8_cpp(cur_26)
+    deq_26 = i8_26.float() * sc_26[:, None]
+    cur_f_26 = cur_26.float()
+    rel_26 = ((deq_26 - cur_f_26).pow(2).sum().sqrt() / cur_f_26.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+    cos_26 = F.cosine_similarity(deq_26.flatten(), cur_f_26.flatten(), dim=0).item()
+    print(f"[26a] cache_quant_bf16_to_i8: rel_err={rel_26:.6f} cosine={cos_26:.6f}", flush=True)
+    assert rel_26 < 1e-2 and cos_26 >= 0.9995
+
+    r0_26, r1_26 = 128, 640
+    nd_26 = sm80_ext.cache_rel_l1_i8_cpp(cur_26, i8_26, sc_26, r0_26, r1_26)
+    num_ref_26 = (cur_f_26[r0_26:r1_26] - deq_26[r0_26:r1_26]).abs().sum()
+    den_ref_26 = deq_26[r0_26:r1_26].abs().sum()
+    nd_ref_26 = torch.stack([num_ref_26.double(), den_ref_26.double()])
+    nd_rel_26 = ((nd_26.double() - nd_ref_26).abs() / nd_ref_26.abs().clamp(min=1e-12)).max().item()
+    print(f"[26b] cache_rel_l1_i8 [{r0_26},{r1_26}): max_rel_diff={nd_rel_26:.6e} (num={nd_26[0].item():.2f} den={nd_26[1].item():.2f})", flush=True)
+    assert nd_rel_26 < 1e-4
+
+    res_26 = torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev)
+    r_i8_26, r_sc_26 = sm80_ext.cache_sub_to_i8_cpp(res_26, i8_26, sc_26)
+    diff_ref_26 = res_26.float() - deq_26
+    deq_r_26 = r_i8_26.float() * r_sc_26[:, None]
+    rel_sub_26 = ((deq_r_26 - diff_ref_26).pow(2).sum().sqrt() / diff_ref_26.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+    cos_sub_26 = F.cosine_similarity(deq_r_26.flatten(), diff_ref_26.flatten(), dim=0).item()
+    print(f"[26c] cache_sub_to_i8: rel_err={rel_sub_26:.6f} cosine={cos_sub_26:.6f}", flush=True)
+    assert rel_sub_26 < 1e-2 and cos_sub_26 >= 0.9995
+
+    base_26 = torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev)
+    r_a_i8, r_a_sc = sm80_ext.cache_quant_bf16_to_i8_cpp(torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev))
+    r_b_i8, r_b_sc = sm80_ext.cache_quant_bf16_to_i8_cpp(torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev))
+    r_c_i8, r_c_sc = sm80_ext.cache_quant_bf16_to_i8_cpp(torch.randn((rows_26, D_26), dtype=torch.bfloat16, device=dev))
+    da_26 = r_a_i8.float() * r_a_sc[:, None]
+    db_26 = r_b_i8.float() * r_b_sc[:, None]
+    dc_26 = r_c_i8.float() * r_c_sc[:, None]
+    for tag_26, w0_26, w1_26, w2_26, use1_26, use2_26 in [
+        ("0th", 1.0, 0.0, 0.0, False, False),
+        ("1st", 1.3, -0.3, 0.0, True, False),
+        ("2nd", 1.15, -0.25, 0.10, True, True),
+    ]:
+        assert abs(w0_26 + w1_26 + w2_26 - 1.0) < 1e-6
+        x_26 = base_26.clone()
+        sm80_ext.cache_taylor_add_i8_inplace_cpp(
+            x_26, r_a_i8, r_a_sc, w0_26,
+            r_b_i8 if use1_26 else None, r_b_sc if use1_26 else None, w1_26,
+            r_c_i8 if use2_26 else None, r_c_sc if use2_26 else None, w2_26,
+        )
+        ref_t_26 = base_26.float() + w0_26 * da_26 + (w1_26 * db_26 if use1_26 else 0.0) + (w2_26 * dc_26 if use2_26 else 0.0)
+        out_f_26 = x_26.float()
+        rel_t_26 = ((out_f_26 - ref_t_26).pow(2).sum().sqrt() / ref_t_26.pow(2).sum().sqrt().clamp(min=1e-12)).item()
+        cos_t_26 = F.cosine_similarity(out_f_26.flatten(), ref_t_26.flatten(), dim=0).item()
+        print(f"[26d] taylor_add {tag_26} (w={w0_26},{w1_26},{w2_26}): rel_err={rel_t_26:.6f} cosine={cos_t_26:.6f}", flush=True)
+        assert rel_t_26 < 1e-2 and cos_t_26 >= 0.9995
+
     sm80_ext.shutdown_sm80_ext()
     print("\nALL TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
 
