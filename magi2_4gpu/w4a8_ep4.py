@@ -447,6 +447,12 @@ class DistributedW4A8Magi2:
         self._ev_unpack_done: Optional[torch.cuda.Event] = (
             torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
         )
+        self._ev_gu_free: Optional[torch.cuda.Event] = (
+            torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
+        )
+        self._ev_gu_done: Optional[torch.cuda.Event] = (
+            torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
+        )
         # v0.6 Track F2 single-slot persistent offload buffer
         self._single_slot_offload: bool = sm80_ext.sm80_single_slot_offload_enabled()
         self._offload_slot_gpu: Optional[dict[str, Tensor]] = None
@@ -2248,16 +2254,21 @@ class DistributedW4A8Magi2:
                 if self._ev_counts is not None:
                     self._ev_counts.synchronize()
                 counts_list = self._moe_counts_pin.tolist()
+                active_batches: list[tuple[int, int, list[int], int, int]] = []
                 tok_offset = 0
                 for lo in range(0, e_num, epb):
                     hi = min(lo + epb, e_num)
                     c_slice = counts_list[lo:hi]
                     n_tok = sum(c_slice)
-                    if n_tok == 0:
-                        continue
-                    sub_toks = sorted_toks[tok_offset : tok_offset + n_tok]
-                    sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
-                    tok_offset += n_tok
+                    if n_tok > 0:
+                        active_batches.append((lo, hi, c_slice, n_tok, tok_offset))
+                        tok_offset += n_tok
+                prefetched_gu: Optional[tuple[int, Tensor, list[int], Tensor]] = None
+                main_s_head = torch.cuda.current_stream(dev) if dev.type == "cuda" else None
+                try:
+                  for bi, (lo, hi, c_slice, n_tok, b_tok_off) in enumerate(active_batches):
+                    sub_toks = sorted_toks[b_tok_off : b_tok_off + n_tok]
+                    sub_wts = sorted_wts[b_tok_off : b_tok_off + n_tok]
                     use_w4_fused = bool(
                         self._use_moe_w4_fused
                         and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
@@ -2568,24 +2579,34 @@ class DistributedW4A8Magi2:
                                     wts=sl_wts,
                                 )
                     elif self._use_moe_v31:
-                        # v0.4.0 Track D1-v3.1: 3-stage 2-CTA/SM champion-tile fused gather +
-                        # coalesced uint4 writeback + coalesced FP32 scatter (per-token [M] H scales).
-                        # v0.5: optional 1-pass sim64_bf16 Gate+Up (mode=2) and async W_dn unpack.
-                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        # v0.4.0 Track D1-v3.1 + v0.5 sim64_bf16 + v0.6 Ping-Pong Async W_gu/W_dn Unpack:
+                        # Overlaps W_dn[bi] unpack with W_gu[bi] compute AND W_gu[bi+1] unpack with W_dn[bi] compute!
+                        do_async = bool(
+                            self._use_moe_async_unpack
+                            and self._moe_is_resident.get(layer_idx, False)
+                            and self._unpack_stream is not None
+                            and self._ev_unpack_start is not None
+                            and self._ev_unpack_done is not None
+                            and self._ev_gu_free is not None
+                            and self._ev_gu_done is not None
+                            and main_s_head is not None
+                        )
                         if n_tok <= hot_limit:
+                            if prefetched_gu is not None and prefetched_gu[0] == bi:
+                                _, e_ids, batch_counts, w_gu_i8 = prefetched_gu
+                                prefetched_gu = None
+                                main_s_head.wait_event(self._ev_gu_done)
+                            else:
+                                if prefetched_gu is not None and main_s_head is not None:
+                                    main_s_head.wait_event(self._ev_gu_done)
+                                    prefetched_gu = None
+                                e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                                w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                    gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
+                                )
                             tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
                             if int(tile_table.shape[0]) == 0:
                                 continue
-                            w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
-                                gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
-                            )
-                            do_async = bool(
-                                self._use_moe_async_unpack
-                                and self._moe_is_resident.get(layer_idx, False)
-                                and self._unpack_stream is not None
-                                and self._ev_unpack_start is not None
-                                and self._ev_unpack_done is not None
-                            )
                             if do_async:
                                 need_wdn = max(epb, int(e_ids.numel())) * d_head * d_exp
                                 if (
@@ -2595,11 +2616,8 @@ class DistributedW4A8Magi2:
                                     self._moe_wdn_i8_scratch = torch.empty(
                                         (need_wdn,), dtype=torch.int8, device=dev
                                     )
-                                main_s = torch.cuda.current_stream(dev)
-                                self._ev_unpack_start.record(main_s)
+                                self._ev_unpack_start.record(main_s_head)
                                 self._unpack_stream.wait_event(self._ev_unpack_start)
-                                # e_ids lives in the 64-slot event-fenced ring (or _iota_e);
-                                # record_stream keeps it alive until the unpack stream finishes.
                                 e_ids.record_stream(self._unpack_stream)
                                 self._moe_wdn_i8_scratch.record_stream(self._unpack_stream)
                                 with torch.cuda.stream(self._unpack_stream):
@@ -2637,11 +2655,28 @@ class DistributedW4A8Magi2:
                                     )
                             finally:
                                 if do_async:
-                                    main_s.wait_event(self._ev_unpack_done)
+                                    main_s_head.wait_event(self._ev_unpack_done)
                             if not do_async:
                                 w_dn_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                     dn_q, dn_sr, dn_cb, e_ids, out_buf=self._moe_w_i8_scratch
                                 )
+                            elif (bi + 1) < len(active_batches):
+                                n_lo, n_hi, n_cslice, n_ntok, _ = active_batches[bi + 1]
+                                if n_ntok <= hot_limit:
+                                    n_eids, n_bcounts = self._select_batch_eids(
+                                        base, n_lo, n_hi, n_cslice
+                                    )
+                                    # Record AFTER W_gu[bi] AND n_eids ring H2D copy on main_s_head.
+                                    self._ev_gu_free.record(main_s_head)
+                                    self._unpack_stream.wait_event(self._ev_gu_free)
+                                    n_eids.record_stream(self._unpack_stream)
+                                    self._moe_w_i8_scratch.record_stream(self._unpack_stream)
+                                    with torch.cuda.stream(self._unpack_stream):
+                                        w_gu_next = sm80_ext.unpack_w4a8_to_i8_cpp(
+                                            gu_q, gu_sr, gu_cb, n_eids, out_buf=self._moe_w_i8_scratch
+                                        )
+                                        self._ev_gu_done.record(self._unpack_stream)
+                                    prefetched_gu = (bi + 1, n_eids, n_bcounts, w_gu_next)
                             sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
                                 h_i8,
                                 h_sc,
@@ -2654,6 +2689,10 @@ class DistributedW4A8Magi2:
                                 wts=sub_wts,
                             )
                         else:
+                            if prefetched_gu is not None and main_s_head is not None:
+                                main_s_head.wait_event(self._ev_gu_done)
+                                prefetched_gu = None
+                            e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
                             # Large-token slicing: both unpacked weight matrices stay resident.
                             w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                 gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
@@ -2773,6 +2812,10 @@ class DistributedW4A8Magi2:
                                 out_bf16=self._moe_x_scratch,
                             )
                             sm80_ext.weighted_scatter_add_i32_cpp(dn_out, sl_toks, sl_wts, out_h_f32)
+                finally:
+                    if prefetched_gu is not None and main_s_head is not None and self._ev_gu_done is not None:
+                        main_s_head.wait_event(self._ev_gu_done)
+                        prefetched_gu = None
         else:
             head_x_rot = sm80_ext.fwht256_cpp(x_sd, out_buf=self._moe_head_rot_scratch)
             if self._ev_counts is not None:
@@ -4347,6 +4390,8 @@ class DistributedW4A8Magi2:
         self._ev_counts = None
         self._ev_unpack_start = None
         self._ev_unpack_done = None
+        self._ev_gu_free = None
+        self._ev_gu_done = None
         self._iota_e = None
         self._prefetched_layer = None
         self._prefetched_gpu = None

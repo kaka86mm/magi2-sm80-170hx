@@ -883,10 +883,12 @@ struct DualIslandA2A {
       rx_wire[i] = all_wire[rk];
     }
 
-    const uint8_t* send_r[2] = {send + static_cast<size_t>(tx_r[0]) * q_bytes,
-                                send + static_cast<size_t>(tx_r[1]) * q_bytes};
-    uint8_t* recv_r[2] = {recv + static_cast<size_t>(rx_r[0]) * q_bytes,
-                          recv + static_cast<size_t>(rx_r[1]) * q_bytes};
+    // Cross-island send/recv quarter buffers ALWAYS address rem0/rem1; tx_r/rx_r index
+    // which rank's video span (rank_off/rank_len) describes the tokens inside each quarter.
+    const uint8_t* send_r[2] = {send + static_cast<size_t>(rem0) * q_bytes,
+                                send + static_cast<size_t>(rem1) * q_bytes};
+    uint8_t* recv_r[2] = {recv + static_cast<size_t>(rem0) * q_bytes,
+                          recv + static_cast<size_t>(rem1) * q_bytes};
 
     CK_CUDA(cudaEventRecord(ev_start, st));
     CK_CUDA(cudaStreamWaitEvent(s_nvlink, ev_start, 0));
