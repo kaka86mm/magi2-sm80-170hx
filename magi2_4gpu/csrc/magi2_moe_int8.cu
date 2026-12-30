@@ -2205,7 +2205,6 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_v31(
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
-  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
 
