@@ -24,6 +24,16 @@ void magi2_a2a_run_async(void* handle, const void* send_ptr, void* recv_ptr, siz
                          void* caller_stream, int slot_id);
 void magi2_a2a_wait(void* handle, void* caller_stream, int slot_id);
 void magi2_a2a_destroy(void* handle);
+// v0.3 Track C3a: Cross-island FP8 E4M3 compressed DualIslandA2A (intra-island NV12 stays BF16;
+// cross-island 2 quarters packed per-128-elem group to FP8 E4M3 + fp16 scale -> ~1.97x less PCIe bytes).
+// q_bytes MUST be a multiple of 256 (128 BF16 elements).
+void magi2_a2a_run_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream);
+void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                             void* caller_stream, int slot_id);
+void magi2_bf16_to_fp8_grp128(const void* In_bf16, void* Out_fp8, void* Scales_f16,
+                              int64_t n_groups, void* stream);
+void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* Out_bf16,
+                              int64_t n_groups, void* stream);
 
 // =========================================================================
 // 2. Persistent 4-Stream cuBLAS Pool (+ dedicated aux handle for 2-part BF16 linear)
@@ -35,6 +45,12 @@ void magi2_moe_gemm_4stream(void* pool_h, const void* X, const void* W, void* Y,
 // 2-part BF16-TC exact FP32 linear (e.g., attn.linear_g: [T, 6144] bf16 -> [T, 64] fp32)
 void magi2_linear_2part_bf16(void* pool_h, const void* X_bf16, const void* W_hi, const void* W_lo,
                              const void* Bias_opt, void* Out_fp32, int T, int N, int K, void* stream);
+// v0.3 Track C3b: Zero-copy SM80 C++ W4A16 rotated BF16 linear (optional FWHT-256 + unpack + cuBLAS BF16->Out_bf16)
+// Q [N, K/2] u8, SR [N, K/16] e4m3, SC [N] fp32, CB [16] fp32, X_rot_ws [M, K] bf16 (may be NULL if rot_size==0),
+// W_bf16_ws [N, K] bf16, Out_bf16 [M, N] bf16.
+void magi2_w4a16_linear_bf16(void* pool_h, const void* X_bf16, const void* Q, const void* SR,
+                             const void* SC, const void* CB, void* X_rot_ws, void* W_bf16_ws,
+                             void* Out_bf16, int M, int N, int K, int rot_size, void* stream);
 
 // =========================================================================
 // 3. MoE BF16 Unpack / FWHT / Gather / Scatter / Counting-Sort / Head S2H-H2S
@@ -158,9 +174,32 @@ void magi2_moe_down_i8_blk256(const void* H_i8, const void* H_scales,
                               const void* E_ids, const void* Tile_table, int num_tiles,
                               void* Out_bf16, int M, int D_out, int D_exp, void* stream);
 
+// v0.3 Track C2: Single-pass fused W_gate_up + SwiGLU7 + FWHT-256 -> per-256-block INT8 (0 Tmp_h_bf16 HBM traffic!)
+// + GPU-side batch tile-table builder + per-256-block W_down (BM=64, BN=128, 2 CTAs/SM, 0 spill).
+// Counts_gpu [256] int32 -> E_ids_out [hi-lo] int32 (= base + lo + local_e),
+// Tile_table_out [max_tiles, 3] int32 = (row_start, row_end, local_e) built for slice [s_off, s_end) with BM=bm,
+// Num_tiles_out [1] int32.
+void magi2_moe_build_batch_plan_gpu(const void* Counts_gpu, int base, int lo, int hi, int bm,
+                                    int s_off, int s_end, void* E_ids_out,
+                                    void* Tile_table_out, void* Num_tiles_out, void* stream);
+// Fused Gate+Up+SwiGLU7+FWHT256 -> Out_h_i8 [M, D_exp] int8 + Out_h_scales_grp256 [M, D_exp/256] fp32.
+// Tile_table built with BM=64; if Num_tiles_gpu_opt != NULL, reads actual tile count from GPU (upper bound max_tiles).
+void magi2_moe_gate_up_swiglu_fwht_i8_v2(const void* X_i8, const void* X_scales,
+                                         const void* W_gu_i8, const void* W_gu_sc,
+                                         const void* E_ids, const void* Tile_table,
+                                         int max_tiles, const void* Num_tiles_gpu_opt,
+                                         void* Out_h_i8, void* Out_h_scales_grp256,
+                                         int M, int D_in, int D_exp, void* stream);
+// Grouped W_down (BM=64, BN=128, 2 CTAs/SM) consuming per-256-block H_scales_grp256 [M, D_exp/256] fp32 -> BF16.
+void magi2_moe_down_i8_grp256(const void* H_i8, const void* H_scales_grp256,
+                              const void* W_dn_i8, const void* W_dn_sc,
+                              const void* E_ids, const void* Tile_table,
+                              int max_tiles, const void* Num_tiles_gpu_opt,
+                              void* Out_bf16, int M, int D_out, int D_exp, void* stream);
+
 // =========================================================================
-// 8. Track B2: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
-//    SageAttention-2 SM80: INT8 QK^T + u8*s8 PV (both m16n8k32) + K-smooth + Algebraically Exact Sink
+// 8. Track B2 & v0.3 Track C1/C4a: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
+//    v0.2: BM=128, BN=128 (HND); v0.3 v4: 2-CTA BM=128, BN=64 + Fused Packed-QKV + Native Block-Sparse!
 // =========================================================================
 size_t magi2_sage_attn_ws_bytes(int valid, int hq, int hkv);
 void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hnd,
@@ -168,6 +207,42 @@ void magi2_sage_attn_d128(const void* Q_hnd, const void* K_hnd, const void* V_hn
                           void* Workspace, size_t ws_bytes,
                           int valid, int hq, int hkv,
                           int out_h_lo, int out_h_tot, float sm_scale, void* stream);
+// v0.3 v4 workspace size (BN=64 2-CTA kernel + optional SpargeAttn block-mask tables when enable_sparse != 0).
+size_t magi2_sage_attn_v4_ws_bytes(int valid, int hq, int hkv, int enable_sparse);
+// v0.3 v4 HND entry: dense when sparse_top_p >= 1.0f, native block-sparse when 0 < sparse_top_p < 1.0f.
+void magi2_sage_attn_v4_d128(const void* Q_hnd, const void* K_hnd, const void* V_hnd,
+                             const void* Sinks_f32, void* Out_shd,
+                             void* Workspace, size_t ws_bytes,
+                             int valid, int hq, int hkv,
+                             int out_h_lo, int out_h_tot, float sm_scale,
+                             float sparse_top_p, int sparse_local_radius, int sparse_protected_tail,
+                             void* stream);
+// v0.3 v4 zero-copy packed-QKV entry: reads Recv_qkv [valid, q_cnt + 2*kv_cnt, 128] bf16 directly!
+// When kv_shared_reuse != 0 (and kv_cnt == 0), reuses already-quantized K/V & stats in Workspace from prior chunk!
+void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sinks_f32, void* Out_shd,
+                                          void* Workspace, size_t ws_bytes,
+                                          int valid, int q_cnt, int kv_cnt, int kv_shared_reuse,
+                                          int out_h_lo, int out_h_tot, float sm_scale,
+                                          float sparse_top_p, int sparse_local_radius,
+                                          int sparse_protected_tail, void* stream);
+
+// =========================================================================
+// 9. v0.3 Track C4b: INT8 VRAM First-Block Cache & TaylorSeer 2nd-Order Residual Kernels
+// =========================================================================
+void magi2_cache_quant_bf16_to_i8(const void* In_bf16, void* Out_i8, void* Scales_f32,
+                                  int rows, int D, void* stream);
+// Computes (sum(|Cur - dequant(Prev_i8)|), sum(|dequant(Prev_i8)|)) over rows [r0, r1) into Out_num_den_f64 [2] fp64.
+void magi2_cache_rel_l1_i8(const void* Cur_bf16, const void* Prev_i8, const void* Prev_scales,
+                           void* Out_num_den_f64, int r0, int r1, int D, void* stream);
+// Quantizes (Res_bf16 - dequant(H2_i8)) row-wise into Out_r_i8 [rows, D] int8 + Out_r_scales [rows] fp32.
+void magi2_cache_sub_to_i8(const void* Res_bf16, const void* H2_i8, const void* H2_scales,
+                           void* Out_r_i8, void* Out_r_scales, int rows, int D, void* stream);
+// In-place X_bf16 += w0 * R0 + w1 * R1 + w2 * R2 (R1/R2 optional when NULL).
+void magi2_cache_taylor_add_i8_inplace(void* X_inout_bf16,
+                                       const void* R0_i8, const void* R0_sc, float w0,
+                                       const void* R1_i8_opt, const void* R1_sc_opt, float w1,
+                                       const void* R2_i8_opt, const void* R2_sc_opt, float w2,
+                                       int rows, int D, void* stream);
 
 #ifdef __cplusplus
 }  // extern "C"

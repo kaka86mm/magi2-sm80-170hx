@@ -127,6 +127,15 @@ __device__ __forceinline__ void mma_s8(int32_t (&d)[4], const uint32_t (&a)[4], 
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// SM80 INT8 unsigned*signed Tensor Core MMA: D[16,8] (s32) += A[16,32] (u8) * B[32,8] (s8, B_row[8,32])
+__device__ __forceinline__ void mma_u8s8(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ uint32_t pack_bf16x2_rn(float a, float b) {
   uint32_t out;
   asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
@@ -147,6 +156,43 @@ __device__ __forceinline__ uint32_t pack_s8x4(int8_t a, int8_t b, int8_t c, int8
          (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
          (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
          (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+// Software round-to-nearest-even FP32 -> FP8 E4M3FN (matching torch.float8_e4m3fn & fill_e4m3_lut_host).
+// Saturates +/-Inf and |x| >= 448 to +/-448 (0x7E/0xFE), maps NaN to 0.0 (0x00). Zero spill.
+__device__ __forceinline__ uint8_t float_to_fp8_e4m3_rn(float x) {
+  const uint32_t bits = __float_as_uint(x);
+  const uint32_t sign = (bits >> 24) & 0x80u;
+  const float ax = fabsf(x);
+  if (!(ax == ax)) return 0u;  // NaN -> 0
+  if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+  if (ax < 0.015625f) {
+    // Subnormal (2^-9 step); rounds up to 0x08 (min normal 2^-6) when m == 8.
+    int m = __float2int_rn(ax * 512.0f);
+    if (m < 0) m = 0;
+    if (m > 8) m = 8;
+    return static_cast<uint8_t>(sign | static_cast<uint32_t>(m));
+  }
+  const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+  const uint32_t mant = bits & 0x7FFFFFu;
+  const uint32_t lsb = (mant >> 20) & 1u;
+  const uint32_t rounded = mant + 0x7FFFFu + lsb;
+  uint32_t m3 = rounded >> 20;
+  int e4 = exp + 7;
+  if (m3 >= 8u) {
+    m3 = 0u;
+    ++e4;
+  }
+  if (e4 > 15 || (e4 == 15 && m3 > 6u)) {
+    e4 = 15;
+    m3 = 6u;
+  }
+  return static_cast<uint8_t>(sign | (static_cast<uint32_t>(e4) << 3) | m3);
+}
+
+__device__ __forceinline__ uint32_t pack_u8x4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 8) |
+         (static_cast<uint32_t>(c) << 16) | (static_cast<uint32_t>(d) << 24);
 }
 
 // Fast 1-instruction SM80 hardware ex2.approx.ftz.f32 (avoids ~15-instr IEEE software wrapper!)
