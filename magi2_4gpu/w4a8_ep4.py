@@ -337,6 +337,7 @@ class DistributedW4A8Magi2:
             sm80_ext.sm80_moe_w4_fused_enabled()
             and self.moe_int8
             and self._use_sm80_cpp
+            and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
         )
         self._use_w4a8_cpp: bool = bool(
             sm80_ext.sm80_w4a8_cpp_enabled() and self._use_sm80_cpp
@@ -348,6 +349,7 @@ class DistributedW4A8Magi2:
         self._use_split_proj = self._split_proj_mode != "off"
         self._use_dual_island_a2a = False
         # v0.6 Track F1 modality-aware mixed-precision cross-island A2A spans
+        self._parallel_a2a_order: str = "exact"
         self._a2a_span_key: Optional[tuple[int, int, int]] = None
         self._a2a_moe_v_span: Optional[tuple[list[int], list[int]]] = None
         self._a2a_attn_v_span: Optional[tuple[list[int], list[int]]] = None
@@ -457,6 +459,7 @@ class DistributedW4A8Magi2:
         self._single_slot_offload: bool = sm80_ext.sm80_single_slot_offload_enabled()
         self._offload_slot_gpu: Optional[dict[str, Tensor]] = None
         self._offload_slot_layer: Optional[int] = None
+        self._offload_free_pending: bool = False
         self._ev_offload_free: Optional[torch.cuda.Event] = (
             torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
         )
@@ -573,6 +576,8 @@ class DistributedW4A8Magi2:
 
     def _a2a_mixed_params(self, recv: Tensor, send: Tensor, is_h2s: bool, order: str):
         """v0.6 Track F1: compute 4-rank aligned byte spans for mixed-precision A2A, or None."""
+        if order not in ("moe", "attn"):
+            return None
         mixed_mode = sm80_ext.sm80_a2a_fp8_mixed_mode()
         use_mixed = (mixed_mode == "all") or (mixed_mode == "h2s" and is_h2s)
         if (
@@ -732,10 +737,7 @@ class DistributedW4A8Magi2:
 
         if self.moe_int8 and self._use_sm80_cpp:
             # Track B1/C2/D1 INT8 scratch (never allocate 393 MiB _moe_gu_out_scratch in this mode!)
-            use_w4_fused = bool(
-                self._use_moe_w4_fused
-                and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
-            )
+            use_w4_fused = self._use_moe_w4_fused
             need_hx = s_len * d_head
             if (
                 self._moe_head_x_i8_scratch is None
@@ -951,6 +953,11 @@ class DistributedW4A8Magi2:
         if total_steps is not None:
             self.total_steps = int(total_steps)
         if self.device.type == "cuda":
+            # v0.6 Track F2: main-stream MoE compute may still be reading the single offload
+            # slot when reset_cache() disarms the _ev_offload_free wait guard.
+            torch.cuda.current_stream(self.device).synchronize()
+            if self._ev_offload_free is not None:
+                self._ev_offload_free.synchronize()
             if self._copy_stream is not None:
                 self._copy_stream.synchronize()
             if self._unpack_stream is not None:
@@ -971,6 +978,8 @@ class DistributedW4A8Magi2:
         self._prefetched_gpu = None
         # v0.6 F2/F4/F5b: keep _offload_slot_gpu allocated for reuse; just reset slot state.
         self._offload_slot_layer = None
+        self._offload_free_pending = False
+        self._parallel_a2a_order = "exact"
         self._a2a_span_key = None
         self._a2a_moe_v_span = None
         self._a2a_attn_v_span = None
@@ -979,7 +988,7 @@ class DistributedW4A8Magi2:
         self._sage_mask_cache.clear()
         self._sage_mask_saved_step.clear()
         self._sage_mask_key = None
-        cleared_cuda = prefetched_cuda or any(
+        cleared_cuda = prefetched_cuda or bool(self._sage_mask_cache) or any(
             isinstance(t, Tensor) and t.is_cuda
             for t in (
                 self._pin_h2_slots[0],
@@ -1039,10 +1048,13 @@ class DistributedW4A8Magi2:
                 if self._copy_stream is not None:
                     with torch.cuda.stream(self._copy_stream):
                         if (
-                            self._offload_slot_layer is not None
+                            (self._offload_slot_layer is not None or self._offload_free_pending)
                             and self._ev_offload_free is not None
                         ):
                             self._copy_stream.wait_event(self._ev_offload_free)
+                            # _copy_stream is FIFO: all earlier prefetches are now ordered after
+                            # the recorded free event, so the pending flag can be cleared.
+                            self._offload_free_pending = False
                         for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
                             slot[k].copy_(cpu_pack[k], non_blocking=True)
                         slot["gu_cb"] = cpu_pack["gu_cb"]
@@ -1090,8 +1102,8 @@ class DistributedW4A8Magi2:
                 self._init_offload_slot_gpu()
             if self._offload_slot_layer != layer_idx:
                 self._enqueue_prefetch(layer_idx)
-            cur_s = torch.cuda.current_stream(self.device)
             if self._copy_stream is not None:
+                cur_s = torch.cuda.current_stream(self.device)
                 if self._ev_offload_ready is not None:
                     cur_s.wait_event(self._ev_offload_ready)
                 else:
@@ -1121,6 +1133,7 @@ class DistributedW4A8Magi2:
             if self._ev_offload_free is not None and self.device.type == "cuda":
                 cur_s = torch.cuda.current_stream(self.device)
                 self._ev_offload_free.record(cur_s)
+                self._offload_free_pending = True
             self._enqueue_prefetch(layer_idx + 1)
 
     def _get_w4a8_act_ws(self, m: int, k: int) -> tuple[Tensor, Tensor]:
@@ -1149,6 +1162,8 @@ class DistributedW4A8Magi2:
             )
         if self._moe_hrot_scratch is not None and self._moe_hrot_scratch.nbytes >= m * k:
             i8 = self._moe_hrot_scratch.view(torch.int8)[: m * k].view(m, k)
+            # Aliasing _moe_hrot_scratch makes the dedicated main INT8 workspace redundant.
+            self._w4a8_x_i8_ws_main = None
             return i8, self._w4a8_x_sc_ws_main.view(-1)[:m]
         if self._w4a8_x_i8_ws_main is None or self._w4a8_x_i8_ws_main.numel() < m * k:
             self._w4a8_x_i8_ws_main = torch.empty(
@@ -1244,7 +1259,11 @@ class DistributedW4A8Magi2:
         if self._step_idx < start_s:
             return 0, None
         saved_step = self._sage_mask_saved_step.get(ckey, -9999)
-        if ckey not in self._sage_mask_cache or (self._step_idx - saved_step) >= interval:
+        if (
+            ckey not in self._sage_mask_cache
+            or self._step_idx < saved_step
+            or (self._step_idx - saved_step) >= interval
+        ):
             nbytes = sm80_ext.sage_attn_v4_mask_bytes(int(ctx.valid), int(q_cnt))
             if nbytes <= 0:
                 return 0, None
@@ -1989,18 +2008,26 @@ class DistributedW4A8Magi2:
                             [heads, heads.new_zeros(s_rows, moe_mod.padded_heads - moe_mod.num_heads, d_head)],
                             dim=1,
                         )
-                    heads = parallel.seq_to_head(heads)
-                    del x_sp
+                    # Non-pipelined MoE A2A operates on modality-order tensors
+                    # ([0,v_len)=video, [v_len,s_rows)=audio/text), so mixed-precision
+                    # spans must use the MoE video span, never the sequence-order attn span.
+                    prev_ord = self._parallel_a2a_order
+                    self._parallel_a2a_order = "moe"
+                    try:
+                        heads = parallel.seq_to_head(heads)
+                        del x_sp
 
-                    x_norm.record_stream(aux_s)
-                    with torch.cuda.stream(aux_s):
-                        aux_out = torch.empty_like(x_norm)
-                        _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
-                        aux_out.record_stream(main_s)
+                        x_norm.record_stream(aux_s)
+                        with torch.cuda.stream(aux_s):
+                            aux_out = torch.empty_like(x_norm)
+                            _run_shared_mod_ffn(x_norm, sizes, aux_out, accumulate=False)
+                            aux_out.record_stream(main_s)
 
-                    out_e = moe_mod._experts(heads, *moe_mod._route(heads))
-                    del heads
-                    out_e = parallel.head_to_seq(out_e)
+                        out_e = moe_mod._experts(heads, *moe_mod._route(heads))
+                        del heads
+                        out_e = parallel.head_to_seq(out_e)
+                    finally:
+                        self._parallel_a2a_order = prev_ord
                     main_s.wait_stream(aux_s)
                     routed = mlp_mod.merge_linear(out_e[:, : moe_mod.num_heads].reshape(s_rows, -1))
                     del out_e
@@ -2275,10 +2302,7 @@ class DistributedW4A8Magi2:
                   for bi, (lo, hi, c_slice, n_tok, b_tok_off) in enumerate(active_batches):
                     sub_toks = sorted_toks[b_tok_off : b_tok_off + n_tok]
                     sub_wts = sorted_wts[b_tok_off : b_tok_off + n_tok]
-                    use_w4_fused = bool(
-                        self._use_moe_w4_fused
-                        and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
-                    )
+                    use_w4_fused = self._use_moe_w4_fused
                     if use_w4_fused:
                         # v0.6 Track F3: fused on-the-fly W4A8->INT8 MoE (0 unpack_w4a8_to_i8 calls!)
                         e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
@@ -4318,6 +4342,10 @@ class DistributedW4A8Magi2:
         self._prev_r_cpu = r_new
 
     def release(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+            if self._ev_offload_free is not None:
+                self._ev_offload_free.synchronize()
         if self._copy_stream is not None:
             self._copy_stream.synchronize()
         if self._unpack_stream is not None:
@@ -4377,6 +4405,8 @@ class DistributedW4A8Magi2:
         self._w4a8_last_main_mk = None
         self._offload_slot_gpu = None
         self._offload_slot_layer = None
+        self._offload_free_pending = False
+        self._parallel_a2a_order = "exact"
         self._ev_offload_free = None
         self._ev_offload_ready = None
         self._a2a_span_key = None
@@ -4641,7 +4671,7 @@ class DistributedW4A8Magi2:
                         else:
                             send = x.reshape(s, 4, h_loc, *tail).transpose(0, 1).contiguous()
                         recv = torch.empty_like(send)
-                        if not holder._a2a_sync(recv, send):
+                        if not holder._a2a_sync(recv, send, order=holder._parallel_a2a_order):
                             dist.all_to_all_single(recv, send)
                         return recv.reshape(4 * s, h_loc, *tail)
 
@@ -4656,7 +4686,9 @@ class DistributedW4A8Magi2:
                         ):
                             send = x.view(4, s, int(x.shape[1]), int(x.shape[2]))
                             recv = torch.empty_like(send)
-                            if not holder._a2a_sync(recv, send, is_h2s=True):
+                            if not holder._a2a_sync(
+                                recv, send, is_h2s=True, order=holder._parallel_a2a_order
+                            ):
                                 dist.all_to_all_single(recv, send)
                             out = torch.empty(
                                 (s, 4 * int(x.shape[1]), int(x.shape[2])),
@@ -4667,7 +4699,9 @@ class DistributedW4A8Magi2:
                             return out
                         send = x.reshape(4, s, *tail).contiguous()
                         recv = torch.empty_like(send)
-                        if not holder._a2a_sync(recv, send, is_h2s=True):
+                        if not holder._a2a_sync(
+                            recv, send, is_h2s=True, order=holder._parallel_a2a_order
+                        ):
                             dist.all_to_all_single(recv, send)
                         return recv.transpose(0, 1).reshape(s, 4 * x.shape[1], *x.shape[2:])
 

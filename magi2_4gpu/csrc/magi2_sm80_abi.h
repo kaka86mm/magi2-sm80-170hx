@@ -50,8 +50,9 @@ void magi2_i8_to_bf16_grp128(const void* In_i8, const void* Scales_f16, void* Ou
 // guaranteed-video contiguous byte span [off[r], off[r] + len[r]) to FP8 E4M3 grp128,
 // keeping prefix [0, off[r]) and suffix [off[r]+len[r], q_bytes) 100% exact BF16
 // (preserving 44.1 kHz audio phase and text precision).
-// off0..off3 and len0..len3 MUST be identical across all 4 ranks (in bytes; each len multiple
-// of 256, each off multiple of 8, off + len <= q_bytes).
+// q_bytes, off0..off3, send_ptr, and recv_ptr MUST be 16-byte aligned; each len0..len3 MUST be
+// a multiple of 256 bytes; off0..off3 and len0..len3 MUST be identical across all 4 ranks
+// (in bytes; off + len <= q_bytes).
 // is_h2s == 0 (S2H): rank r sends using (off[r], len[r]) and receives from rem_k using (off[rem_k], len[rem_k]).
 // is_h2s == 1 (H2S): rank r sends to rem_k using (off[rem_k], len[rem_k]) and receives using (off[r], len[r]).
 // All 4 ranks iterate over global_max_wire so k_a2a_barrier4 never deadlocks.

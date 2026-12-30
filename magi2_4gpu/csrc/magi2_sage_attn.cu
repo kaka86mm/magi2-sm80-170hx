@@ -1314,7 +1314,13 @@ __global__ void __launch_bounds__(32) k_sm80_sage_v4_unpack_block_mask(
     }
     out_cnt += __popc(m);
   }
-  if (lane == 0) ActiveKCount[qb_lin] = out_cnt;
+  if (lane == 0) {
+    if (out_cnt == 0 && n_kblk > 0) {
+      out_idx[0] = n_kblk - 1;
+      out_cnt = 1;
+    }
+    ActiveKCount[qb_lin] = out_cnt;
+  }
 }
 
 // ---- Sparse 3-CTA BM=64, BN=64 Sage-2 core helpers: <=128 regs, 0 spill ----
@@ -2423,13 +2429,16 @@ void magi2_sage_attn_from_packed_qkv_d128_v2(const void* Recv_qkv, const void* S
     std::abort();
   }
   if (valid <= 0 || q_cnt <= 0) return;
-  if (out_h_lo < 0 || out_h_lo + q_cnt > out_h_tot ||
+  if (Recv_qkv == nullptr || Sinks_f32 == nullptr || Out_shd == nullptr ||
+      Workspace == nullptr || out_h_lo < 0 || out_h_lo + q_cnt > out_h_tot ||
       (reinterpret_cast<uintptr_t>(Workspace) & 15u) != 0) {
     fprintf(stderr,
             "[magi2_sage_attn_from_packed_qkv] invalid config: q_cnt=%d kv_cnt=%d reuse=%d "
-            "out_h_lo=%d out_h_tot=%d ws_aligned=%d\n",
+            "out_h_lo=%d out_h_tot=%d ws_aligned=%d Recv_qkv=%p Sinks_f32=%p Out_shd=%p "
+            "Workspace=%p\n",
             q_cnt, kv_cnt, kv_shared_reuse, out_h_lo, out_h_tot,
-            static_cast<int>((reinterpret_cast<uintptr_t>(Workspace) & 15u) == 0));
+            static_cast<int>((reinterpret_cast<uintptr_t>(Workspace) & 15u) == 0),
+            Recv_qkv, Sinks_f32, Out_shd, Workspace);
     std::abort();
   }
   int hkv_eff = 0;

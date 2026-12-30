@@ -2870,7 +2870,7 @@ def main():
         x_i8_ws=x_i8_ws_42, x_sc_ws=x_sc_ws_42,
     )
     y_reuse_42 = sm80_ext.w4a8_linear_i8_bf16_cpp(
-        x_r42, q_r42, sr_r42, sc_r42, cb_42, rot_size=256, reuse_x_i8=True, beta=0.0,
+        None, q_r42, sr_r42, sc_r42, cb_42, rot_size=256, reuse_x_i8=True, beta=0.0,
         x_i8_ws=x_i8_ws_42, x_sc_ws=x_sc_ws_42,
     )
     assert torch.equal(y_q_42, y_reuse_42), "[42a] reuse_x_i8=True not bit-exact vs reuse_x_i8=False"
@@ -3079,22 +3079,10 @@ def main():
     assert ms_m0_43b > 0 and ms_m1_43b > 0 and ms_m2_43b > 0
 
     # 44. v0.6 Track F1 mixed-precision video-span alignment & ABI smoke test
-    import inspect as _inspect_44
+    import types as _types_44
     from magi2_4gpu import w4a8_ep4 as _ep4_44
 
-    span_fn_44 = getattr(_ep4_44, "_compute_video_span_from_inv_perm", None)
-    if not callable(span_fn_44):
-        for _cand_name_44 in (
-            "_video_span_from_inv_perm",
-            "_compute_video_span",
-            "compute_video_span_from_inv_perm",
-        ):
-            _cand_44 = getattr(_ep4_44, _cand_name_44, None)
-            if callable(_cand_44):
-                span_fn_44 = _cand_44
-                break
-
-    def _span_expected_44(inv_perm_44, v_len_44, row_bytes_44):
+    def _raw_video_row_span_44(inv_perm_44, v_len_44):
         n_44 = int(inv_perm_44.numel())
         is_v_44 = (inv_perm_44 < v_len_44)
         best_s_44 = best_e_44 = 0
@@ -3109,74 +3097,15 @@ def main():
                 i_44 = j_44
             else:
                 i_44 += 1
+        return best_s_44, best_e_44
+
+    def _span_expected_44(inv_perm_44, v_len_44, row_bytes_44):
+        best_s_44, best_e_44 = _raw_video_row_span_44(inv_perm_44, v_len_44)
         off_raw_44 = best_s_44 * row_bytes_44
         end_raw_44 = best_e_44 * row_bytes_44
         off_al_44 = ((off_raw_44 + 15) // 16) * 16
-        end_al_44 = (end_raw_44 // 256) * 256
-        len_al_44 = max(0, end_al_44 - off_al_44)
+        len_al_44 = ((end_raw_44 - off_al_44) & ~255) if end_raw_44 > off_al_44 else 0
         return off_al_44, len_al_44
-
-    def _call_span_44(fn_44, inv_perm_44, sizes_44, row_bytes_44):
-        v_len_44 = int(sizes_44[0])
-        total_bytes_44 = int(inv_perm_44.numel()) * int(row_bytes_44)
-        attempts_44 = []
-        try:
-            params_44 = list(_inspect_44.signature(fn_44).parameters.values())
-            kw_44 = {}
-            ok_44 = True
-            for p_44 in params_44:
-                n_44 = p_44.name.lower()
-                if "inv" in n_44 or "perm" in n_44:
-                    kw_44[p_44.name] = inv_perm_44
-                elif "size" in n_44 or "modal" in n_44:
-                    kw_44[p_44.name] = sizes_44
-                elif "row" in n_44 and ("byte" in n_44 or "size" in n_44 or "stride" in n_44):
-                    kw_44[p_44.name] = int(row_bytes_44)
-                elif "video" in n_44 and ("len" in n_44 or "cnt" in n_44 or "num" in n_44 or "rows" in n_44):
-                    kw_44[p_44.name] = v_len_44
-                elif "q_byte" in n_44 or "total_byte" in n_44 or "quarter" in n_44:
-                    kw_44[p_44.name] = total_bytes_44
-                elif p_44.default is not _inspect_44.Parameter.empty:
-                    continue
-                else:
-                    ok_44 = False
-                    break
-            if ok_44 and kw_44:
-                attempts_44.append(("kwargs", lambda kw=kw_44: fn_44(**kw)))
-        except Exception:
-            pass
-        for tag_call_44, args_call_44 in [
-            ("pos(inv,sizes,row_bytes)", (inv_perm_44, sizes_44, row_bytes_44)),
-            ("pos(inv,v_len,row_bytes)", (inv_perm_44, v_len_44, row_bytes_44)),
-            ("pos(inv,sizes,row_bytes,16,256)", (inv_perm_44, sizes_44, row_bytes_44, 16, 256)),
-            ("pos(inv,v_len,row_bytes,16,256)", (inv_perm_44, v_len_44, row_bytes_44, 16, 256)),
-            ("pos(inv,sizes)", (inv_perm_44, sizes_44)),
-            ("pos(inv,v_len)", (inv_perm_44, v_len_44)),
-        ]:
-            attempts_44.append((tag_call_44, lambda a=args_call_44: fn_44(*a)))
-        last_exc_44 = None
-        for tag_call_44, call_44 in attempts_44:
-            try:
-                res_44 = call_44()
-            except Exception as exc_44:
-                last_exc_44 = exc_44
-                continue
-            if isinstance(res_44, dict):
-                off_k_44 = res_44.get("off", res_44.get("off_bytes", res_44.get("offset", res_44.get("start"))))
-                len_k_44 = res_44.get("len", res_44.get("len_bytes", res_44.get("length")))
-                if off_k_44 is not None and len_k_44 is not None:
-                    return int(off_k_44), int(len_k_44), tag_call_44
-            if isinstance(res_44, (tuple, list)) and len(res_44) >= 2:
-                try:
-                    return int(res_44[0]), int(res_44[1]), tag_call_44
-                except Exception:
-                    pass
-            if hasattr(res_44, "shape") and len(res_44.shape) == 1 and int(res_44.numel()) >= 2:
-                return int(res_44[0].item()), int(res_44[1].item()), tag_call_44
-        raise RuntimeError(
-            f"[44a] could not call video span helper {getattr(fn_44, '__name__', fn_44)}: "
-            f"{type(last_exc_44).__name__}: {last_exc_44}"
-        )
 
     row_bytes_44 = 6 * 128 * 2  # 1536 bytes per packed-QKV row quarter
     cases_44 = [
@@ -3192,6 +3121,15 @@ def main():
             ]),
             [128, 128, 128],
             row_bytes_44,
+        ),
+        (
+            "odd_start_row_bytes128",
+            torch.cat([
+                torch.tensor([255], dtype=torch.int64, device=dev),
+                torch.arange(255, dtype=torch.int64, device=dev),
+            ]),
+            [255, 1, 0],
+            128,
         ),
     ]
 
@@ -3215,93 +3153,161 @@ def main():
             f"[44a] {tag_v44} span=({off_v44},{len_v44}) != expected=({exp_off_v44},{exp_len_v44})"
         )
 
-    if callable(span_fn_44):
-        for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
-            off_44, len_44, used_tag_44 = _call_span_44(span_fn_44, inv_case_44, sizes_case_44, rb_case_44)
-            _validate_span_44(tag_44, inv_case_44, sizes_case_44, rb_case_44, off_44, len_44)
-        print(
-            f"[44a] F1 video-span helper {getattr(span_fn_44, '__name__', span_fn_44)}: "
-            f"4/4 cases safe & aligned (off%16==0, len%256==0)",
-            flush=True,
+    def _validate_aligned_44(tag_a44, off_a44, len_a44, total_a44):
+        assert off_a44 % 16 == 0, f"[44a] {tag_a44} off={off_a44} not %16"
+        assert len_a44 % 256 == 0, f"[44a] {tag_a44} len={len_a44} not %256"
+        assert 0 <= off_a44 and off_a44 + len_a44 <= total_a44, (
+            f"[44a] {tag_a44} span [{off_a44},{off_a44 + len_a44}) out of [0,{total_a44})"
         )
-    elif callable(getattr(_ep4_44.DistributedW4A8Magi2, "_refresh_a2a_video_spans", None)) and callable(
-        getattr(_ep4_44.DistributedW4A8Magi2, "_a2a_mixed_params", None)
-    ):
-        import types as _types_44
-        old_env_44 = {
-            k_44: os.environ.get(k_44)
-            for k_44 in ("MAGI2_SM80_CPP", "MAGI2_SM80_A2A", "MAGI2_A2A_FP8_MIXED")
-        }
-        try:
-            os.environ["MAGI2_SM80_CPP"] = "1"
-            os.environ["MAGI2_SM80_A2A"] = "1"
-            os.environ["MAGI2_A2A_FP8_MIXED"] = "h2s"
-            for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
-                rows_44 = int(inv_case_44.numel())
-                v_len_44 = int(sizes_case_44[0])
-                obj_44 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
-                obj_44._use_dual_island_a2a = True
-                obj_44._a2a_span_key = None
-                obj_44._step_idx = 0
-                obj_44._a2a_cur_rows = 0
-                obj_44._a2a_moe_v_span = None
-                obj_44._a2a_attn_v_span = None
-                obj_44.device = torch.device("cpu")
-                ctx_44 = _types_44.SimpleNamespace(sizes=sizes_case_44, inv_perm=inv_case_44, valid=rows_44 * 4)
-                obj_44._refresh_a2a_video_spans(ctx_44, rows_44)
-                assert obj_44._a2a_span_key == (0, rows_44, rows_44 * 4), (
-                    f"[44a] {tag_44} unexpected span key {obj_44._a2a_span_key}"
-                )
-                assert obj_44._a2a_moe_v_span == ([0], [v_len_44]), (
-                    f"[44a] {tag_44} moe span {obj_44._a2a_moe_v_span} != ([0],[{v_len_44}])"
-                )
-                exp_off_44, exp_len_44 = _span_expected_44(inv_case_44, v_len_44, rb_case_44)
-                exp_lo_44 = exp_off_44 // rb_case_44
-                exp_hi_44 = (exp_off_44 + exp_len_44) // rb_case_44
-                assert obj_44._a2a_attn_v_span == ([exp_lo_44], [exp_hi_44]), (
-                    f"[44a] {tag_44} attn row span {obj_44._a2a_attn_v_span} != ([{exp_lo_44}],[{exp_hi_44}])"
-                )
-                # Exercise 4-rank aligned byte-span computation via _a2a_mixed_params.
-                obj_44._a2a_cur_rows = rows_44
-                obj_44._a2a_moe_v_span = ([0, 0, 0, 0], [v_len_44] * 4)
-                obj_44._a2a_attn_v_span = ([exp_lo_44] * 4, [exp_hi_44] * 4)
-                fake_recv_44 = _types_44.SimpleNamespace(
-                    dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
-                )
-                fake_send_44 = _types_44.SimpleNamespace(
-                    dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
-                )
-                mixed_44 = obj_44._a2a_mixed_params(fake_recv_44, fake_send_44, True, "attn")
-                assert mixed_44 is not None, f"[44a] {tag_44} _a2a_mixed_params returned None"
-                offs_44, lens_44 = mixed_44
-                assert len(offs_44) == 4 and len(lens_44) == 4, (
-                    f"[44a] {tag_44} mixed spans len != 4"
-                )
-                for rk_44 in range(4):
-                    _validate_span_44(
-                        tag_44, inv_case_44, sizes_case_44, rb_case_44,
-                        int(offs_44[rk_44]), int(lens_44[rk_44]),
-                    )
-            print(
-                "[44a] F1 video-span alignment: 4/4 cases via _refresh_a2a_video_spans + "
-                "_a2a_mixed_params safe & aligned (off%16==0, len%256==0)",
-                flush=True,
+
+    old_env_44 = {
+        k_44: os.environ.get(k_44)
+        for k_44 in ("MAGI2_SM80_CPP", "MAGI2_SM80_A2A", "MAGI2_A2A_FP8_MIXED")
+    }
+    try:
+        os.environ["MAGI2_SM80_CPP"] = "1"
+        os.environ["MAGI2_SM80_A2A"] = "1"
+        os.environ["MAGI2_A2A_FP8_MIXED"] = "h2s"
+        for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
+            rows_44 = int(inv_case_44.numel())
+            v_len_44 = int(sizes_case_44[0])
+            obj_44 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
+            obj_44._use_dual_island_a2a = True
+            obj_44._a2a_span_key = None
+            obj_44._step_idx = 0
+            obj_44._a2a_cur_rows = 0
+            obj_44._a2a_moe_v_span = None
+            obj_44._a2a_attn_v_span = None
+            obj_44.device = torch.device("cpu")
+            ctx_44 = _types_44.SimpleNamespace(sizes=sizes_case_44, inv_perm=inv_case_44, valid=rows_44 * 4)
+            obj_44._refresh_a2a_video_spans(ctx_44, rows_44)
+            assert obj_44._a2a_span_key == (0, rows_44, rows_44 * 4), (
+                f"[44a] {tag_44} unexpected span key {obj_44._a2a_span_key}"
             )
-        finally:
-            for k_44, old_v_44 in old_env_44.items():
-                if old_v_44 is None:
-                    os.environ.pop(k_44, None)
+            assert obj_44._a2a_moe_v_span == ([0], [v_len_44]), (
+                f"[44a] {tag_44} moe span {obj_44._a2a_moe_v_span} != ([0],[{v_len_44}])"
+            )
+            raw_lo_44, raw_hi_44 = _raw_video_row_span_44(inv_case_44, v_len_44)
+            assert obj_44._a2a_attn_v_span == ([raw_lo_44], [raw_hi_44]), (
+                f"[44a] {tag_44} attn row span {obj_44._a2a_attn_v_span} != ([{raw_lo_44}],[{raw_hi_44}])"
+            )
+            # Exercise 4-rank aligned byte-span computation via _a2a_mixed_params.
+            obj_44._a2a_cur_rows = rows_44
+            obj_44._a2a_moe_v_span = ([0, 0, 0, 0], [v_len_44] * 4)
+            obj_44._a2a_attn_v_span = ([raw_lo_44] * 4, [raw_hi_44] * 4)
+            fake_recv_44 = _types_44.SimpleNamespace(
+                dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
+            )
+            fake_send_44 = _types_44.SimpleNamespace(
+                dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
+            )
+            mixed_44 = obj_44._a2a_mixed_params(fake_recv_44, fake_send_44, True, "attn")
+            assert mixed_44 is not None, f"[44a] {tag_44} _a2a_mixed_params returned None"
+            offs_44, lens_44 = mixed_44
+            assert len(offs_44) == 4 and len(lens_44) == 4, (
+                f"[44a] {tag_44} mixed spans len != 4"
+            )
+            for rk_44 in range(4):
+                _validate_span_44(
+                    tag_44, inv_case_44, sizes_case_44, rb_case_44,
+                    int(offs_44[rk_44]), int(lens_44[rk_44]),
+                )
+            if tag_44 == "odd_start_row_bytes128":
+                assert offs_44[0] % 256 != 0, (
+                    f"[44a] expected off%256!=0 for row_bytes=128, got {offs_44[0]}"
+                )
+            # order="moe" uses the modality-order video span; order="exact" always falls back to BF16.
+            mixed_moe_44 = obj_44._a2a_mixed_params(fake_recv_44, fake_send_44, True, "moe")
+            assert mixed_moe_44 is not None, f"[44a] {tag_44} order='moe' returned None"
+            for rk_44 in range(4):
+                _validate_aligned_44(
+                    f"{tag_44}_moe_r{rk_44}", int(mixed_moe_44[0][rk_44]),
+                    int(mixed_moe_44[1][rk_44]), rows_44 * rb_case_44,
+                )
+            assert obj_44._a2a_mixed_params(fake_recv_44, fake_send_44, True, "exact") is None, (
+                f"[44a] {tag_44} order='exact' must return None"
+            )
+
+        # (a) Asymmetric per-rank video spans across 4 ranks (distinct attn/moe boundaries).
+        asym_rows_44 = 256
+        asym_rb_44 = row_bytes_44
+        asym_cases_44 = [
+            (torch.arange(256, dtype=torch.int64, device=dev), [128, 128, 0]),
+            (
+                torch.cat([
+                    torch.arange(128, 256, dtype=torch.int64, device=dev),
+                    torch.arange(0, 128, dtype=torch.int64, device=dev),
+                ]),
+                [128, 0, 128],
+            ),
+            (
+                torch.cat([
+                    torch.arange(64, 128, dtype=torch.int64, device=dev),
+                    torch.arange(0, 64, dtype=torch.int64, device=dev),
+                    torch.arange(128, 256, dtype=torch.int64, device=dev),
+                ]),
+                [64, 64, 128],
+            ),
+            (
+                torch.cat([
+                    torch.arange(128, 144, dtype=torch.int64, device=dev),
+                    torch.arange(0, 128, dtype=torch.int64, device=dev),
+                    torch.arange(144, 256, dtype=torch.int64, device=dev),
+                ]),
+                [128, 64, 64],
+            ),
+        ]
+        asym_attn_lo_44, asym_attn_hi_44, asym_moe_hi_44 = [], [], []
+        for inv_a44, sizes_a44 in asym_cases_44:
+            v_len_a44 = int(sizes_a44[0])
+            raw_lo_a44, raw_hi_a44 = _raw_video_row_span_44(inv_a44, v_len_a44)
+            asym_attn_lo_44.append(raw_lo_a44)
+            asym_attn_hi_44.append(raw_hi_a44)
+            asym_moe_hi_44.append(v_len_a44)
+        assert len(set(zip(asym_attn_lo_44, asym_attn_hi_44))) == 4, (
+            f"[44a] asymmetric 4-rank spans not distinct: {asym_attn_lo_44}, {asym_attn_hi_44}"
+        )
+        obj_a44 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
+        obj_a44.device = torch.device("cpu")
+        obj_a44._a2a_cur_rows = asym_rows_44
+        obj_a44._a2a_moe_v_span = ([0] * 4, asym_moe_hi_44)
+        obj_a44._a2a_attn_v_span = (asym_attn_lo_44, asym_attn_hi_44)
+        fake_recv_a44 = _types_44.SimpleNamespace(
+            dtype=torch.bfloat16, nbytes=4 * asym_rows_44 * asym_rb_44
+        )
+        fake_send_a44 = _types_44.SimpleNamespace(
+            dtype=torch.bfloat16, nbytes=4 * asym_rows_44 * asym_rb_44
+        )
+        for ord_a44 in ("attn", "moe"):
+            mixed_a44 = obj_a44._a2a_mixed_params(fake_recv_a44, fake_send_a44, True, ord_a44)
+            assert mixed_a44 is not None, f"[44a] asymmetric order={ord_a44} returned None"
+            offs_a44, lens_a44 = mixed_a44
+            assert len(offs_a44) == 4 and len(lens_a44) == 4
+            for rk_a44 in range(4):
+                inv_r44, sizes_r44 = asym_cases_44[rk_a44]
+                if ord_a44 == "attn":
+                    _validate_span_44(
+                        f"asym_attn_r{rk_a44}", inv_r44, sizes_r44, asym_rb_44,
+                        int(offs_a44[rk_a44]), int(lens_a44[rk_a44]),
+                    )
                 else:
-                    os.environ[k_44] = old_v_44
-    else:
-        for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
-            exp_off_44, exp_len_44 = _span_expected_44(inv_case_44, int(sizes_case_44[0]), rb_case_44)
-            _validate_span_44(tag_44, inv_case_44, sizes_case_44, rb_case_44, exp_off_44, exp_len_44)
+                    _validate_aligned_44(
+                        f"asym_moe_r{rk_a44}", int(offs_a44[rk_a44]),
+                        int(lens_a44[rk_a44]), asym_rows_44 * asym_rb_44,
+                    )
+        assert obj_a44._a2a_mixed_params(fake_recv_a44, fake_send_a44, True, "exact") is None
         print(
-            "[44a] WARNING: _compute_video_span_from_inv_perm not found in w4a8_ep4.py; "
-            "validated local video-span invariants only",
+            f"[44a] F1 video-span alignment: {len(cases_44)}/{len(cases_44)} cases + asymmetric 4-rank spans "
+            "via _refresh_a2a_video_spans + _a2a_mixed_params safe & aligned "
+            "(off%16==0, len%256==0; order='moe'/'exact' verified)",
             flush=True,
         )
+    finally:
+        for k_44, old_v_44 in old_env_44.items():
+            if old_v_44 is None:
+                os.environ.pop(k_44, None)
+            else:
+                os.environ[k_44] = old_v_44
 
     lib_44 = sm80_ext.get_lib()
     assert lib_44 is not None, "[44b] libmagi2_sm80.so not loaded"
@@ -3346,6 +3352,88 @@ def main():
     print(
         "[45] F2 single-slot offload table + monotonicity: 540p->36, 720p 66K->34 (35 VRAM layers); "
         "legacy single_slot_offload=False exact v0.5 table unchanged",
+        flush=True,
+    )
+
+    # [45] Track F2 pure-CPU fake-pack lifecycle: P1-4 CPU path + _offload_slot_layer lifecycle.
+    obj_f2 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
+    obj_f2.device = torch.device("cpu")
+    obj_f2._single_slot_offload = True
+    obj_f2._offload_slot_gpu = None
+    obj_f2._offload_slot_layer = None
+    obj_f2._offload_free_pending = False
+    obj_f2._ev_offload_free = None
+    obj_f2._ev_offload_ready = None
+    obj_f2._copy_stream = None
+    obj_f2._unpack_stream = None
+    obj_f2._aux_stream = None
+    obj_f2._prefetched_layer = None
+    obj_f2._prefetched_gpu = None
+    obj_f2._moe_is_resident = {0: True, 34: False, 35: False}
+    obj_f2._moe_packs = {
+        li: {
+            **{
+                k: torch.full((4, 8), li + 1, dtype=torch.int8)
+                for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc")
+            },
+            "gu_cb": torch.ones((16,), dtype=torch.float32),
+            "dn_cb": torch.ones((16,), dtype=torch.float32),
+        }
+        for li in (0, 34, 35)
+    }
+    obj_f2._init_offload_slot_gpu()
+    assert obj_f2._offload_slot_gpu is not None and obj_f2._offload_slot_layer is None
+    pack_34, off_34 = obj_f2._acquire_moe_gpu_pack(34)
+    assert off_34 is True and pack_34 is obj_f2._offload_slot_gpu
+    assert obj_f2._offload_slot_layer == 34
+    assert torch.equal(pack_34["gu_q"], obj_f2._moe_packs[34]["gu_q"])
+    obj_f2._release_moe_gpu_pack(34, True)
+    assert obj_f2._offload_slot_layer == 35, (
+        f"[45] release(34) must prefetch 35 into single slot, got {obj_f2._offload_slot_layer}"
+    )
+    pack_35, off_35 = obj_f2._acquire_moe_gpu_pack(35)
+    assert off_35 is True and pack_35 is obj_f2._offload_slot_gpu
+    assert torch.equal(pack_35["dn_q"], obj_f2._moe_packs[35]["dn_q"])
+    obj_f2._step_idx = 7
+    obj_f2._consec_skips = 1
+    obj_f2._total_skips = 1
+    obj_f2._skip_moe_this_step = True
+    obj_f2._cur_h2_cpu = None
+    obj_f2._prev_h2_cpu = None
+    obj_f2._prev_r_cpu = None
+    obj_f2._parallel_a2a_order = "moe"
+    obj_f2._a2a_span_key = (7, 256, 1024)
+    obj_f2._a2a_moe_v_span = ([0], [128])
+    obj_f2._a2a_attn_v_span = ([0], [128])
+    obj_f2._a2a_cur_rows = 256
+    obj_f2._w4a8_last_main_mk = (256, 6144)
+    obj_f2._sage_mask_cache = {}
+    obj_f2._sage_mask_saved_step = {}
+    obj_f2._sage_mask_key = None
+    obj_f2._sage_mask_cache[(0, 0)] = torch.zeros((4,), dtype=torch.uint8)
+    obj_f2._sage_mask_saved_step[(0, 0)] = 7
+    obj_f2._sage_mask_key = (1024, 0.92, 16, 0, 4)
+    obj_f2._pin_h2_slots = [None, None]
+    obj_f2._pin_r_buf = None
+    obj_f2._pin_h2_idx = 0
+    obj_f2._vram_cache_decision = None
+    obj_f2._use_i8_vram_cache = False
+    obj_f2._i8_vram_hist_cap = 3
+    obj_f2._h2_i8_buf = None
+    obj_f2._h2_sc_buf = None
+    obj_f2._r_hist_i8 = []
+    obj_f2._pin_r_hist_i8 = [None, None]
+    obj_f2._pin_r_hist_idx = 0
+    obj_f2._num_den_buf = None
+    obj_f2.reset_cache()
+    assert obj_f2._offload_slot_layer is None and obj_f2._offload_free_pending is False
+    assert obj_f2._offload_slot_gpu is not None, "[45] reset_cache must keep single slot allocated"
+    assert obj_f2._step_idx == 0 and obj_f2._parallel_a2a_order == "exact"
+    assert not obj_f2._sage_mask_cache and not obj_f2._sage_mask_saved_step
+    pack_34b, off_34b = obj_f2._acquire_moe_gpu_pack(34)
+    assert off_34b is True and torch.equal(pack_34b["gu_q"], obj_f2._moe_packs[34]["gu_q"])
+    print(
+        "[45] F2 CPU fake-pack offload slot lifecycle: init/acquire/release/reset/re-acquire OK",
         flush=True,
     )
 

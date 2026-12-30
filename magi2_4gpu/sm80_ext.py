@@ -3137,7 +3137,7 @@ def dual_island_all_to_all_fp8_mixed(
     *,
     is_h2s: bool = False,
 ) -> bool:
-    """v0.6 Track F1 modality-aware mixed-precision cross-island FP8/INT8/BF16 Dual-Island A2A."""
+    """v0.6 Track F1 modality-aware mixed-precision cross-island FP8/BF16 Dual-Island A2A."""
     _validate_a2a_tensors(send, recv)
     assert len(rank_off_bytes) == 4 and len(rank_len_bytes) == 4, (
         "dual_island_all_to_all_fp8_mixed requires 4-rank off/len byte spans"
@@ -3531,7 +3531,7 @@ def w4a8_linear_i8_bf16_cpp(
     )
     n = int(w_q.shape[0])
     k = int(w_q.shape[1]) * 2
-    assert k % 16 == 0, f"w4a8_linear_i8_bf16_cpp requires K%16==0, got K={k}"
+    assert k >= 128 and k % 64 == 0, f"w4a8_linear_i8_bf16_cpp requires K>=128 and K%64==0, got K={k}"
     assert rot_size in (0, 256), f"w4a8_linear_i8_bf16_cpp unsupported rot_size={rot_size}"
     if rot_size == 256:
         assert k % 256 == 0, f"w4a8_linear_i8_bf16_cpp rot_size=256 requires K%256==0, got K={k}"
@@ -3553,6 +3553,10 @@ def w4a8_linear_i8_bf16_cpp(
         assert x_i8_ws is not None and x_sc_ws is not None, (
             "w4a8_linear_i8_bf16_cpp reuse_x_i8=True requires x_i8_ws and x_sc_ws"
         )
+        if x_i8_ws.ndim == 2:
+            assert int(x_i8_ws.shape[1]) == k, (
+                f"reuse_x_i8=True 2D x_i8_ws col mismatch: {x_i8_ws.shape[1]} != {k}"
+            )
         m = int(x_i8_ws.shape[0]) if x_i8_ws.ndim == 2 else int(x_sc_ws.numel())
         _require_buf(x_i8_ws, m * k, torch.int8, "x_i8_ws", device=dev)
         _require_buf(x_sc_ws, m, torch.float32, "x_sc_ws", device=dev)
@@ -3645,12 +3649,37 @@ def sage_attn_from_packed_qkv_d128_v2_cpp(
     sparse_top_p: float = 1.0,
     sparse_local_radius: int = 16,
     sparse_protected_tail: int = 0,
-) -> None:
+) -> Tensor:
     """v0.6 Track F5b packed-QKV SageAttention-2 v4 with optional cross-step sparse mask save/reuse."""
     lib = get_lib()
     assert lib is not None
     assert mask_mode in (0, 1, 2), (
         f"sage_attn_from_packed_qkv_d128_v2_cpp mask_mode must be 0, 1 or 2; got {mask_mode}"
+    )
+    assert recv_qkv.is_cuda and out_shd.is_cuda and sinks_f32.is_cuda and workspace.is_cuda, (
+        "sage_attn_from_packed_qkv_d128_v2_cpp requires CUDA recv_qkv, out_shd, sinks_f32 and workspace"
+    )
+    assert (
+        out_shd.device == recv_qkv.device
+        and sinks_f32.device == recv_qkv.device
+        and workspace.device == recv_qkv.device
+    ), "sage_attn_from_packed_qkv_d128_v2_cpp all tensors must share recv_qkv.device"
+    assert recv_qkv.ndim == 3 and out_shd.ndim == 3, (
+        "sage_attn_from_packed_qkv_d128_v2_cpp requires 3D recv_qkv and out_shd"
+    )
+    assert out_shd.dtype == torch.bfloat16, (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp requires bfloat16 out_shd, got {out_shd.dtype}"
+    )
+    assert workspace.is_contiguous(), (
+        "sage_attn_from_packed_qkv_d128_v2_cpp requires contiguous workspace"
+    )
+    assert (
+        (kv_cnt == 0 and kv_shared_reuse)
+        or (not kv_shared_reuse and kv_cnt > 0 and q_cnt % kv_cnt == 0)
+    ), (
+        "sage_attn_from_packed_qkv_d128_v2_cpp requires kv_cnt==0 with kv_shared_reuse, "
+        f"else kv_cnt>0 and q_cnt%kv_cnt==0; got kv_cnt={kv_cnt}, q_cnt={q_cnt}, "
+        f"kv_shared_reuse={kv_shared_reuse}"
     )
     assert recv_qkv.is_contiguous() and out_shd.is_contiguous(), (
         "sage_attn_from_packed_qkv_d128_v2_cpp requires contiguous recv_qkv and out_shd"
@@ -3667,8 +3696,15 @@ def sage_attn_from_packed_qkv_d128_v2_cpp(
         f"sage_attn_from_packed_qkv_d128_v2_cpp sinks numel {sinks_f32.numel()} < q_cnt {q_cnt}"
     )
     out_h_tot = int(out_shd.shape[1])
+    need_ws_bytes = sage_attn_v4_ws_bytes(
+        int(valid), int(q_cnt), 1 if kv_shared_reuse else int(kv_cnt), 0.0 < sparse_top_p < 1.0
+    )
+    assert int(workspace.nbytes) >= need_ws_bytes, (
+        "sage_attn_from_packed_qkv_d128_v2_cpp workspace.nbytes "
+        f"{int(workspace.nbytes)} < required {need_ws_bytes}"
+    )
     if valid <= 0 or q_cnt <= 0:
-        return
+        return out_shd
     assert out_h_lo >= 0 and out_h_lo + q_cnt <= out_h_tot, (
         f"sage_attn_from_packed_qkv_d128_v2_cpp out_h slice [{out_h_lo},{out_h_lo + q_cnt}) "
         f"exceeds out_h_tot={out_h_tot}"
@@ -3713,4 +3749,4 @@ def sage_attn_from_packed_qkv_d128_v2_cpp(
         int(sparse_protected_tail),
         _stream_ptr(recv_qkv.device),
     )
-    return None
+    return out_shd

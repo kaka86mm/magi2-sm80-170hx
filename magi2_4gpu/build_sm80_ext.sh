@@ -59,7 +59,7 @@ fi
 TMP_OUT="$OUT.tmp.$$"
 echo "[build_sm80_ext] Linking ${#OBJS[@]} objects -> $TMP_OUT"
 if ! nvcc -O3 -std=c++20 -arch=sm_80 -shared -Xcompiler -fPIC "${OBJS[@]}" -o "$TMP_OUT" -lcublas -lrt; then
-  rm -f "$TMP_OUT"
+  rm -f "$TMP_OUT" "$OUT"
   echo "[build_sm80_ext] ERROR: Link failed!" >&2
   exit 1
 fi

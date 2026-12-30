@@ -4478,7 +4478,8 @@ __global__ void __launch_bounds__(256, 2) k_sm80_w4a8_linear_i8_bf16(
   // Epilogue reuses full 48 KiB SMEM as sOut [128, 136] bf16 (34,816 B <= 49,152 B).
   __syncthreads();
   uint16_t* sOut = reinterpret_cast<uint16_t*>(smem);
-  const bool aligned_n = ((N & 7) == 0) && (n0 + 128 <= N);
+  const bool aligned_n = ((reinterpret_cast<uintptr_t>(Out_bf16) & 15u) == 0) &&
+                         ((N & 7) == 0) && (n0 + 128 <= N);
   if constexpr (kAccum) {
     if (aligned_n) {
       const int c8 = tid & 15;
@@ -5279,11 +5280,10 @@ void magi2_moe_gate_up_swiglu_fwht_w4_sim64(const void* Head_x_i8, const void* H
                                             void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
                                             int M, int D_in, int D_exp, void* stream) {
   if (M <= 0 || num_tiles <= 0) return;
-  if (D_in < 128 || (D_in & 63) != 0 || D_exp < 64 || (D_exp & 63) != 0 ||
-      (D_exp & 255) != 0) {
+  if (D_in < 128 || (D_in & 63) != 0 || D_exp < 256 || (D_exp & 255) != 0) {
     fprintf(stderr,
             "[magi2_moe_int8] bad gate_up_w4 dims: D_in=%d (>=128, 64-aligned), "
-            "D_exp=%d (>=64, 64-aligned, 256-aligned)\n",
+            "D_exp=%d (>=256, 256-aligned)\n",
             D_in, D_exp);
     std::abort();
   }
@@ -5292,13 +5292,35 @@ void magi2_moe_gate_up_swiglu_fwht_w4_sim64(const void* Head_x_i8, const void* H
     fprintf(stderr, "[magi2_moe_int8] gate_up_w4 NULL pointer argument\n");
     std::abort();
   }
+  if (static_cast<const void*>(Tmp_h_bf16) == static_cast<const void*>(Out_h_i8)) {
+    fprintf(stderr, "[magi2_moe_int8] gate_up_w4 alias hazard: Tmp_h_bf16 == Out_h_i8 (%p)\n",
+            static_cast<const void*>(Tmp_h_bf16));
+    std::abort();
+  }
+  if ((reinterpret_cast<uintptr_t>(Head_x_i8) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_gu_q) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Tmp_h_bf16) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_h_i8) & 7u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_gu_sr) & 1u) != 0) {
+    fprintf(stderr,
+            "[magi2_moe_int8] gate_up_w4 misaligned ptr: Head_x_i8=%p (16B) W_gu_q=%p (16B) "
+            "Tmp_h_bf16=%p (16B) Out_h_i8=%p (8B) W_gu_sr=%p (2B)\n",
+            Head_x_i8, W_gu_q, Tmp_h_bf16, Out_h_i8, W_gu_sr);
+    std::abort();
+  }
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
-  ensure_moe_i8_lut_on_dev(dev);
   const bool track = (dev >= 0 && dev < 32);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   const int num_nblk = D_exp >> 6;
-  const dim3 grid(num_tiles * num_nblk);
+  const int64_t grid_x = static_cast<int64_t>(num_tiles) * num_nblk;
+  if (grid_x <= 0 || grid_x > INT32_MAX) {
+    fprintf(stderr,
+            "[magi2_moe_int8] gate_up_w4 grid overflow: num_tiles=%d num_nblk=%d grid_x=%lld\n",
+            num_tiles, num_nblk, static_cast<long long>(grid_x));
+    std::abort();
+  }
+  const dim3 grid(static_cast<unsigned>(grid_x));
   if (Tok_idx_i32_opt != nullptr) {
     static std::atomic<uint32_t> attr_mask_gu_w4_i{0u};
     if (!track || !(attr_mask_gu_w4_i.load(std::memory_order_acquire) & (1u << dev))) {
@@ -5330,7 +5352,6 @@ void magi2_moe_gate_up_swiglu_fwht_w4_sim64(const void* Head_x_i8, const void* H
         static_cast<uint16_t*>(Tmp_h_bf16), D_in, D_exp);
     CK_LAUNCH();
   }
-  CK_LAUNCH();
   launch_fwht256_to_i8_pertok(
       static_cast<const uint16_t*>(Tmp_h_bf16), static_cast<int8_t*>(Out_h_i8),
       static_cast<float*>(Out_h_scales), M, D_exp, D_exp, st);
@@ -5368,13 +5389,31 @@ void magi2_moe_down_scatter_w4_64x256_pertok(const void* H_i8, const void* H_sca
     fprintf(stderr, "[magi2_moe_int8] down_w4 NULL pointer argument\n");
     std::abort();
   }
+  const bool scatter_f32 = (Tok_idx_i32_opt != nullptr);
+  if ((reinterpret_cast<uintptr_t>(H_i8) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_dn_q) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_dn_sr) & 1u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_ptr) & (scatter_f32 ? 3u : 15u)) != 0) {
+    fprintf(stderr,
+            "[magi2_moe_int8] down_w4 misaligned ptr: H_i8=%p (16B) W_dn_q=%p (16B) "
+            "W_dn_sr=%p (2B) Out_ptr=%p (%s)\n",
+            H_i8, W_dn_q, W_dn_sr, Out_ptr,
+            scatter_f32 ? "4B f32 scatter" : "16B bf16 uint4");
+    std::abort();
+  }
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
-  ensure_moe_i8_lut_on_dev(dev);
   const bool track = (dev >= 0 && dev < 32);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   const int num_nblk = D_out >> 8;
-  const dim3 grid((num_tiles << 1) * num_nblk);
+  const int64_t grid_x = static_cast<int64_t>(num_tiles) * 2 * num_nblk;
+  if (grid_x <= 0 || grid_x > INT32_MAX) {
+    fprintf(stderr,
+            "[magi2_moe_int8] down_w4 grid overflow: num_tiles=%d num_nblk=%d grid_x=%lld\n",
+            num_tiles, num_nblk, static_cast<long long>(grid_x));
+    std::abort();
+  }
+  const dim3 grid(static_cast<unsigned>(grid_x));
   if (Tok_idx_i32_opt != nullptr && Wts_f32_opt != nullptr) {
     static std::atomic<uint32_t> attr_mask_dn_w4_s{0u};
     if (!track || !(attr_mask_dn_w4_s.load(std::memory_order_acquire) & (1u << dev))) {
@@ -5406,7 +5445,6 @@ void magi2_moe_down_scatter_w4_64x256_pertok(const void* H_i8, const void* H_sca
         Out_ptr, dst_row_stride, D_out, D_exp);
     CK_LAUNCH();
   }
-  CK_LAUNCH();
 }
 
 void magi2_w4a8_linear_i8_bf16(const void* X_bf16, const void* W_q, const void* W_sr,
@@ -5423,9 +5461,24 @@ void magi2_w4a8_linear_i8_bf16(const void* X_bf16, const void* W_q, const void* 
     fprintf(stderr, "[magi2_moe_int8] w4a8_linear NULL weight/workspace/out pointer\n");
     std::abort();
   }
+  if (!std::isfinite(beta)) {
+    fprintf(stderr, "[magi2_moe_int8] w4a8_linear non-finite beta=%g\n",
+            static_cast<double>(beta));
+    std::abort();
+  }
+  if ((reinterpret_cast<uintptr_t>(X_i8_ws) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(W_q) & 15u) != 0 ||
+      (reuse_x_i8 == 0 && (reinterpret_cast<uintptr_t>(X_bf16) & 15u) != 0) ||
+      (reinterpret_cast<uintptr_t>(W_sr) & 1u) != 0 ||
+      (reinterpret_cast<uintptr_t>(Out_bf16) & 1u) != 0) {
+    fprintf(stderr,
+            "[magi2_moe_int8] w4a8_linear misaligned ptr: X_i8_ws=%p (16B) W_q=%p (16B) "
+            "X_bf16=%p (16B) W_sr=%p (2B) Out_bf16=%p (2B)\n",
+            X_i8_ws, W_q, X_bf16, W_sr, Out_bf16);
+    std::abort();
+  }
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
-  ensure_moe_i8_lut_on_dev(dev);
   const bool track = (dev >= 0 && dev < 32);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   if (reuse_x_i8 == 0) {
@@ -5456,9 +5509,17 @@ void magi2_w4a8_linear_i8_bf16(const void* X_bf16, const void* W_q, const void* 
       std::abort();
     }
   }
-  const int num_m = (M + 127) >> 7;
-  const int num_n = (N + 127) >> 7;
-  const dim3 grid(num_m * num_n);
+  const int64_t num_m = (static_cast<int64_t>(M) + 127) >> 7;
+  const int64_t num_n = (static_cast<int64_t>(N) + 127) >> 7;
+  const int64_t grid_x = num_m * num_n;
+  if (grid_x <= 0 || grid_x > INT32_MAX) {
+    fprintf(stderr,
+            "[magi2_moe_int8] w4a8_linear grid overflow: num_m=%lld num_n=%lld grid_x=%lld\n",
+            static_cast<long long>(num_m), static_cast<long long>(num_n),
+            static_cast<long long>(grid_x));
+    std::abort();
+  }
+  const dim3 grid(static_cast<unsigned>(grid_x));
   if (beta == 0.0f) {
     static std::atomic<uint32_t> attr_mask_w4lin_n{0u};
     if (!track || !(attr_mask_w4lin_n.load(std::memory_order_acquire) & (1u << dev))) {
@@ -5486,7 +5547,6 @@ void magi2_w4a8_linear_i8_bf16(const void* X_bf16, const void* W_q, const void* 
         static_cast<uint16_t*>(Out_bf16), M, N, K, beta);
     CK_LAUNCH();
   }
-  CK_LAUNCH();
 }
 
 }  // extern "C"

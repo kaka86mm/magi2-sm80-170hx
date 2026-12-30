@@ -1267,9 +1267,15 @@ def main() -> int:
         _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "1")))
         and (moe_v31_eff or moe_v32_eff)
     )
+    moe_w4_fused_eff = (
+        _v03_flag("sm80_moe_w4_fused_enabled", _on(os.environ.get("MAGI2_MOE_W4_FUSED", "0")))
+        and moe_int8_eff
+        and not (moe_v2_eff or moe_v3_eff or moe_v32_eff)
+    )
     moe_async_unpack_eff = (
         _v03_flag("sm80_moe_async_unpack_enabled", _on(os.environ.get("MAGI2_MOE_ASYNC_UNPACK", "1")))
         and (moe_v31_eff or moe_v32_eff)
+        and not moe_w4_fused_eff
     )
     sage_step_sched_eff = (
         _v03_flag(
@@ -1283,11 +1289,9 @@ def main() -> int:
     a2a_fp8_mixed_eff = _v03_val(
         "sm80_a2a_fp8_mixed_mode", os.environ.get("MAGI2_A2A_FP8_MIXED", "off").strip().lower() or "off"
     )
-    moe_w4_fused_eff = _v03_flag(
-        "sm80_moe_w4_fused_enabled", _on(os.environ.get("MAGI2_MOE_W4_FUSED", "0"))
-    )
-    w4a8_cpp_eff = _v03_flag(
-        "sm80_w4a8_cpp_enabled", _on(os.environ.get("MAGI2_W4A8_CPP", "0"))
+    w4a8_cpp_eff = (
+        _v03_flag("sm80_w4a8_cpp_enabled", _on(os.environ.get("MAGI2_W4A8_CPP", "0")))
+        and args.linear_mode == "hybrid"
     )
     sage_mask_reuse_eff = (
         _v03_flag("sm80_sage_mask_reuse_enabled", _on(os.environ.get("MAGI2_SAGE_MASK_REUSE", "0")))

@@ -259,15 +259,21 @@ def main() -> int:
     a2a_i8 = _v03_val("sm80_a2a_i8_mode", "off")
     split_out = _v02_flag("sm80_split_out_enabled")
     moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and (moe_v31 or moe_v32)
-    moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and (moe_v31 or moe_v32)
     sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled") and sage_sparse
     single_slot_offload = _v02_flag("sm80_single_slot_offload_enabled", True)
     a2a_fp8_mixed = _v03_val(
         "sm80_a2a_fp8_mixed_mode", os.environ.get("MAGI2_A2A_FP8_MIXED", "off").strip().lower() or "off"
     )
-    moe_w4_fused = _v02_flag("sm80_moe_w4_fused_enabled", False)
+    moe_w4_fused = (
+        _v02_flag("sm80_moe_w4_fused_enabled", False)
+        and moe_int8
+        and not (moe_v2 or moe_v3 or moe_v32)
+    )
+    moe_async_unpack = (
+        _v02_flag("sm80_moe_async_unpack_enabled") and (moe_v31 or moe_v32) and not moe_w4_fused
+    )
     w4a8_cpp = _v02_flag("sm80_w4a8_cpp_enabled", False)
-    sage_mask_reuse = _v02_flag("sm80_sage_mask_reuse_enabled", False)
+    sage_mask_reuse = _v02_flag("sm80_sage_mask_reuse_enabled", False) and sage_sparse
 
     if is_main:
         print(
@@ -283,7 +289,8 @@ def main() -> int:
             f"v0.5: a2a_i8={a2a_i8} split_out={split_out} moe_v32={moe_v32} "
             f"sim64={moe_gu_sim64} async_unpack={moe_async_unpack} step_sched={sage_step_sched} | "
             f"v0.6: a2a_fp8_mixed={a2a_fp8_mixed} single_slot={single_slot_offload} "
-            f"moe_w4={moe_w4_fused} w4a8_cpp={w4a8_cpp} mask_reuse={sage_mask_reuse} ===", 
+            f"moe_w4={moe_w4_fused} w4a8_cpp={w4a8_cpp} mask_reuse={sage_mask_reuse} "
+            f"res_layers={args.resident_moe_layers} ===",
             flush=True,
         )
 

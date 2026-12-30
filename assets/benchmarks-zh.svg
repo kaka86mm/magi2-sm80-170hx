@@ -1,155 +1,161 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680">
-  <rect width="1200" height="680" rx="12" fill="#0f172a"/>
-  <rect x="1" y="1" width="1198" height="678" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 736" width="1200" height="736">
+  <rect width="1200" height="736" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="734" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="18.5" font-weight="700">MAGI-2 W4A8 在 4× NVIDIA CMP 170HX 80GB 上的五代演进实测（270 W 功耗墙）</text>
-  <text x="32" y="60" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="10.5">同机同启动 ABBA 实测 · 灰 = 基线 · 深灰 = v0.1 · 青 = v0.2 · 靛 = v0.3 · 绿/天蓝 = v0.4 · 亮色 = v0.5.0 Tier-1 / Tier-2</text>
+  <text x="32" y="36" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="18.5" font-weight="700">4× CMP 170HX 上的六代演进（v0.1 → v0.6.0）</text>
+  <text x="32" y="58" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="10.5">同机同启动 ABBA 实测 · 灰 = 基线 · 深灰 = v0.1 · 青 = v0.2 · 靛 = v0.3 · 绿/天蓝 = v0.4 · 亮色 = v0.5.0 / v0.6.0 Tier-1 / Tier-2</text>
 
   <!-- 左栏：540p T2V 16 步去噪 -->
-  <g transform="translate(32,80)">
-    <rect width="556" height="462" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="14.5" font-weight="700">540p T2V 16 步去噪（秒，越低越快）</text>
+  <g transform="translate(32,76)">
+    <rect width="556" height="506" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="14.5" font-weight="700">540p T2V 16 步去噪耗时（秒，越低越快）</text>
 
-    <g transform="translate(20,44)">
+    <g transform="translate(20,42)">
       <!-- 基线 -->
-      <text x="0" y="11" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">基线（Triton+NCCL）</text>
-      <text x="516" y="11" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">141.7 s (1.00×)</text>
-      <rect x="0" y="17" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
+      <text x="0" y="10" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">基线（Triton + NCCL）</text>
+      <text x="516" y="10" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">141.7 s (1.00×)</text>
+      <rect x="0" y="16" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
 
       <!-- v0.1.0 -->
-      <text x="0" y="45" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.1.0（双岛 + C++）</text>
-      <text x="516" y="45" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">97.6 s (1.45×)</text>
-      <rect x="0" y="51" width="206.6" height="6" rx="2" fill="#475569" opacity="0.90"/>
+      <text x="0" y="40" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.1.0（EP=4 + 双岛 DMA）</text>
+      <text x="516" y="40" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">97.6 s (1.45×)</text>
+      <rect x="0" y="46" width="206.6" height="6" rx="2" fill="#475569" opacity="0.90"/>
 
       <!-- v0.2.0 -->
-      <text x="0" y="79" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.2.0（INT8 MoE + Sage H8）</text>
-      <text x="516" y="79" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">79.7 s (1.78×)</text>
-      <rect x="0" y="85" width="168.7" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
+      <text x="0" y="70" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.2.0（4D Sage H8 + INT8 MoE）</text>
+      <text x="516" y="70" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">79.7 s (1.78×)</text>
+      <rect x="0" y="76" width="168.7" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
 
-      <!-- v0.3.0 双档 -->
-      <text x="0" y="113" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.3.0（Sage v4 + 4 块 T1 / T2）</text>
-      <text x="516" y="113" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">73.6 s / 69.4 s</text>
-      <rect x="0" y="119" width="155.8" height="6" rx="2" fill="#6366f1" opacity="0.60"/>
-      <rect x="0" y="128" width="146.9" height="6" rx="2" fill="#818cf8" opacity="0.95"/>
+      <!-- v0.3.0 / v0.4.0 Tier-1 -->
+      <text x="0" y="100" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.3.0 / v0.4.0 Tier-1</text>
+      <text x="516" y="100" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">73.6 s → 72.6 s (1.95×)</text>
+      <rect x="0" y="106" width="155.8" height="6" rx="2" fill="#6366f1" opacity="0.60"/>
+      <rect x="0" y="114" width="153.7" height="6" rx="2" fill="#818cf8" opacity="0.95"/>
 
-      <!-- v0.4.0 双档 -->
-      <text x="0" y="159" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.4.0（MoE v3.1 + BN=128 T1 / T2）</text>
-      <text x="516" y="159" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">72.6 s / 66.3 s</text>
-      <rect x="0" y="165" width="153.7" height="6" rx="2" fill="#10b981" opacity="0.55"/>
-      <rect x="0" y="174" width="140.4" height="6" rx="2" fill="#34d399" opacity="0.95"/>
+      <!-- v0.5.0 Tier-1 / Tier-2 -->
+      <text x="0" y="134" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.5.0 Tier-1 / Tier-2</text>
+      <text x="516" y="134" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">69.8 s / 62.4 s (2.03× / 2.27×)</text>
+      <rect x="0" y="140" width="147.8" height="6" rx="2" fill="#10b981" opacity="0.55"/>
+      <rect x="0" y="148" width="132.1" height="6" rx="2" fill="#34d399" opacity="0.95"/>
 
-      <!-- v0.5.0 Tier-1 -->
-      <rect x="-6" y="190" width="528" height="76" rx="6" fill="#0f172a" opacity="0.65"/>
-      <text x="0" y="205" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-1 默认（sim64_bf16 + Split-Out）</text>
-      <text x="516" y="205" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">69.8 s (2.03×, SSIM 0.934)</text>
-      <rect x="0" y="211" width="147.8" height="7" rx="2" fill="#10b981"/>
+      <!-- v0.6.0 Tier-1 默认 -->
+      <rect x="-6" y="158" width="528" height="32" rx="6" fill="#0f172a" opacity="0.65"/>
+      <text x="0" y="168" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.6.0 Tier-1 默认（Ping-Pong 开启）</text>
+      <text x="516" y="168" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">68.9 s (2.06×, SSIM 0.9619)</text>
+      <rect x="0" y="174" width="145.9" height="7" rx="2" fill="#10b981"/>
 
-      <!-- v0.5.0 Tier-2 -->
-      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.2" font-weight="600">v0.5.0 Tier-2（--sage-sparse, top_p=0.92 Off/Taylor）</text>
-      <text x="516" y="243" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">62.4 s (2.27×) / 53.0 s (2.67×)</text>
-      <rect x="0" y="249" width="132.1" height="6" rx="2" fill="#f59e0b" opacity="0.75"/>
-      <rect x="0" y="258" width="112.2" height="7" rx="2" fill="#fbbf24"/>
+      <!-- v0.6.0 Tier-2 -->
+      <text x="0" y="198" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.6.0 Tier-2（F1 h2s + F5b）</text>
+      <text x="516" y="198" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">61.9 s (2.29×, SSIM 0.8898 · Aud 0.9986)</text>
+      <rect x="0" y="204" width="131.0" height="7" rx="2" fill="#f59e0b"/>
+
+      <!-- v0.6.0 Tier-2 + Taylor -->
+      <text x="0" y="228" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="700">v0.6.0 Tier-2 + Taylor（F1 all + F5b）</text>
+      <text x="516" y="228" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">52.1 s (2.72×, wall 86.4 s · Aud 0.9370)</text>
+      <rect x="0" y="234" width="110.3" height="8" rx="2" fill="#fbbf24"/>
 
       <!-- 保真度与门禁框 -->
-      <g transform="translate(0,280)">
-        <rect x="0" y="0" width="516" height="132" rx="6" fill="#0f172a" stroke="#334155"/>
-        <text x="12" y="21" fill="#34d399" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-1 默认（1-Pass sim64_bf16 + Split-Out A2A）：</text>
-        <text x="12" y="37" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 69.8 s (2.03×) · SSIM 0.934 · 720p 179.6 s (1.87×) · SSIM 0.962</text>
-        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2（--sage-sparse, top_p=0.92，Off / Taylor + StepSched）：</text>
-        <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">540p 62.4 s (2.27×) / 53.0 s (2.67×) · 720p 116.9 s (2.87×) / 114.3 s (2.93×)</text>
-        <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">门禁：94/94 SM80 核（0B 溢出）· 73 C ABI · 39/39 Tier-1 · 40L cos 0.9989</text>
-        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">保真对比 Flash H8 (seed=42)；柱状图为纯 16 步去噪耗时（Stage 4 另计）</text>
+      <g transform="translate(0,252)">
+        <rect x="0" y="0" width="516" height="196" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="20" fill="#34d399" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-1 默认（Ping-Pong 开启 + F2 34+1）：</text>
+        <text x="12" y="36" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">540p 68.9 s (2.06×) · SSIM 0.9619 · 720p 181.2 s (1.85×) · SSIM 0.9675 · Aud 0.9947</text>
+        <text x="12" y="52" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 74.90 GiB · 0 次重试（对比 v0.5 76.61 GiB、46 次重试，-1.71 GiB）</text>
+        <text x="12" y="74" fill="#7dd3fc" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-2（F1 模态感知混合 A2A + F5b 掩码复用）：</text>
+        <text x="12" y="90" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">540p 61.9 s (2.29×) · SSIM 0.8898 · Aud 0.9986 · 720p 118.3 s (2.83×, d=2)</text>
+        <text x="12" y="106" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 75.67 GiB 零重试 · SSIM 0.9336 · Aud 0.9900</text>
+        <text x="12" y="128" fill="#fbbf24" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-2 + Taylor（F1 all + F5b）：</text>
+        <text x="12" y="144" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">540p 52.1 s (2.72×) · wall 86.4 s · Aud 0.9370 · 3.60 s/st（9H ABBA）</text>
+        <text x="12" y="160" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p Turbo（--sage-dense-steps 1）：114.8 s (2.92×) · wall 155.0 s · Aud 0.9841</text>
+        <text x="12" y="180" fill="#c4b5fd" font-family="ui-monospace,PingFang SC,monospace" font-size="9" font-weight="700">门禁：105/105 SM80 核（0B 溢出）· 80 C ABI · 45/45 Tier-1</text>
+        <text x="12" y="192" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.2">保真对比 Flash H8 (seed=42)；柱状图为纯 16 步去噪耗时（Stage 4 另计）</text>
       </g>
     </g>
   </g>
 
   <!-- 右栏：720p I2V 16 步去噪 -->
-  <g transform="translate(612,80)">
-    <rect width="556" height="462" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="14.5" font-weight="700">720p I2V 16 步去噪（秒，越低越快）</text>
+  <g transform="translate(612,76)">
+    <rect width="556" height="506" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="28" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="14.5" font-weight="700">720p I2V 16 步去噪耗时（1280×720，63.3K tok，越低越快）</text>
 
-    <g transform="translate(20,44)">
+    <g transform="translate(20,42)">
       <!-- 基线 -->
-      <text x="0" y="11" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">基线（Triton+NCCL）</text>
-      <text x="516" y="11" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">335.0 s (1.00×)</text>
-      <rect x="0" y="17" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
+      <text x="0" y="10" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">基线（Triton + NCCL）</text>
+      <text x="516" y="10" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">335.0 s (1.00×)</text>
+      <rect x="0" y="16" width="300" height="6" rx="2" fill="#64748b" opacity="0.55"/>
 
-      <!-- v0.1.0 -->
-      <text x="0" y="45" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.1.0（双岛 + C++）</text>
-      <text x="516" y="45" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">216.1 s (1.55×)</text>
-      <rect x="0" y="51" width="193.5" height="6" rx="2" fill="#475569" opacity="0.90"/>
+      <!-- v0.1.0 → v0.2.0 -->
+      <text x="0" y="44" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.1.0 → v0.2.0（EP=4 · Sage H8）</text>
+      <text x="516" y="44" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">216.1 s → 184.2 s (1.82×)</text>
+      <rect x="0" y="50" width="193.5" height="6" rx="2" fill="#475569" opacity="0.90"/>
+      <rect x="0" y="59" width="165.0" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
 
-      <!-- v0.2.0 -->
-      <text x="0" y="79" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.2.0（INT8 MoE + Sage H8）</text>
-      <text x="516" y="79" text-anchor="end" fill="#2dd4bf" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">184.2 s (1.82×)</text>
-      <rect x="0" y="85" width="165.0" height="6" rx="2" fill="#0d9488" opacity="0.85"/>
+      <!-- v0.5.0 Tier-1 Fast -->
+      <text x="0" y="86" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.5.0 Tier-1 Fast（76.61 GiB，46 次重试）</text>
+      <text x="516" y="86" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">179.6 s (1.87×)</text>
+      <rect x="0" y="92" width="160.8" height="7" rx="2" fill="#10b981" opacity="0.75"/>
 
-      <!-- v0.3.0 双档 -->
-      <text x="0" y="113" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.3.0（T1 / T2+Taylor）</text>
-      <text x="516" y="113" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">183.9 s / 126.4 s</text>
-      <rect x="0" y="119" width="164.7" height="6" rx="2" fill="#6366f1" opacity="0.60"/>
-      <rect x="0" y="128" width="113.2" height="6" rx="2" fill="#818cf8" opacity="0.95"/>
+      <!-- v0.6.0 Tier-1 Fast -->
+      <rect x="-6" y="116" width="528" height="32" rx="6" fill="#0f172a" opacity="0.65"/>
+      <text x="0" y="128" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="600">v0.6.0 Tier-1 Fast（F2 34+1）</text>
+      <text x="516" y="128" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">181.2 s (1.85×, SSIM 0.9675 · Aud 0.9947)</text>
+      <rect x="0" y="134" width="162.3" height="7" rx="2" fill="#10b981"/>
 
-      <!-- v0.4.0 双档 -->
-      <text x="0" y="159" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.4.0（T1 / T2+Taylor）</text>
-      <text x="516" y="159" text-anchor="end" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">181.0 s / 120.8 s</text>
-      <rect x="0" y="165" width="162.1" height="6" rx="2" fill="#0284c7" opacity="0.60"/>
-      <rect x="0" y="174" width="108.2" height="6" rx="2" fill="#38bdf8" opacity="0.95"/>
+      <!-- v0.6.0 Tier-2 + Taylor -->
+      <text x="0" y="170" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="700">v0.6.0 Tier-2 + Taylor（d=2）</text>
+      <text x="516" y="170" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">118.3 s (2.83×, 75.67 GiB 0-retry)</text>
+      <rect x="0" y="176" width="105.9" height="7" rx="2" fill="#f59e0b"/>
 
-      <!-- v0.5.0 Tier-1 -->
-      <rect x="-6" y="190" width="528" height="76" rx="6" fill="#0f172a" opacity="0.65"/>
-      <text x="0" y="205" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-1（Fast）</text>
-      <text x="516" y="205" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">179.6 s (1.87×, SSIM 0.962)</text>
-      <rect x="0" y="211" width="160.8" height="7" rx="2" fill="#10b981"/>
-
-      <!-- v0.5.0 Tier-2 -->
-      <text x="0" y="243" fill="#e2e8f0" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11" font-weight="600">v0.5.0 Tier-2（Taylor / +StepSched）</text>
-      <text x="516" y="243" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">116.9 s (2.87×) / 114.3 s (2.93×)</text>
-      <rect x="0" y="249" width="104.7" height="6" rx="2" fill="#f59e0b" opacity="0.75"/>
-      <rect x="0" y="258" width="102.4" height="7" rx="2" fill="#fbbf24"/>
+      <!-- v0.6.0 Tier-2 Turbo -->
+      <text x="0" y="212" fill="#f8fafc" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.5" font-weight="700">v0.6.0 Tier-2 Turbo（d=1）</text>
+      <text x="516" y="212" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">114.8 s (2.92×, wall 155.0 s · Aud 0.9841)</text>
+      <rect x="0" y="218" width="102.8" height="8" rx="2" fill="#fbbf24"/>
 
       <!-- 保真度与门禁框 -->
-      <g transform="translate(0,280)">
-        <rect x="0" y="0" width="516" height="132" rx="6" fill="#0f172a" stroke="#334155"/>
-        <text x="12" y="21" fill="#34d399" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-1（Fast）— 全显存 Ulysses SP=4 + MoE EP=4：</text>
-        <text x="12" y="37" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">720p 179.6 s (1.87×) · SSIM 0.962 · 540p 69.8 s (2.03×) · SSIM 0.934</text>
-        <text x="12" y="59" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="10" font-weight="700">v0.5.0 Tier-2（Taylor / +StepSched，4 块 Sage-2 v4.1）：</text>
-        <text x="12" y="75" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">720p 116.9 s (2.87×, SSIM 0.932) / 114.3 s (2.93×) · 540p 62.4 s / 53.0 s</text>
-        <text x="12" y="97" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">Stage 4：/dev/shm M2ST BF16 4 卡分条 VAE ∥ AudioVAE + ffmpeg（5.6–8.4 s）</text>
-        <text x="12" y="115" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8">MoE GU + Step 2 ABBA：4.11 s / 3.66 s · moe_gu -132 ms · 合计 -213 ms</text>
+      <g transform="translate(0,248)">
+        <rect x="0" y="0" width="516" height="200" rx="6" fill="#0f172a" stroke="#334155"/>
+        <text x="12" y="20" fill="#34d399" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-1 Fast（F2 34+1，Ping-Pong 开启）：</text>
+        <text x="12" y="36" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 181.2 s (1.85×) · 74.90 GiB · 0 次重试 · SSIM 0.9675 · Aud 0.9947</text>
+        <text x="12" y="52" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">对比 v0.5.0 Tier-1 Fast 179.6 s (1.87×) · 76.61 GiB · 46 次重试（-1.71 GiB）</text>
+        <text x="12" y="74" fill="#7dd3fc" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-2 + Taylor（F2+F1+F5b，d=2）：</text>
+        <text x="12" y="90" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 118.3 s (2.83×) · 75.67 GiB 零重试 · SSIM 0.9336 · Aud 0.9900</text>
+        <text x="12" y="106" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 四缓冲 GPU TaylorSeer HIT 0.81 s ×4 · 对比 v0.5 0.90 s CPU 溢出</text>
+        <text x="12" y="128" fill="#fbbf24" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5" font-weight="700">v0.6.0 Tier-2 Turbo（--sage-dense-steps 1，d=1）：</text>
+        <text x="12" y="144" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">720p 114.8 s (2.92×) · wall 155.0 s · Aud 0.9841</text>
+        <text x="12" y="166" fill="#c4b5fd" font-family="ui-monospace,PingFang SC,monospace" font-size="9" font-weight="700">Stage 4：/dev/shm M2ST BF16 4 卡分条 VAE ∥ AudioVAE + ffmpeg</text>
+        <text x="12" y="182" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">Stage 4 解码：5.7–6.2 s（540p）/ 8.1–8.8 s（720p /dev/shm M2ST）</text>
+        <text x="12" y="194" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.2">保真对比 Flash H8 (seed=42)；柱状图为纯 16 步去噪耗时（Stage 4 另计）</text>
       </g>
     </g>
   </g>
 
-  <!-- 底部：同启动 540p Step 2 ABBA 与 Stage 4 解码 -->
-  <g transform="translate(32,558)">
-    <rect width="1136" height="106" rx="10" fill="#1e293b" stroke="#334155"/>
-    <text x="20" y="22" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="12.5" font-weight="700">同机同启动 540p Step 2 ABBA 与 Stage 4 解码（40 层，4× CMP 170HX）</text>
+  <!-- 底部：同机同启动 540p ABBA 记录与 Stage 4 解码 -->
+  <g transform="translate(32,594)">
+    <rect width="1136" height="122" rx="10" fill="#1e293b" stroke="#334155"/>
+    <text x="20" y="22" fill="#f1f5f9" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="12.5" font-weight="700">同机同启动 540p ABBA 记录（9A–9H）与 Stage 4 解码（40 层，4× CMP 170HX）</text>
 
     <!-- ABBA 行 -->
-    <text x="20" y="40" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5">8A v0.4 基线</text>
-    <rect x="150" y="32" width="220" height="8" rx="2" fill="#64748b" opacity="0.60"/>
-    <text x="630" y="40" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,328 ms (1.00×)</text>
+    <text x="20" y="44" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5">9A v0.5 T1 基线</text>
+    <rect x="150" y="36" width="200.0" height="8" rx="2" fill="#10b981" opacity="0.80"/>
+    <text x="630" y="44" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,145.7 ms (1.000×)</text>
 
-    <text x="20" y="58" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">8D +Split-Out</text>
-    <rect x="150" y="50" width="217.0" height="8" rx="2" fill="#818cf8" opacity="0.85"/>
-    <text x="630" y="58" text-anchor="end" fill="#a5b4fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,270 ms (-59 ms)</text>
+    <text x="20" y="66" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5">9E v0.5 T2 基线</text>
+    <rect x="150" y="58" width="177.9" height="8" rx="2" fill="#38bdf8" opacity="0.85"/>
+    <text x="630" y="66" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">3,687.0 ms (1.124×)</text>
 
-    <text x="20" y="76" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">v0.5 Tier-1</text>
-    <rect x="150" y="68" width="209.2" height="8" rx="2" fill="#10b981" opacity="0.80"/>
-    <text x="630" y="76" text-anchor="end" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">4,115 ms (-213 ms)</text>
+    <text x="20" y="88" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="9.5">9H v0.6 T2 记录</text>
+    <rect x="150" y="80" width="173.6" height="8" rx="2" fill="#fbbf24"/>
+    <text x="630" y="88" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">3,598.0 ms (1.152×)</text>
 
-    <text x="20" y="94" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5">v0.5 Tier-2</text>
-    <rect x="150" y="86" width="186.0" height="8" rx="2" fill="#fbbf24"/>
-    <text x="630" y="94" text-anchor="end" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">3,659 ms (-669 ms)</text>
+    <text x="20" y="110" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.6">3.60 s/st · 9H 540p Tier-2（F1 all + F5b + Ping-Pong）</text>
 
     <!-- 分隔线 -->
-    <line x1="652" y1="18" x2="652" y2="90" stroke="#334155" stroke-width="1"/>
+    <line x1="652" y1="18" x2="652" y2="108" stroke="#334155" stroke-width="1"/>
 
     <!-- Stage 4 解码 -->
-    <text x="672" y="22" fill="#fbbf24" font-family="ui-monospace,PingFang SC,monospace" font-size="10.5" font-weight="700">Stage 4 VAE + AudioVAE + MP4（4 卡分条）</text>
-    <text x="672" y="50" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">540p：8.5 → 5.6 s (-34%) · 720p：32 → 11.0 → 8.0 s (4.0×)</text>
-    <text x="672" y="72" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.8">720p 自动 4 卡 /dev/shm M2ST；540p BF16 VAE ∥ AudioVAE</text>
-    <text x="672" y="90" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.8">+ 流式 ffmpeg veryfast (5.6–8.4 s)</text>
+    <text x="672" y="22" fill="#fbbf24" font-family="ui-monospace,PingFang SC,monospace" font-size="10.5" font-weight="700">Stage 4 解码与门禁</text>
+    <text x="672" y="44" fill="#cbd5e1" font-family="ui-monospace,PingFang SC,monospace" font-size="9.2" font-weight="700">Stage 4：5.7–6.2 s（540p）/ 8.1–8.8 s（720p /dev/shm M2ST）</text>
+    <text x="672" y="66" fill="#c4b5fd" font-family="ui-monospace,PingFang SC,monospace" font-size="9.2" font-weight="700">105/105 0-Spill · 80 C ABI · 45/45 Tier-1</text>
+    <text x="672" y="88" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.8">F1 混合 A2A · F5b 掩码复用 · F2 单槽卸载 · Ping-Pong 解包</text>
+    <text x="672" y="108" fill="#94a3b8" font-family="ui-monospace,PingFang SC,monospace" font-size="8.8">同机同启动 540p ABBA（9H）：3,598.0 ms/step（对比 v0.5 T1 4,145.7 ms，1.152×）</text>
   </g>
 </svg>
