@@ -521,14 +521,24 @@ def _encode_all_conditions_rank0(
     return conds
 
 
-def _auto_resident_layers(max_valid: int, *, moe_int8: bool = False, cache_mode: str = "Off") -> int:
+def _auto_resident_layers(
+    max_valid: int,
+    *,
+    moe_int8: bool = False,
+    moe_v3: bool = False,
+    moe_v31: bool = False,
+    cache_mode: str = "Off",
+) -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
     # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
-    # v0.2 adds _a2a_pool + _sage_ws + BF16/INT8 MoE scratch + VRAM First-Block Cache;
-    # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens.
+    # Single monotonic budget across all MoE variants (v0.2/v3/v3.1) and cache modes:
+    # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens;
+    # with cache ON (or BF16 MoE) the 36-layer ceiling is 68K tokens.
     if moe_int8 and cache_mode == "Off":
         if max_valid <= 78_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom)
+        if max_valid <= 90_000:
+            return 32
     else:
         if max_valid <= 68_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom: 480p/540p 5-10s, 720p 12.5fps 5s)
@@ -765,8 +775,9 @@ def main() -> int:
 
     ap.add_argument("--resident-moe-layers", default="auto", help="auto or integer 0..36 (36 = all 40 layers in VRAM)")
     ap.add_argument(
-        "--experts-per-batch", type=int, default=0,
-        help="0=auto (32, hardware-proven optimum on 4x 170HX); explicit overrides: 16/32/64/128",
+        "--experts-per-batch", type=int, default=int(os.environ.get("MAGI2_EPB") or "0"),
+        help="0=auto (32 for INT8 MoE v3.1/v0.2, 16 for opt-in MAGI2_MOE_V3=1, 128 for BF16); "
+             "explicit --experts-per-batch N / MAGI2_EPB always wins",
     )
     ap.add_argument("--token-chunk", type=int, default=8192)
     ap.add_argument("--linear-mode", default="hybrid", choices=["hybrid", "triton_w4a16"])
@@ -800,6 +811,11 @@ def main() -> int:
     ap.add_argument("--no-attn-4chunk", action="store_true", help="Disable 4-chunk attention pipeline (sets MAGI2_ATTN_4CHUNK=0)")
     ap.add_argument("--a2a-fp8", action="store_true", help="Enable cross-island FP8 A2A (sets MAGI2_A2A_FP8=1)")
     ap.add_argument("--no-cache-i8", action="store_true", help="Disable INT8 VRAM cache (sets MAGI2_CACHE_I8_VRAM=0)")
+    # v0.4 feature flags (synchronized to env BEFORE DiT load)
+    ap.add_argument("--no-moe-v3", action="store_true", help="Disable Track D1 fused MoE v3 (sets MAGI2_MOE_V3=0)")
+    ap.add_argument("--no-moe-v31", action="store_true", help="Disable v0.4.1 per-token INT8 MoE v3.1 (sets MAGI2_MOE_V31=0)")
+    ap.add_argument("--no-moe-v3-gpu-plan", action="store_true", help="Disable zero-host-sync GPU batch plan v2 (sets MAGI2_MOE_V3_GPU_PLAN=0)")
+    ap.add_argument("--no-split-proj", action="store_true", help="Disable Track D3 split projections (sets MAGI2_SPLIT_PROJ=0)")
     ap.add_argument("--parallel-single-decode", action="store_true", help="Force 4-GPU spatial-strip Stage 4 video decode for single clip")
     ap.add_argument("--no-parallel-single-decode", action="store_true", help="Disable auto 4-GPU spatial-strip single-clip decode")
     ap.add_argument("--serve-queue", default="", help="Persistent daemon queue directory (pending/*.json, done/, failed/, STOP sentinel)")
@@ -832,6 +848,15 @@ def main() -> int:
         os.environ["MAGI2_A2A_FP8"] = "1"
     if args.no_cache_i8:
         os.environ["MAGI2_CACHE_I8_VRAM"] = "0"
+    # v0.4 env synchronization BEFORE DiT load
+    if args.no_moe_v3:
+        os.environ["MAGI2_MOE_V3"] = "0"
+    if args.no_moe_v31:
+        os.environ["MAGI2_MOE_V31"] = "0"
+    if args.no_moe_v3_gpu_plan:
+        os.environ["MAGI2_MOE_V3_GPU_PLAN"] = "0"
+    if args.no_split_proj:
+        os.environ["MAGI2_SPLIT_PROJ"] = "0"
     if args.attention_backend is None:
         args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
 
@@ -883,12 +908,23 @@ def main() -> int:
     sage_top_p_eff = _v03_val("sm80_sage_top_p", args.sage_top_p)
     sage_local_radius_eff = _v03_val("sm80_sage_local_radius", args.sage_local_radius)
     moe_v2_eff = _v03_flag("sm80_moe_v2_enabled", False) and moe_int8_eff
+    moe_v3_eff = _v03_flag("sm80_moe_v3_enabled", False) and moe_int8_eff and not moe_v2_eff
+    moe_v31_eff = _v03_flag("sm80_moe_v31_enabled", True) and moe_int8_eff and not moe_v2_eff and not moe_v3_eff
+    moe_v3_gpu_plan_eff = _v03_flag("sm80_moe_v3_gpu_plan_enabled", True) and moe_v3_eff
+    moe_v3_down_tile_eff = _v03_val("sm80_moe_v3_down_tile_mode", 0)
+    split_proj_eff = _v03_val("sm80_split_proj_mode", "off")
     attn_4chunk_eff = _v03_flag("sm80_attn_4chunk_enabled", False) and pipe_a2a_eff
     a2a_fp8_eff = _v03_flag("sm80_a2a_fp8_enabled", False)
     cache_i8_eff = _v03_flag("sm80_cache_i8_vram_enabled", False)
     w4a16_cpp_eff = _v03_flag("sm80_w4a16_cpp_enabled", False)
     if args.experts_per_batch <= 0:
-        epb = 32
+        if moe_int8_eff and moe_v3_eff:
+            # L2-resident: w_gu = 32 MiB < 40 MiB L2, w_dn = 16 MiB < 40 MiB L2!
+            epb = 16
+        elif moe_int8_eff:
+            epb = 32
+        else:
+            epb = 128
     else:
         epb = int(args.experts_per_batch)
 
@@ -915,6 +951,8 @@ def main() -> int:
             f"v0.3: sage_v4={sage_v4_eff} sage_sparse={sage_sparse_eff} top_p={sage_top_p_eff} "
             f"local_radius={sage_local_radius_eff} moe_v2={moe_v2_eff} attn_4chunk={attn_4chunk_eff} "
             f"a2a_fp8={a2a_fp8_eff} cache_i8={cache_i8_eff} w4a16_cpp={w4a16_cpp_eff} | "
+            f"v0.4: moe_v3={moe_v3_eff} moe_v31={moe_v31_eff} gpu_plan={moe_v3_gpu_plan_eff} "
+            f"down_tile={moe_v3_down_tile_eff} split_proj={split_proj_eff} | "
             f"serve_queue={args.serve_queue or 'off'} | pe={pe_desc}",
             flush=True,
         )
@@ -971,7 +1009,13 @@ def main() -> int:
             job_grids.append((T, A, grid))
 
     if args.resident_moe_layers == "auto":
-        res_layers = _auto_resident_layers(max_valid, moe_int8=moe_int8_eff, cache_mode=args.cache_mode)
+        res_layers = _auto_resident_layers(
+            max_valid,
+            moe_int8=moe_int8_eff,
+            moe_v3=moe_v3_eff,
+            moe_v31=moe_v31_eff,
+            cache_mode=args.cache_mode,
+        )
         if serve_mode:
             # Reserve ~10.5 GiB on Rank 0 so Qwen3.5-27B W4A8 + tiled TurboVAED never OOM alongside resident DiT.
             res_layers = min(res_layers, 30)
@@ -1069,6 +1113,7 @@ def main() -> int:
             item = payload["item"]
             job_ok = False
             err_msg = ""
+            conds_one = cond = video_cpu = audio_cpu = None
             try:
                 job = _resolve_sample_items([item], args, out_dir)[0]
                 enc_err = None
@@ -1194,6 +1239,8 @@ def main() -> int:
                                     pass
                 else:
                     dec_err = None
+                    turbo_vae = None
+                    audio_vae = None
                     if parallel.is_main():
                         try:
                             turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
@@ -1233,6 +1280,10 @@ def main() -> int:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 if parallel.is_main():
                     print(f"[magi2-serve] JOB FAILED [{p.name}]: {err_msg}", flush=True)
+            finally:
+                conds_one = cond = video_cpu = audio_cpu = None
+                gc.collect()
+                torch.cuda.empty_cache()
 
             if parallel.is_main():
                 try:

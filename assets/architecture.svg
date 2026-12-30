@@ -43,24 +43,24 @@
     <text x="212" y="88" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">4-Slot Ev-Gated Pipeline · 1.41–1.43× vs NCCL (torch.equal)</text>
 
     <!-- MoE Layer Pipeline -->
-    <text x="24" y="130" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9" font-weight="700">PER-LAYER STREAM TIMELINE (4-CHUNK ATTN + OVERLAPPED SHARED+MOD FFN)</text>
+    <text x="24" y="130" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="8.8" font-weight="700">PER-LAYER STREAM TIMELINE (SPLIT-QKV 4-CHUNK ATTN + FUSED MoE v3.1)</text>
     <rect x="24" y="142" width="124" height="34" rx="5" fill="#0ea5e9"/>
-    <text x="86" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10" font-weight="700">4-Chunk Sage-2 v4</text>
-    <rect x="152" y="142" width="88" height="34" rx="5" fill="#f59e0b"/>
-    <text x="196" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE s2h DMA</text>
-    <rect x="244" y="142" width="106" height="34" rx="5" fill="#6366f1"/>
-    <text x="297" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">2-CTA INT8 MoE</text>
+    <text x="86" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10" font-weight="700">4-Ch Sage v4.1</text>
+    <rect x="152" y="142" width="82" height="34" rx="5" fill="#f59e0b"/>
+    <text x="193" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE s2h</text>
+    <rect x="238" y="142" width="112" height="34" rx="5" fill="#6366f1"/>
+    <text x="294" y="163" text-anchor="middle" fill="#fff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">MoE v3.1 Fused</text>
     <rect x="354" y="142" width="46" height="34" rx="5" fill="#f59e0b"/>
     <text x="377" y="163" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">h2s</text>
 
     <!-- Aux stream -->
     <rect x="24" y="184" width="376" height="28" rx="5" fill="#a78bfa"/>
-    <text x="212" y="202" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">_aux_stream: Shared+Mod FFN (~0ms exposed!)</text>
+    <text x="212" y="202" text-anchor="middle" fill="#0f172a" font-family="ui-monospace,monospace" font-size="10" font-weight="700">_aux_stream: linear_g (7.5ms) &amp; Shared+Mod FFN (~0ms)</text>
 
     <!-- Zero-spill box -->
     <rect x="24" y="226" width="376" height="56" rx="8" fill="#0f172a" stroke="#10b981"/>
-    <text x="212" y="248" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">70/70 SM80 CUDA C++ Kernels · 62 C ABI · 0 B Stack / 0 B Spill</text>
-    <text x="212" y="267" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="9.5" textLength="352" lengthAdjust="spacingAndGlyphs">Sage-2 v4 (234 TOPS) · INT8 W_down (334 TOPS) · Taylor INT8 Cache · 4-GPU Strip VAE</text>
+    <text x="212" y="248" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">81/81 SM80 CUDA C++ Kernels · 67 C ABI · 0 B Stack / 0 B Spill</text>
+    <text x="212" y="267" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="9.5" textLength="352" lengthAdjust="spacingAndGlyphs">MoE v3.1 Gather/Scatter · Paired BN=128 Sparse · Split-QKV · Strip VAE</text>
   </g>
 
   <!-- Island 1 -->
