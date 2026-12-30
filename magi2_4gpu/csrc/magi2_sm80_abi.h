@@ -231,6 +231,30 @@ void magi2_moe_down_scatter_i8_v3(const void* H_i8, const void* H_scales_grp256,
                                   void* Out_ptr, int64_t dst_row_stride,
                                   int M, int D_out, int D_exp, int mode_tile, void* stream);
 
+// v0.4.1 Track D1-v3.1: Zero-Regression Champion-Tile 2-CTA/SM (<=128 regs, 0 spill, 3-stage cp_wait<1>)
+// Per-Token INT8 MoE Engine:
+// - magi2_moe_gate_up_swiglu_fwht_i8_v31: BM=128, BN=128, BK=64 (80 KiB SMEM, 2 CTAs/SM, 3-stage),
+//   fuses inline indirect gather (via Tok_idx_i32_opt; NULL -> contiguous rows) + W_gate_up + SwiGLU7
+//   + in-SMEM sGate overwrite -> 100%-coalesced uint4 (256-byte) writeback to Tmp_h_bf16
+//   + single-pass FWHT-256 -> per-token [M] Out_h_i8 + Out_h_scales. Tile_table built with BM=128.
+void magi2_moe_gate_up_swiglu_fwht_i8_v31(const void* Head_x_i8, const void* Head_x_scales,
+                                          const void* Tok_idx_i32_opt,
+                                          const void* W_gu_i8, const void* W_gu_sc,
+                                          const void* E_ids, const void* Tile_table, int num_tiles,
+                                          void* Tmp_h_bf16, void* Out_h_i8, void* Out_h_scales,
+                                          int M, int D_in, int D_exp, void* stream);
+// - magi2_moe_down_scatter_i8_64x256_pertok: BM=64, BN=256, BK=64 (60 KiB SMEM, 2 CTAs/SM, 3-stage),
+//   per-token [M] H_scales + per-channel W_dn_sc (zero grp256 facc overhead). Splits BM=128 tiles via sub_m=0..1.
+//   When Tok_idx_i32_opt != NULL && Wts_f32_opt != NULL: SMEM-staged warp-per-row 128-byte coalesced
+//     FP32 weighted atomicAdd directly into Out_ptr (fp32, row stride dst_row_stride).
+//   When Tok_idx_i32_opt == NULL && Wts_f32_opt == NULL: coalesced BF16 [M, D_out] write into Out_ptr.
+void magi2_moe_down_scatter_i8_64x256_pertok(const void* H_i8, const void* H_scales,
+                                             const void* W_dn_i8, const void* W_dn_sc,
+                                             const void* E_ids, const void* Tile_table, int num_tiles,
+                                             const void* Tok_idx_i32_opt, const void* Wts_f32_opt,
+                                             void* Out_ptr, int64_t dst_row_stride,
+                                             int M, int D_out, int D_exp, void* stream);
+
 // =========================================================================
 // 8. Track B2 & v0.3 Track C1/C4a: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
 //    v0.2: BM=128, BN=128 (HND); v0.3 v4 dense: 2-CTA BM=64, BN=128 (Q-in-regs + magic-FADD);
