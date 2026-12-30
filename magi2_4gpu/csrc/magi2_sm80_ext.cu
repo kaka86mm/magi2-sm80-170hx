@@ -621,10 +621,12 @@ struct DualIslandA2A {
     uint8_t* recv_r0 = recv + static_cast<size_t>(rem0) * q_bytes;
     uint8_t* recv_r1 = recv + static_cast<size_t>(rem1) * q_bytes;
     k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
-        send_r0, comp_tx[0], comp_tx[0] + fp8_bytes, n_grp);
+        reinterpret_cast<const uint16_t*>(send_r0), comp_tx[0],
+        reinterpret_cast<__half*>(comp_tx[0] + fp8_bytes), n_grp);
     CK_LAUNCH();
     k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
-        send_r1, comp_tx[1], comp_tx[1] + fp8_bytes, n_grp);
+        reinterpret_cast<const uint16_t*>(send_r1), comp_tx[1],
+        reinterpret_cast<__half*>(comp_tx[1] + fp8_bytes), n_grp);
     CK_LAUNCH();
 
     // (4) Exact same 4-slot full-duplex Copy-Engine DMA loop over comp_bytes
@@ -663,10 +665,12 @@ struct DualIslandA2A {
       CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[last_dp], 0));
     }
     k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
-        comp_rx[0], comp_rx[0] + fp8_bytes, recv_r0, n_grp);
+        comp_rx[0], reinterpret_cast<const __half*>(comp_rx[0] + fp8_bytes),
+        reinterpret_cast<uint16_t*>(recv_r0), n_grp);
     CK_LAUNCH();
     k_sm80_fp8_to_bf16_grp128<<<pack_grid, 256, 0, st>>>(
-        comp_rx[1], comp_rx[1] + fp8_bytes, recv_r1, n_grp);
+        comp_rx[1], reinterpret_cast<const __half*>(comp_rx[1] + fp8_bytes),
+        reinterpret_cast<uint16_t*>(recv_r1), n_grp);
     CK_LAUNCH();
 
     // (6) Join intra-island NV12 P2P
@@ -819,7 +823,7 @@ __global__ void __launch_bounds__(256) k_sm80_bf16_to_fp8_grp128(
     for (int off = 16; off > 0; off >>= 1) {
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     }
-    const float sc_f = fmaxf(amax, 1e-12f) / 448.0f;
+    const float sc_f = fminf(fmaxf(amax, 1e-12f) / 448.0f, 65504.0f);
     const __half sc_h = __float2half_rn(sc_f);
     const float sc_eff = fmaxf(__half2float(sc_h), 1e-7f);
     const float inv_sc = 1.0f / sc_eff;
