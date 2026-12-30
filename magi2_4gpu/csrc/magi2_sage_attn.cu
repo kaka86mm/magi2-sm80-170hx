@@ -1258,6 +1258,65 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
   }
 }
 
+// ---- Track F5b: cross-step sparse block-mask bitset pack/unpack (1 warp per (qb, q_h)) ----
+__global__ void __launch_bounds__(32) k_sm80_sage_v4_pack_block_mask(
+    const int32_t* __restrict__ ActiveKIdx,
+    const int32_t* __restrict__ ActiveKCount,
+    uint32_t* __restrict__ ExtMaskBits,
+    int n_qblk, int n_kblk, int n_kwords) {
+  __shared__ uint32_t s_bits[128];
+  const int qb = static_cast<int>(blockIdx.x);
+  const int qh = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t qb_lin = static_cast<int64_t>(qh) * n_qblk + qb;
+  const int n_act = ActiveKCount[qb_lin];
+  const int32_t* act = ActiveKIdx + qb_lin * n_kblk;
+  uint32_t* out_bits = ExtMaskBits + qb_lin * n_kwords;
+  if (n_kwords <= 128) {
+    for (int w = lane; w < n_kwords; w += 32) s_bits[w] = 0u;
+    __syncwarp();
+    for (int i = lane; i < n_act; i += 32) {
+      const int kb = act[i];
+      if (kb >= 0 && kb < n_kblk) atomicOr(&s_bits[kb >> 5], 1u << (kb & 31));
+    }
+    __syncwarp();
+    for (int w = lane; w < n_kwords; w += 32) out_bits[w] = s_bits[w];
+  } else {
+    for (int w = lane; w < n_kwords; w += 32) out_bits[w] = 0u;
+    __syncwarp();
+    for (int i = lane; i < n_act; i += 32) {
+      const int kb = act[i];
+      if (kb >= 0 && kb < n_kblk) atomicOr(&out_bits[kb >> 5], 1u << (kb & 31));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(32) k_sm80_sage_v4_unpack_block_mask(
+    const uint32_t* __restrict__ ExtMaskBits,
+    int32_t* __restrict__ ActiveKIdx,
+    int32_t* __restrict__ ActiveKCount,
+    int n_qblk, int n_kblk, int n_kwords) {
+  const int qb = static_cast<int>(blockIdx.x);
+  const int qh = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t qb_lin = static_cast<int64_t>(qh) * n_qblk + qb;
+  const uint32_t* in_bits = ExtMaskBits + qb_lin * n_kwords;
+  int32_t* out_idx = ActiveKIdx + qb_lin * n_kblk;
+  int out_cnt = 0;
+  const uint32_t lane_mask = (1u << lane) - 1u;
+  for (int w = 0; w < n_kwords; ++w) {
+    const uint32_t word = __ldg(in_bits + w);
+    const int kb = (w << 5) + lane;
+    const bool bit = (kb < n_kblk) && (((word >> lane) & 1u) != 0u);
+    const uint32_t m = __ballot_sync(0xffffffffu, bit);
+    if (bit) {
+      out_idx[out_cnt + __popc(m & lane_mask)] = kb;
+    }
+    out_cnt += __popc(m);
+  }
+  if (lane == 0) ActiveKCount[qb_lin] = out_cnt;
+}
+
 // ---- Sparse 3-CTA BM=64, BN=64 Sage-2 core helpers: <=128 regs, 0 spill ----
 // Magic IEEE-754 float-to-uint8 round-to-nearest-even for a,b,c,d in [0.0f, 254.0f]:
 // Uses 16-wide FP32 FADD instead of 4-wide XU F2I (cvt.rni.u32.f32)!
@@ -2173,19 +2232,34 @@ static void sage_v4_run_q_and_flash(
     int valid, int valid_pad_q, int valid_pad_k, int n_qblk, int n_kblk,
     int hq, int repeat, int out_h_lo, int out_h_tot, float sm_scale,
     bool sparse, float sparse_top_p, int sparse_local_radius, int sparse_protected_tail,
-    int64_t h_stride, int64_t t_stride, cudaStream_t st) {
+    int64_t h_stride, int64_t t_stride, cudaStream_t st,
+    uint32_t* ExtMaskBits = nullptr, int mask_mode = 0) {
+  const bool reuse_mask = sparse && (mask_mode == 2);
+  const bool save_mask = sparse && (mask_mode == 1);
+  const int n_kwords = (n_kblk + 31) / 32;
   k_sm80_sage_v4_quant_q_blk128_d128<<<dim3(n_qblk, hq), 256, 0, st>>>(
       Q_base, K_mean, Sinks_f32, Q_i8, Q_scale, Sink_eff,
-      sparse ? Q_blk_mean : nullptr,
+      (sparse && !reuse_mask) ? Q_blk_mean : nullptr,
       valid, valid_pad_q, repeat, sm_scale, h_stride, t_stride);
   CK_LAUNCH();
 
   if (sparse) {
-    k_sm80_sage_v4_build_block_mask<<<dim3(n_qblk, hq), 256, 0, st>>>(
-        Q_blk_mean, K_blk_mean, ActiveKIdx, ActiveKCount,
-        valid, n_qblk, n_kblk, repeat, sm_scale,
-        sparse_top_p, sparse_local_radius, sparse_protected_tail);
-    CK_LAUNCH();
+    if (reuse_mask) {
+      k_sm80_sage_v4_unpack_block_mask<<<dim3(n_qblk, hq), 32, 0, st>>>(
+          ExtMaskBits, ActiveKIdx, ActiveKCount, n_qblk, n_kblk, n_kwords);
+      CK_LAUNCH();
+    } else {
+      k_sm80_sage_v4_build_block_mask<<<dim3(n_qblk, hq), 256, 0, st>>>(
+          Q_blk_mean, K_blk_mean, ActiveKIdx, ActiveKCount,
+          valid, n_qblk, n_kblk, repeat, sm_scale,
+          sparse_top_p, sparse_local_radius, sparse_protected_tail);
+      CK_LAUNCH();
+      if (save_mask) {
+        k_sm80_sage_v4_pack_block_mask<<<dim3(n_qblk, hq), 32, 0, st>>>(
+            ActiveKIdx, ActiveKCount, ExtMaskBits, n_qblk, n_kblk, n_kwords);
+        CK_LAUNCH();
+      }
+    }
   }
 
   const char* env_bn64 = std::getenv("MAGI2_SAGE_SPARSE_BN64");
@@ -2318,6 +2392,36 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
                                           int out_h_lo, int out_h_tot, float sm_scale,
                                           float sparse_top_p, int sparse_local_radius,
                                           int sparse_protected_tail, void* stream) {
+  magi2_sage_attn_from_packed_qkv_d128_v2(
+      Recv_qkv, Sinks_f32, Out_shd, Workspace, ws_bytes,
+      nullptr, 0, 0,
+      valid, q_cnt, kv_cnt, kv_shared_reuse,
+      out_h_lo, out_h_tot, sm_scale, sparse_top_p, sparse_local_radius,
+      sparse_protected_tail, stream);
+}
+
+size_t magi2_sage_attn_v4_mask_bytes(int valid, int hq) {
+  if (valid <= 0 || hq <= 0) return 0;
+  const int n_qblk = (valid + 127) / 128;
+  const int n_kblk = (valid + 63) / 64;
+  const int n_kwords = (n_kblk + 31) / 32;
+  const size_t raw = static_cast<size_t>(hq) * static_cast<size_t>(n_qblk) *
+                     static_cast<size_t>(n_kwords) * sizeof(uint32_t);
+  return (raw + 15u) & ~size_t(15u);
+}
+
+void magi2_sage_attn_from_packed_qkv_d128_v2(const void* Recv_qkv, const void* Sinks_f32, void* Out_shd,
+                                             void* Workspace, size_t ws_bytes,
+                                             void* ExtMaskBits, size_t mask_bytes, int mask_mode,
+                                             int valid, int q_cnt, int kv_cnt, int kv_shared_reuse,
+                                             int out_h_lo, int out_h_tot, float sm_scale,
+                                             float sparse_top_p, int sparse_local_radius,
+                                             int sparse_protected_tail, void* stream) {
+  if (mask_mode < 0 || mask_mode > 2) {
+    fprintf(stderr, "[magi2_sage_attn_from_packed_qkv_v2] invalid mask_mode=%d (expected 0..2)\n",
+            mask_mode);
+    std::abort();
+  }
   if (valid <= 0 || q_cnt <= 0) return;
   if (out_h_lo < 0 || out_h_lo + q_cnt > out_h_tot ||
       (reinterpret_cast<uintptr_t>(Workspace) & 15u) != 0) {
@@ -2349,6 +2453,19 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
   }
   const int stride_h = q_cnt + 2 * kv_cnt;
   const bool sparse = (sparse_top_p > 0.0f && sparse_top_p < 1.0f);
+  if (sparse && mask_mode != 0) {
+    const size_t need = magi2_sage_attn_v4_mask_bytes(valid, q_cnt);
+    if (ExtMaskBits == nullptr || (reinterpret_cast<uintptr_t>(ExtMaskBits) & 3u) != 0 ||
+        mask_bytes < need) {
+      fprintf(stderr,
+              "[magi2_sage_attn_from_packed_qkv_v2] invalid ExtMaskBits: ptr=%p aligned=%d "
+              "mask_bytes=%zu need=%zu mask_mode=%d\n",
+              ExtMaskBits,
+              static_cast<int>((reinterpret_cast<uintptr_t>(ExtMaskBits) & 3u) == 0),
+              mask_bytes, need, mask_mode);
+      std::abort();
+    }
+  }
   const int valid_pad_q = ((valid + 127) / 128) * 128;
   const int valid_pad_k = ((valid + 63) / 64) * 64;
   const int n_qblk = valid_pad_q >> 7;
@@ -2408,7 +2525,8 @@ void magi2_sage_attn_from_packed_qkv_d128(const void* Recv_qkv, const void* Sink
       Q_i8, Q_scale, Sink_eff, Q_blk_mean, K_blk_mean, ActiveKIdx, ActiveKCount, outp,
       valid, valid_pad_q, valid_pad_k, n_qblk, n_kblk, q_cnt, repeat,
       out_h_lo, out_h_tot, sm_scale, sparse, sparse_top_p,
-      sparse_local_radius, sparse_protected_tail, h_stride, t_stride, st);
+      sparse_local_radius, sparse_protected_tail, h_stride, t_stride, st,
+      reinterpret_cast<uint32_t*>(ExtMaskBits), mask_mode);
 }
 
 }  // extern "C"

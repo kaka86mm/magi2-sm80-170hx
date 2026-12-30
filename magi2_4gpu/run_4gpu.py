@@ -746,9 +746,27 @@ def _auto_resident_layers(
     moe_v31: bool = False,
     moe_v32: bool = False,
     cache_mode: str = "Off",
+    single_slot_offload: bool = True,
 ) -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
-    # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
+    # v0.6 Track F2 single-slot offload: when res_layers < 36, only +1 persistent offload slot
+    # (1.7055 GiB) is held in VRAM instead of the v0.5 +2 async double-buffer (3.41 GiB).
+    # Exact monotonic table: total VRAM layers (res+1 when res<36, 36 when res==36) is strictly
+    # non-increasing and <= 35 for 720p (~66K tokens) -> 0 retries + 4-buf GPU TaylorSeer!
+    if single_slot_offload:
+        if max_valid <= 50_000:
+            return 36  # 36+0 in VRAM: 480p / 540p stays 100% 36/36 all-VRAM!
+        if max_valid <= 78_000:
+            return 34  # 34+1=35 in VRAM: 720p 12.5fps 5s (~66K tokens) -> 0 retries + 4-buf GPU TaylorSeer!
+        if max_valid <= 100_000:
+            return 33  # 33+1=34 in VRAM
+        if max_valid <= 150_000:
+            return 32  # 32+1=33 in VRAM
+        if max_valid <= 260_000:
+            return 29  # 29+1=30 in VRAM
+        return 25  # 25+1=26 in VRAM
+    # Legacy v0.5 double-buffer table (MAGI2_SINGLE_SLOT_OFFLOAD=0), unchanged:
+    # Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
     # Single monotonic budget across all MoE variants (v0.2/v3/v3.1/v3.2) and cache modes:
     # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens;
     # with cache ON (or BF16 MoE) the 36-layer ceiling is 68K tokens.
@@ -1065,6 +1083,20 @@ def main() -> int:
         "--sage-step-schedule", action="store_true",
         help="Enable step-adaptive block-sparse schedule (sets MAGI2_SAGE_STEP_SCHEDULE=1)",
     )
+    # v0.6 feature flags (synchronized to env BEFORE DiT load)
+    ap.add_argument(
+        "--a2a-fp8-mixed", default=None, choices=["0", "off", "h2s", "all"],
+        help="Modality-aware mixed-precision cross-island A2A mode (sets MAGI2_A2A_FP8_MIXED; default: off)",
+    )
+    ap.add_argument("--no-a2a-fp8-mixed", action="store_true", help="Disable modality-aware mixed-precision A2A (sets MAGI2_A2A_FP8_MIXED=0)")
+    ap.add_argument("--no-single-slot-offload", action="store_true", help="Disable v0.6 single-slot offload and use v0.5 double-buffer budget (sets MAGI2_SINGLE_SLOT_OFFLOAD=0)")
+    ap.add_argument("--moe-w4-fused", action="store_true", help="Enable Track F3 fused on-the-fly W4A8 MoE (sets MAGI2_MOE_W4_FUSED=1)")
+    ap.add_argument("--no-moe-w4-fused", action="store_true", help="Disable Track F3 fused on-the-fly W4A8 MoE (sets MAGI2_MOE_W4_FUSED=0)")
+    ap.add_argument("--w4a8-cpp", action="store_true", help="Enable Track F4 native C++ W4A8 INT8 dense linear (sets MAGI2_W4A8_CPP=1)")
+    ap.add_argument("--no-w4a8-cpp", action="store_true", help="Disable Track F4 native C++ W4A8 INT8 dense linear (sets MAGI2_W4A8_CPP=0)")
+    ap.add_argument("--sage-mask-reuse", action="store_true", help="Enable Track F5b cross-step sparse block-mask reuse (sets MAGI2_SAGE_MASK_REUSE=1)")
+    ap.add_argument("--sage-mask-reuse-interval", type=int, default=None, help="Mask reuse interval (sets MAGI2_SAGE_MASK_REUSE_INTERVAL)")
+    ap.add_argument("--sage-mask-reuse-start", type=int, default=None, help="First step index allowed to reuse masks (sets MAGI2_SAGE_MASK_REUSE_START)")
     ap.add_argument("--parallel-single-decode", action="store_true", help="Force 4-GPU spatial-strip Stage 4 video decode for single clip")
     ap.add_argument("--no-parallel-single-decode", action="store_true", help="Disable auto 4-GPU spatial-strip single-clip decode")
     ap.add_argument("--serve-queue", default="", help="Persistent daemon queue directory (pending/*.json, done/, failed/, STOP sentinel)")
@@ -1129,6 +1161,27 @@ def main() -> int:
         os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
     if args.sage_step_schedule:
         os.environ["MAGI2_SAGE_STEP_SCHEDULE"] = "1"
+    # v0.6 env synchronization BEFORE DiT load
+    if args.no_a2a_fp8_mixed:
+        os.environ["MAGI2_A2A_FP8_MIXED"] = "0"
+    elif args.a2a_fp8_mixed is not None:
+        os.environ["MAGI2_A2A_FP8_MIXED"] = str(args.a2a_fp8_mixed)
+    if args.no_single_slot_offload:
+        os.environ["MAGI2_SINGLE_SLOT_OFFLOAD"] = "0"
+    if args.no_moe_w4_fused:
+        os.environ["MAGI2_MOE_W4_FUSED"] = "0"
+    elif args.moe_w4_fused:
+        os.environ["MAGI2_MOE_W4_FUSED"] = "1"
+    if args.no_w4a8_cpp:
+        os.environ["MAGI2_W4A8_CPP"] = "0"
+    elif args.w4a8_cpp:
+        os.environ["MAGI2_W4A8_CPP"] = "1"
+    if args.sage_mask_reuse:
+        os.environ["MAGI2_SAGE_MASK_REUSE"] = "1"
+    if args.sage_mask_reuse_interval is not None:
+        os.environ["MAGI2_SAGE_MASK_REUSE_INTERVAL"] = str(args.sage_mask_reuse_interval)
+    if args.sage_mask_reuse_start is not None:
+        os.environ["MAGI2_SAGE_MASK_REUSE_START"] = str(args.sage_mask_reuse_start)
     if args.attention_backend is None:
         args.attention_backend = "Sage H8" if sm80_ext.sm80_sage_attn_enabled() else "Flash H8"
 
@@ -1218,6 +1271,21 @@ def main() -> int:
         )
         and sage_sparse_eff
     )
+    single_slot_offload_eff = _v03_flag(
+        "sm80_single_slot_offload_enabled", _on(os.environ.get("MAGI2_SINGLE_SLOT_OFFLOAD", "1"))
+    )
+    a2a_fp8_mixed_eff = _v03_val(
+        "sm80_a2a_fp8_mixed_mode", os.environ.get("MAGI2_A2A_FP8_MIXED", "off").strip().lower() or "off"
+    )
+    moe_w4_fused_eff = _v03_flag(
+        "sm80_moe_w4_fused_enabled", _on(os.environ.get("MAGI2_MOE_W4_FUSED", "0"))
+    )
+    w4a8_cpp_eff = _v03_flag(
+        "sm80_w4a8_cpp_enabled", _on(os.environ.get("MAGI2_W4A8_CPP", "0"))
+    )
+    sage_mask_reuse_eff = _v03_flag(
+        "sm80_sage_mask_reuse_enabled", _on(os.environ.get("MAGI2_SAGE_MASK_REUSE", "0"))
+    )
     step_sched_req = args.sage_step_schedule or _v03_flag(
         "sm80_sage_step_schedule_enabled", _on(os.environ.get("MAGI2_SAGE_STEP_SCHEDULE", "0"))
     )
@@ -1265,6 +1333,8 @@ def main() -> int:
             f"down_tile={moe_v3_down_tile_eff} split_proj={split_proj_eff} | "
             f"v0.5: a2a_i8={a2a_i8_eff} split_out={split_out_eff} moe_v32={moe_v32_eff} "
             f"sim64={moe_gu_sim64_eff} async_unpack={moe_async_unpack_eff} step_sched={sage_step_sched_eff} | "
+            f"v0.6: a2a_fp8_mixed={a2a_fp8_mixed_eff} single_slot={single_slot_offload_eff} "
+            f"moe_w4={moe_w4_fused_eff} w4a8_cpp={w4a8_cpp_eff} mask_reuse={sage_mask_reuse_eff} | "
             f"serve_queue={args.serve_queue or 'off'} | pe={pe_desc}",
             flush=True,
         )
@@ -1328,6 +1398,9 @@ def main() -> int:
             moe_v31=moe_v31_eff,
             moe_v32=moe_v32_eff,
             cache_mode=args.cache_mode,
+            single_slot_offload=_v03_flag(
+                "sm80_single_slot_offload_enabled", _on(os.environ.get("MAGI2_SINGLE_SLOT_OFFLOAD", "1"))
+            ),
         )
         if serve_mode:
             # Reserve ~10.5 GiB on Rank 0 so Qwen3.5-27B W4A8 + tiled TurboVAED never OOM alongside resident DiT.

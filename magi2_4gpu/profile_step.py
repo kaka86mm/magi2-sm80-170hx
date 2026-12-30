@@ -94,6 +94,24 @@ def main() -> int:
         "--sage-step-schedule", action="store_true",
         help="Enable step-adaptive sparse schedule (sets MAGI2_SAGE_STEP_SCHEDULE=1)",
     )
+    # v0.6 feature flags (synchronized to env BEFORE loading DiT)
+    ap.add_argument(
+        "--a2a-fp8-mixed", default=None, choices=["0", "off", "h2s", "all"],
+        help="Modality-aware mixed-precision cross-island A2A mode (sets MAGI2_A2A_FP8_MIXED; default: off)",
+    )
+    ap.add_argument("--no-a2a-fp8-mixed", action="store_true", help="Disable modality-aware mixed-precision A2A (sets MAGI2_A2A_FP8_MIXED=0)")
+    ap.add_argument("--no-single-slot-offload", action="store_true", help="Disable v0.6 single-slot offload (sets MAGI2_SINGLE_SLOT_OFFLOAD=0)")
+    ap.add_argument("--moe-w4-fused", action="store_true", help="Enable Track F3 fused on-the-fly W4A8 MoE (sets MAGI2_MOE_W4_FUSED=1)")
+    ap.add_argument("--no-moe-w4-fused", action="store_true", help="Disable Track F3 fused on-the-fly W4A8 MoE (sets MAGI2_MOE_W4_FUSED=0)")
+    ap.add_argument("--w4a8-cpp", action="store_true", help="Enable Track F4 native C++ W4A8 INT8 dense linear (sets MAGI2_W4A8_CPP=1)")
+    ap.add_argument("--no-w4a8-cpp", action="store_true", help="Disable Track F4 native C++ W4A8 INT8 dense linear (sets MAGI2_W4A8_CPP=0)")
+    ap.add_argument("--sage-mask-reuse", action="store_true", help="Enable Track F5b cross-step sparse block-mask reuse (sets MAGI2_SAGE_MASK_REUSE=1)")
+    ap.add_argument("--sage-mask-reuse-interval", type=int, default=None, help="Mask reuse interval (sets MAGI2_SAGE_MASK_REUSE_INTERVAL)")
+    ap.add_argument("--sage-mask-reuse-start", type=int, default=None, help="First step index allowed to reuse masks (sets MAGI2_SAGE_MASK_REUSE_START)")
+    ap.add_argument(
+        "--resident-moe-layers", type=int, default=36,
+        help="Resident MoE layers (36 default; use 34 to benchmark single-slot offload at 720p)",
+    )
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
@@ -152,6 +170,27 @@ def main() -> int:
         os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
     if args.sage_step_schedule:
         os.environ["MAGI2_SAGE_STEP_SCHEDULE"] = "1"
+    # v0.6 env synchronization BEFORE DiT load
+    if args.no_a2a_fp8_mixed:
+        os.environ["MAGI2_A2A_FP8_MIXED"] = "0"
+    elif args.a2a_fp8_mixed is not None:
+        os.environ["MAGI2_A2A_FP8_MIXED"] = str(args.a2a_fp8_mixed)
+    if args.no_single_slot_offload:
+        os.environ["MAGI2_SINGLE_SLOT_OFFLOAD"] = "0"
+    if args.no_moe_w4_fused:
+        os.environ["MAGI2_MOE_W4_FUSED"] = "0"
+    elif args.moe_w4_fused:
+        os.environ["MAGI2_MOE_W4_FUSED"] = "1"
+    if args.no_w4a8_cpp:
+        os.environ["MAGI2_W4A8_CPP"] = "0"
+    elif args.w4a8_cpp:
+        os.environ["MAGI2_W4A8_CPP"] = "1"
+    if args.sage_mask_reuse:
+        os.environ["MAGI2_SAGE_MASK_REUSE"] = "1"
+    if args.sage_mask_reuse_interval is not None:
+        os.environ["MAGI2_SAGE_MASK_REUSE_INTERVAL"] = str(args.sage_mask_reuse_interval)
+    if args.sage_mask_reuse_start is not None:
+        os.environ["MAGI2_SAGE_MASK_REUSE_START"] = str(args.sage_mask_reuse_start)
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -169,12 +208,12 @@ def main() -> int:
     _pin_rank_to_local_numa(local_rank)
     is_main = parallel.is_main()
 
-    def _v02_flag(name: str) -> bool:
+    def _v02_flag(name: str, default: bool = False) -> bool:
         fn = getattr(sm80_ext, name, None)
         try:
-            return bool(fn()) if callable(fn) else False
+            return bool(fn()) if callable(fn) else default
         except Exception:
-            return False
+            return default
 
     def _v03_val(name: str, default=None):
         fn = getattr(sm80_ext, name, None)
@@ -216,6 +255,13 @@ def main() -> int:
     moe_gu_sim64 = _v02_flag("sm80_moe_gu_sim64_enabled") and (moe_v31 or moe_v32)
     moe_async_unpack = _v02_flag("sm80_moe_async_unpack_enabled") and (moe_v31 or moe_v32)
     sage_step_sched = _v02_flag("sm80_sage_step_schedule_enabled") and sage_sparse
+    single_slot_offload = _v02_flag("sm80_single_slot_offload_enabled", True)
+    a2a_fp8_mixed = _v03_val(
+        "sm80_a2a_fp8_mixed_mode", os.environ.get("MAGI2_A2A_FP8_MIXED", "off").strip().lower() or "off"
+    )
+    moe_w4_fused = _v02_flag("sm80_moe_w4_fused_enabled", False)
+    w4a8_cpp = _v02_flag("sm80_w4a8_cpp_enabled", False)
+    sage_mask_reuse = _v02_flag("sm80_sage_mask_reuse_enabled", False)
 
     if is_main:
         print(
@@ -229,7 +275,9 @@ def main() -> int:
             f"v0.4: moe_v3={moe_v3} moe_v31={moe_v31} gpu_plan={moe_v3_gpu_plan} "
             f"down_tile={moe_v3_down_tile} split_proj={split_proj} sparse_bn64={sparse_bn64} | "
             f"v0.5: a2a_i8={a2a_i8} split_out={split_out} moe_v32={moe_v32} "
-            f"sim64={moe_gu_sim64} async_unpack={moe_async_unpack} step_sched={sage_step_sched} ===",
+            f"sim64={moe_gu_sim64} async_unpack={moe_async_unpack} step_sched={sage_step_sched} | "
+            f"v0.6: a2a_fp8_mixed={a2a_fp8_mixed} single_slot={single_slot_offload} "
+            f"moe_w4={moe_w4_fused} w4a8_cpp={w4a8_cpp} mask_reuse={sage_mask_reuse} ===", 
             flush=True,
         )
 
@@ -242,7 +290,7 @@ def main() -> int:
         sharded_dir=models_root / "w4a8_sharded",
         comfy_dir=comfy_dir,
         device=device,
-        resident_moe_layers=36,
+        resident_moe_layers=max(0, min(36, int(args.resident_moe_layers))),
         experts_per_batch=args.epb,
         token_chunk=args.token_chunk,
         linear_mode="hybrid",
@@ -433,6 +481,13 @@ def main() -> int:
         ("h2s_perm_sigmoid_gate_chunk_strided_cpp", "attn_h2s_gate"),
         ("dual_island_all_to_all_i8", "a2a_i8_sync"),
         ("dual_island_all_to_all_async_i8", "a2a_i8_enq"),
+        # v0.6 Track F1/F3/F4/F5b wrappers (guarded via hasattr)
+        ("moe_gate_up_swiglu_fwht_w4_sim64_cpp", "moe_gu_w4_sim64"),
+        ("moe_down_scatter_w4_64x256_pertok_cpp", "moe_down_w4_scatter"),
+        ("w4a8_linear_i8_bf16_cpp", "w4a8_linear_cpp"),
+        ("sage_attn_from_packed_qkv_d128_v2_cpp", "sage_v4_packed_v2"),
+        ("dual_island_all_to_all_fp8_mixed", "a2a_fp8_mixed"),
+        ("dual_island_all_to_all_async_fp8_mixed", "a2a_fp8_mixed"),
     ]:
         if hasattr(sm80_ext, kname):
             orig_k = getattr(sm80_ext, kname)
@@ -463,6 +518,10 @@ def main() -> int:
     try:
         torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()
+        # Step 1 runs at _step_idx = 0 (saves Sage sparse block masks when --sage-mask-reuse-start 0).
+        # Do NOT clear _sage_mask_cache between Step 1 and Step 2 so Step 2 (_step_idx = args.step_idx)
+        # can reuse the saved masks bit-exactly.
+        holder._step_idx = 0
         vv1, va1 = seq.forward(holder.model, video, video_ts[0].repeat(T), audio, audio_t=float(audio_ts[0]))
         torch.cuda.synchronize(device)
         if is_main:

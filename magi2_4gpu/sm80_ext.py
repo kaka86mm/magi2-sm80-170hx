@@ -219,6 +219,60 @@ def sm80_sage_step_schedule_enabled() -> bool:
     return _env_flag("MAGI2_SAGE_STEP_SCHEDULE", "0")
 
 
+# --- v0.6 runtime toggles ---
+
+def sm80_a2a_fp8_mixed_mode() -> str:
+    """v0.6 Track F1 modality-aware mixed-precision cross-island A2A: 'off', 'h2s', or 'all'."""
+    if not sm80_a2a_enabled():
+        return "off"
+    val = os.environ.get("MAGI2_A2A_FP8_MIXED", "off").strip().lower()
+    if val in ("0", "", "false", "no", "off"):
+        return "off"
+    if val in ("all", "both", "full"):
+        return "all"
+    return "h2s"
+
+
+def sm80_single_slot_offload_enabled() -> bool:
+    """v0.6 Track F2 pure-PyTorch single-slot persistent offload buffer toggle (NOT gated on SM80_CPP)."""
+    raw = os.environ.get("MAGI2_SINGLE_SLOT_OFFLOAD", "1")
+    val = (raw if (raw is not None and raw.strip() != "") else "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def sm80_moe_w4_fused_enabled() -> bool:
+    """v0.6 Track F3 fused on-the-fly W4A8 MoE engine toggle (default OFF)."""
+    return _env_flag("MAGI2_MOE_W4_FUSED", "0")
+
+
+def sm80_w4a8_cpp_enabled() -> bool:
+    """v0.6 Track F4 native SM80 W4A8 INT8 dense linear toggle (default OFF)."""
+    return _env_flag("MAGI2_W4A8_CPP", "0")
+
+
+def sm80_sage_mask_reuse_enabled() -> bool:
+    """v0.6 Track F5b cross-step sparse block-mask reuse toggle (default OFF)."""
+    return _env_flag("MAGI2_SAGE_MASK_REUSE", "0")
+
+
+def sm80_sage_mask_reuse_interval() -> int:
+    """v0.6 Track F5b mask refresh interval in denoise steps (default 2, clamped >= 1)."""
+    try:
+        val = int(os.environ.get("MAGI2_SAGE_MASK_REUSE_INTERVAL", "2").strip())
+    except (TypeError, ValueError):
+        return 2
+    return max(1, val)
+
+
+def sm80_sage_mask_reuse_start() -> int:
+    """v0.6 Track F5b first denoise step to start saving block masks (default 2, clamped >= 0)."""
+    try:
+        val = int(os.environ.get("MAGI2_SAGE_MASK_REUSE_START", "2").strip())
+    except (TypeError, ValueError):
+        return 2
+    return max(0, val)
+
+
 def get_lib() -> Optional[ctypes.CDLL]:
     global _LIB
     if not sm80_cpp_enabled():
@@ -394,6 +448,22 @@ def get_lib() -> Optional[ctypes.CDLL]:
     except AttributeError as exc:
         raise RuntimeError(
             "Stale libmagi2_sm80.so missing v0.5 symbols; "
+            "rebuild with bash magi2_4gpu/build_sm80_ext.sh"
+        ) from exc
+
+    # --- v0.6 Track F1/F3/F4/F5b bindings ---
+    try:
+        lib.magi2_a2a_run_fp8_mixed.argtypes = [c_vp, c_vp, c_vp, c_sz] + [c_sz] * 8 + [c_i, c_vp]
+        lib.magi2_a2a_run_async_fp8_mixed.argtypes = [c_vp, c_vp, c_vp, c_sz] + [c_sz] * 8 + [c_i, c_vp, c_i]
+        lib.magi2_moe_gate_up_swiglu_fwht_w4_sim64.argtypes = [c_vp] * 9 + [c_i] + [c_vp] * 3 + [c_i] * 3 + [c_vp]
+        lib.magi2_moe_down_scatter_w4_64x256_pertok.argtypes = [c_vp] * 8 + [c_i] + [c_vp] * 3 + [c_i64] + [c_i] * 3 + [c_vp]
+        lib.magi2_w4a8_linear_i8_bf16.argtypes = [c_vp] * 8 + [c_i] * 5 + [c_f, c_vp]
+        lib.magi2_sage_attn_v4_mask_bytes.argtypes = [c_i, c_i]
+        lib.magi2_sage_attn_v4_mask_bytes.restype = c_sz
+        lib.magi2_sage_attn_from_packed_qkv_d128_v2.argtypes = [c_vp] * 4 + [c_sz, c_vp, c_sz] + [c_i] * 7 + [c_f, c_f, c_i, c_i, c_vp]
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Stale libmagi2_sm80.so missing v0.6 symbols; "
             "rebuild with bash magi2_4gpu/build_sm80_ext.sh"
         ) from exc
 
@@ -3055,3 +3125,592 @@ def cache_taylor_add_i8_inplace_cpp(
         _stream_ptr(x_inout_bf16.device),
     )
     return x_inout_bf16
+
+
+# --- v0.6 Track F1/F3/F4/F5b typed wrappers ---
+
+def dual_island_all_to_all_fp8_mixed(
+    recv: Tensor,
+    send: Tensor,
+    rank_off_bytes,
+    rank_len_bytes,
+    *,
+    is_h2s: bool = False,
+) -> bool:
+    """v0.6 Track F1 modality-aware mixed-precision cross-island FP8/INT8/BF16 Dual-Island A2A."""
+    _validate_a2a_tensors(send, recv)
+    assert len(rank_off_bytes) == 4 and len(rank_len_bytes) == 4, (
+        "dual_island_all_to_all_fp8_mixed requires 4-rank off/len byte spans"
+    )
+    if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
+        return False
+    ensure_lut_init(send.device)
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None:
+        return False
+    total_bytes = send.numel() * send.element_size()
+    if total_bytes % 4 != 0:
+        return False
+    q_bytes = total_bytes // 4
+    if q_bytes % 256 != 0:
+        return False
+    if q_bytes == 0:
+        return True
+    lib.magi2_a2a_run_fp8_mixed(
+        h,
+        send.data_ptr(),
+        recv.data_ptr(),
+        q_bytes,
+        int(rank_off_bytes[0]),
+        int(rank_off_bytes[1]),
+        int(rank_off_bytes[2]),
+        int(rank_off_bytes[3]),
+        int(rank_len_bytes[0]),
+        int(rank_len_bytes[1]),
+        int(rank_len_bytes[2]),
+        int(rank_len_bytes[3]),
+        1 if is_h2s else 0,
+        _stream_ptr(send.device),
+    )
+    return True
+
+
+def dual_island_all_to_all_async_fp8_mixed(
+    recv: Tensor,
+    send: Tensor,
+    slot_id: int,
+    rank_off_bytes,
+    rank_len_bytes,
+    *,
+    is_h2s: bool = False,
+) -> bool:
+    """v0.6 Track F1 async modality-aware mixed-precision cross-island Dual-Island A2A (slot_id 0..7)."""
+    _validate_a2a_tensors(send, recv)
+    if not (0 <= int(slot_id) < 8):
+        raise ValueError(
+            f"dual_island_all_to_all_async_fp8_mixed slot_id {slot_id} out of range 0..7"
+        )
+    assert len(rank_off_bytes) == 4 and len(rank_len_bytes) == 4, (
+        "dual_island_all_to_all_async_fp8_mixed requires 4-rank off/len byte spans"
+    )
+    if send.dtype != torch.bfloat16 or recv.dtype != torch.bfloat16:
+        return False
+    ensure_lut_init(send.device)
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None:
+        return False
+    total_bytes = send.numel() * send.element_size()
+    if total_bytes % 4 != 0:
+        return False
+    q_bytes = total_bytes // 4
+    if q_bytes % 256 != 0:
+        return False
+    lib.magi2_a2a_run_async_fp8_mixed(
+        h,
+        send.data_ptr(),
+        recv.data_ptr(),
+        q_bytes,
+        int(rank_off_bytes[0]),
+        int(rank_off_bytes[1]),
+        int(rank_off_bytes[2]),
+        int(rank_off_bytes[3]),
+        int(rank_len_bytes[0]),
+        int(rank_len_bytes[1]),
+        int(rank_len_bytes[2]),
+        int(rank_len_bytes[3]),
+        1 if is_h2s else 0,
+        _stream_ptr(send.device),
+        int(slot_id),
+    )
+    return True
+
+
+def moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+    head_x_i8: Tensor,
+    head_x_scales: Tensor,
+    w_gu_q: Tensor,
+    w_gu_sr: Tensor,
+    w_gu_sc: Tensor,
+    w_gu_cb: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    *,
+    tok_idx: Optional[Tensor] = None,
+    tmp_h_bf16: Optional[Tensor] = None,
+    out_h_i8: Optional[Tensor] = None,
+    out_h_scales: Optional[Tensor] = None,
+    max_rows: Optional[int] = None,
+) -> tuple[Tensor, Tensor]:
+    """v0.6 Track F3 fused on-the-fly W4A8->INT8 Gate+Up + SwiGLU7 + FWHT-256 (sim64)."""
+    lib = get_lib()
+    assert lib is not None
+    ensure_lut_init(head_x_i8.device)
+    assert head_x_i8.is_cuda, "moe_gate_up_swiglu_fwht_w4_sim64_cpp requires CUDA tensors"
+    dev = head_x_i8.device
+    assert head_x_i8.ndim == 2 and head_x_i8.dtype == torch.int8 and head_x_i8.is_contiguous(), (
+        "head_x_i8 must be contiguous int8 2D [src_rows, d_in]"
+    )
+    src_rows, d_in = int(head_x_i8.shape[0]), int(head_x_i8.shape[1])
+    assert d_in >= 128 and d_in % 64 == 0, (
+        f"moe_gate_up_swiglu_fwht_w4_sim64_cpp requires d_in>=128,d_in%64==0; got d_in={d_in}"
+    )
+    assert head_x_scales.ndim == 1 and head_x_scales.dtype == torch.float32 and head_x_scales.is_contiguous(), (
+        "head_x_scales must be contiguous float32 1D"
+    )
+    assert int(head_x_scales.numel()) >= src_rows, (
+        f"head_x_scales numel {int(head_x_scales.numel())} < src_rows {src_rows}"
+    )
+    assert w_gu_q.ndim == 3 and w_gu_q.dtype in (torch.uint8, torch.int8) and w_gu_q.is_contiguous(), (
+        "w_gu_q must be contiguous uint8/int8 3D [lE, 2*d_exp, d_in//2]"
+    )
+    lE = int(w_gu_q.shape[0])
+    d_exp = int(w_gu_q.shape[1]) // 2
+    assert int(w_gu_q.shape[1]) == 2 * d_exp, (
+        f"w_gu_q shape[1] {int(w_gu_q.shape[1])} must be even (2*d_exp); got d_exp={d_exp}"
+    )
+    assert int(w_gu_q.shape[2]) == d_in // 2, (
+        f"w_gu_q shape[2] {int(w_gu_q.shape[2])} != d_in//2 {d_in // 2}"
+    )
+    assert d_exp >= 256 and d_exp % 256 == 0, (
+        f"moe_gate_up_swiglu_fwht_w4_sim64_cpp requires d_exp>=256,d_exp%256==0; got d_exp={d_exp}"
+    )
+    assert w_gu_sr.ndim == 3 and w_gu_sr.is_contiguous() and w_gu_sr.element_size() == 1, (
+        "w_gu_sr must be contiguous 1-byte 3D [lE, 2*d_exp, d_in//16]"
+    )
+    assert int(w_gu_sr.shape[0]) == lE and int(w_gu_sr.shape[1]) == 2 * d_exp, (
+        f"w_gu_sr shape {tuple(w_gu_sr.shape)} != ({lE}, {2 * d_exp}, {d_in // 16})"
+    )
+    assert int(w_gu_sr.shape[2]) == d_in // 16, (
+        f"w_gu_sr shape[2] {int(w_gu_sr.shape[2])} != d_in//16 {d_in // 16}"
+    )
+    assert w_gu_sc.ndim == 2 and w_gu_sc.dtype == torch.float32 and w_gu_sc.is_contiguous(), (
+        "w_gu_sc must be contiguous float32 2D [lE, 2*d_exp]"
+    )
+    assert int(w_gu_sc.shape[0]) == lE and int(w_gu_sc.shape[1]) == 2 * d_exp, (
+        f"w_gu_sc shape {tuple(w_gu_sc.shape)} != ({lE}, {2 * d_exp})"
+    )
+    assert w_gu_cb.dtype == torch.float32 and w_gu_cb.is_contiguous() and int(w_gu_cb.numel()) >= 16, (
+        "w_gu_cb must be contiguous float32 with numel >= 16"
+    )
+    assert e_ids.ndim == 1 and e_ids.dtype == torch.int32 and e_ids.is_contiguous(), (
+        "e_ids must be contiguous int32 1D"
+    )
+    assert (
+        tile_table.dtype == torch.int32
+        and tile_table.is_contiguous()
+        and tile_table.ndim == 2
+        and int(tile_table.shape[1]) == 3
+    ), "tile_table must be contiguous int32 [num_tiles, 3]"
+    for name, t in (
+        ("head_x_scales", head_x_scales),
+        ("w_gu_q", w_gu_q),
+        ("w_gu_sr", w_gu_sr),
+        ("w_gu_sc", w_gu_sc),
+        ("w_gu_cb", w_gu_cb),
+        ("e_ids", e_ids),
+        ("tile_table", tile_table),
+    ):
+        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if tok_idx is not None:
+        assert tok_idx.dtype == torch.int32 and tok_idx.is_contiguous(), (
+            "tok_idx must be contiguous int32"
+        )
+        assert tok_idx.device == dev, f"tok_idx device {tok_idx.device} != {dev}"
+        m = int(max_rows) if max_rows is not None else int(tok_idx.numel())
+        assert int(tok_idx.numel()) >= m, f"tok_idx numel {int(tok_idx.numel())} < m {m}"
+    else:
+        m = src_rows if max_rows is None else int(max_rows)
+        assert m <= src_rows, f"m {m} > src_rows {src_rows}"
+    assert m >= 0, f"m must be non-negative; got m={m}"
+    if tmp_h_bf16 is not None:
+        _require_buf(tmp_h_bf16, m * d_exp, torch.bfloat16, "tmp_h_bf16", device=dev)
+        h_tmp = tmp_h_bf16.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_tmp = torch.empty((m, d_exp), dtype=torch.bfloat16, device=dev)
+    if out_h_i8 is not None:
+        _require_buf(out_h_i8, m * d_exp, torch.int8, "out_h_i8", device=dev)
+        h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_i8 = torch.empty((m, d_exp), dtype=torch.int8, device=dev)
+    if out_h_scales is not None:
+        _require_buf(out_h_scales, m, torch.float32, "out_h_scales", device=dev)
+        h_sc = out_h_scales.view(-1)[:m]
+    else:
+        h_sc = torch.empty((m,), dtype=torch.float32, device=dev)
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        tok_ptr = tok_idx.data_ptr() if tok_idx is not None else 0
+        lib.magi2_moe_gate_up_swiglu_fwht_w4_sim64(
+            head_x_i8.data_ptr(),
+            head_x_scales.data_ptr(),
+            tok_ptr,
+            w_gu_q.data_ptr(),
+            w_gu_sr.data_ptr(),
+            w_gu_sc.data_ptr(),
+            w_gu_cb.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            h_tmp.data_ptr(),
+            h_i8.data_ptr(),
+            h_sc.data_ptr(),
+            int(m),
+            d_in,
+            d_exp,
+            _stream_ptr(dev),
+        )
+    return h_i8, h_sc
+
+
+def moe_down_scatter_w4_64x256_pertok_cpp(
+    h_i8: Tensor,
+    h_scales: Tensor,
+    w_dn_q: Tensor,
+    w_dn_sr: Tensor,
+    w_dn_sc: Tensor,
+    w_dn_cb: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    *,
+    out_buf: Optional[Tensor] = None,
+    tok_idx: Optional[Tensor] = None,
+    wts: Optional[Tensor] = None,
+) -> Tensor:
+    """v0.6 Track F3 fused on-the-fly W4A8->INT8 W_down + FP32 weighted scatter-add."""
+    lib = get_lib()
+    assert lib is not None
+    ensure_lut_init(h_i8.device)
+    assert h_i8.is_cuda, "moe_down_scatter_w4_64x256_pertok_cpp requires CUDA tensors"
+    dev = h_i8.device
+    assert h_i8.ndim == 2 and h_i8.dtype == torch.int8 and h_i8.is_contiguous(), (
+        "h_i8 must be contiguous int8 2D [m, d_exp]"
+    )
+    m, d_exp = int(h_i8.shape[0]), int(h_i8.shape[1])
+    assert d_exp >= 128 and d_exp % 64 == 0, (
+        f"moe_down_scatter_w4_64x256_pertok_cpp requires d_exp>=128,d_exp%64==0; got d_exp={d_exp}"
+    )
+    assert h_scales.ndim == 1 and h_scales.dtype == torch.float32 and h_scales.is_contiguous(), (
+        "h_scales must be contiguous float32 1D"
+    )
+    assert int(h_scales.numel()) >= m, f"h_scales numel {int(h_scales.numel())} < m {m}"
+    assert w_dn_q.ndim == 3 and w_dn_q.dtype in (torch.uint8, torch.int8) and w_dn_q.is_contiguous(), (
+        "w_dn_q must be contiguous uint8/int8 3D [lE, d_out, d_exp//2]"
+    )
+    lE = int(w_dn_q.shape[0])
+    d_out = int(w_dn_q.shape[1])
+    assert int(w_dn_q.shape[2]) == d_exp // 2, (
+        f"w_dn_q shape[2] {int(w_dn_q.shape[2])} != d_exp//2 {d_exp // 2}"
+    )
+    assert d_out >= 256 and d_out % 256 == 0, (
+        f"moe_down_scatter_w4_64x256_pertok_cpp requires d_out>=256,d_out%256==0; got d_out={d_out}"
+    )
+    assert w_dn_sr.ndim == 3 and w_dn_sr.is_contiguous() and w_dn_sr.element_size() == 1, (
+        "w_dn_sr must be contiguous 1-byte 3D [lE, d_out, d_exp//16]"
+    )
+    assert int(w_dn_sr.shape[0]) == lE and int(w_dn_sr.shape[1]) == d_out, (
+        f"w_dn_sr shape {tuple(w_dn_sr.shape)} != ({lE}, {d_out}, {d_exp // 16})"
+    )
+    assert int(w_dn_sr.shape[2]) == d_exp // 16, (
+        f"w_dn_sr shape[2] {int(w_dn_sr.shape[2])} != d_exp//16 {d_exp // 16}"
+    )
+    assert w_dn_sc.ndim == 2 and w_dn_sc.dtype == torch.float32 and w_dn_sc.is_contiguous(), (
+        "w_dn_sc must be contiguous float32 2D [lE, d_out]"
+    )
+    assert int(w_dn_sc.shape[0]) == lE and int(w_dn_sc.shape[1]) == d_out, (
+        f"w_dn_sc shape {tuple(w_dn_sc.shape)} != ({lE}, {d_out})"
+    )
+    assert w_dn_cb.dtype == torch.float32 and w_dn_cb.is_contiguous() and int(w_dn_cb.numel()) >= 16, (
+        "w_dn_cb must be contiguous float32 with numel >= 16"
+    )
+    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    assert (
+        tile_table.dtype == torch.int32
+        and tile_table.is_contiguous()
+        and tile_table.ndim == 2
+        and int(tile_table.shape[1]) == 3
+    ), "tile_table must be contiguous int32 [num_tiles, 3]"
+    assert (tok_idx is None) == (wts is None), (
+        "moe_down_scatter_w4_64x256_pertok_cpp requires BOTH tok_idx and wts for fused scatter-add"
+    )
+    for name, t in (
+        ("h_scales", h_scales),
+        ("w_dn_q", w_dn_q),
+        ("w_dn_sr", w_dn_sr),
+        ("w_dn_sc", w_dn_sc),
+        ("w_dn_cb", w_dn_cb),
+        ("e_ids", e_ids),
+        ("tile_table", tile_table),
+    ):
+        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if tok_idx is not None:
+        assert tok_idx.dtype == torch.int32 and tok_idx.is_contiguous(), (
+            "tok_idx must be contiguous int32"
+        )
+        assert tok_idx.device == dev, f"tok_idx device {tok_idx.device} != {dev}"
+        assert int(tok_idx.numel()) >= m, f"tok_idx numel {int(tok_idx.numel())} < m {m}"
+        assert wts.dtype == torch.float32 and wts.is_contiguous(), (
+            "wts must be contiguous float32"
+        )
+        assert wts.device == dev, f"wts device {wts.device} != {dev}"
+        assert int(wts.numel()) >= m, f"wts numel {int(wts.numel())} < m {m}"
+        assert out_buf is not None, (
+            "moe_down_scatter_w4_64x256_pertok_cpp fused scatter-add requires out_buf (2D fp32)"
+        )
+        assert (
+            out_buf.ndim == 2
+            and out_buf.is_contiguous()
+            and out_buf.dtype == torch.float32
+            and out_buf.device == dev
+        ), (
+            "out_buf must be 2D contiguous float32 on same device; got "
+            f"shape={tuple(out_buf.shape)}, dtype={out_buf.dtype}, "
+            f"contiguous={out_buf.is_contiguous()}, device={out_buf.device}"
+        )
+        assert int(out_buf.shape[1]) == d_out, (
+            f"out_buf shape[1] {int(out_buf.shape[1])} != d_out {d_out}"
+        )
+        out = out_buf
+        dst_row_stride = int(out_buf.stride(0))
+    else:
+        if out_buf is not None:
+            _require_buf(out_buf, m * d_out, torch.bfloat16, "out_buf", device=dev)
+            out = out_buf.view(-1)[: m * d_out].view(m, d_out)
+        else:
+            out = torch.empty((m, d_out), dtype=torch.bfloat16, device=dev)
+        dst_row_stride = d_out
+    num_tiles = int(tile_table.shape[0])
+    if num_tiles > 0 and m > 0:
+        tok_ptr = tok_idx.data_ptr() if tok_idx is not None else 0
+        wts_ptr = wts.data_ptr() if wts is not None else 0
+        lib.magi2_moe_down_scatter_w4_64x256_pertok(
+            h_i8.data_ptr(),
+            h_scales.data_ptr(),
+            w_dn_q.data_ptr(),
+            w_dn_sr.data_ptr(),
+            w_dn_sc.data_ptr(),
+            w_dn_cb.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            num_tiles,
+            tok_ptr,
+            wts_ptr,
+            out.data_ptr(),
+            int(dst_row_stride),
+            int(m),
+            d_out,
+            d_exp,
+            _stream_ptr(dev),
+        )
+    return out
+
+
+def w4a8_linear_i8_bf16_cpp(
+    x_bf16: Optional[Tensor],
+    w_q: Tensor,
+    w_sr: Tensor,
+    w_sc: Tensor,
+    w_cb: Tensor,
+    *,
+    rot_size: int = 256,
+    reuse_x_i8: bool = False,
+    beta: float = 0.0,
+    x_i8_ws: Optional[Tensor] = None,
+    x_sc_ws: Optional[Tensor] = None,
+    out_buf: Optional[Tensor] = None,
+) -> Tensor:
+    """v0.6 Track F4 native zero-spill SM80 W4A8 INT8 dense linear (fused beta*Out + reuse_x_i8)."""
+    lib = get_lib()
+    assert lib is not None
+    dev = w_q.device
+    assert dev.type == "cuda", "w4a8_linear_i8_bf16_cpp requires CUDA weight tensors"
+    ensure_lut_init(dev)
+    assert w_q.ndim == 2 and w_q.dtype in (torch.uint8, torch.int8) and w_q.is_contiguous(), (
+        "w4a8_linear_i8_bf16_cpp requires contiguous 2D uint8/int8 w_q"
+    )
+    n = int(w_q.shape[0])
+    k = int(w_q.shape[1]) * 2
+    assert k % 16 == 0, f"w4a8_linear_i8_bf16_cpp requires K%16==0, got K={k}"
+    assert rot_size in (0, 256), f"w4a8_linear_i8_bf16_cpp unsupported rot_size={rot_size}"
+    if rot_size == 256:
+        assert k % 256 == 0, f"w4a8_linear_i8_bf16_cpp rot_size=256 requires K%256==0, got K={k}"
+    assert w_sr.ndim == 2 and w_sr.is_contiguous() and w_sr.element_size() == 1, (
+        "w4a8_linear_i8_bf16_cpp requires contiguous 1-byte 2D w_sr [N, K/16]"
+    )
+    assert int(w_sr.shape[0]) >= n and int(w_sr.shape[1]) == k // 16, (
+        f"w4a8_linear_i8_bf16_cpp w_sr shape {tuple(w_sr.shape)} incompatible with N={n}, K={k}"
+    )
+    assert w_sc.dtype == torch.float32 and w_sc.is_contiguous() and int(w_sc.numel()) >= n, (
+        "w4a8_linear_i8_bf16_cpp requires contiguous float32 w_sc numel >= N"
+    )
+    assert w_cb.dtype == torch.float32 and w_cb.is_contiguous() and int(w_cb.numel()) >= 16, (
+        "w4a8_linear_i8_bf16_cpp requires contiguous float32 w_cb numel >= 16"
+    )
+    for name, t in (("w_sr", w_sr), ("w_sc", w_sc), ("w_cb", w_cb)):
+        assert t.device == dev, f"{name} device {t.device} != {dev}"
+    if reuse_x_i8:
+        assert x_i8_ws is not None and x_sc_ws is not None, (
+            "w4a8_linear_i8_bf16_cpp reuse_x_i8=True requires x_i8_ws and x_sc_ws"
+        )
+        m = int(x_i8_ws.shape[0]) if x_i8_ws.ndim == 2 else int(x_sc_ws.numel())
+        _require_buf(x_i8_ws, m * k, torch.int8, "x_i8_ws", device=dev)
+        _require_buf(x_sc_ws, m, torch.float32, "x_sc_ws", device=dev)
+        x_i8 = x_i8_ws.view(-1)[: m * k].view(m, k)
+        x_sc = x_sc_ws.view(-1)[:m]
+        x_ptr = int(x_bf16.data_ptr()) if x_bf16 is not None else 0
+    else:
+        assert (
+            x_bf16 is not None
+            and x_bf16.ndim == 2
+            and x_bf16.dtype == torch.bfloat16
+            and x_bf16.is_contiguous()
+            and x_bf16.device == dev
+            and int(x_bf16.shape[1]) == k
+        ), (
+            "w4a8_linear_i8_bf16_cpp requires contiguous 2D bfloat16 x_bf16 [M, K] on w_q device"
+        )
+        m = int(x_bf16.shape[0])
+        if x_i8_ws is not None:
+            _require_buf(x_i8_ws, m * k, torch.int8, "x_i8_ws", device=dev)
+            x_i8 = x_i8_ws.view(-1)[: m * k].view(m, k)
+        else:
+            x_i8 = torch.empty((m, k), dtype=torch.int8, device=dev)
+        if x_sc_ws is not None:
+            _require_buf(x_sc_ws, m, torch.float32, "x_sc_ws", device=dev)
+            x_sc = x_sc_ws.view(-1)[:m]
+        else:
+            x_sc = torch.empty((m,), dtype=torch.float32, device=dev)
+        x_ptr = int(x_bf16.data_ptr())
+    if beta != 0.0:
+        assert out_buf is not None, (
+            "w4a8_linear_i8_bf16_cpp beta != 0.0 requires out_buf for fused accumulation"
+        )
+    if out_buf is not None:
+        assert (
+            out_buf.is_contiguous()
+            and out_buf.dtype == torch.bfloat16
+            and out_buf.device == dev
+            and int(out_buf.numel()) >= m * n
+        ), (
+            "w4a8_linear_i8_bf16_cpp out_buf must be contiguous bfloat16 on same device with numel >= M*N"
+        )
+        out = out_buf.view(-1)[: m * n].view(m, n)
+    else:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    if m == 0 or n == 0:
+        return out
+    lib.magi2_w4a8_linear_i8_bf16(
+        x_ptr,
+        w_q.data_ptr(),
+        w_sr.data_ptr(),
+        w_sc.data_ptr(),
+        w_cb.data_ptr(),
+        x_i8.data_ptr(),
+        x_sc.data_ptr(),
+        out.data_ptr(),
+        int(m),
+        int(n),
+        int(k),
+        int(rot_size),
+        1 if reuse_x_i8 else 0,
+        float(beta),
+        _stream_ptr(dev),
+    )
+    return out
+
+
+def sage_attn_v4_mask_bytes(valid: int, hq: int) -> int:
+    """v0.6 Track F5b compact packed-bitmask size in bytes for cross-step sparse mask reuse."""
+    lib = get_lib()
+    if lib is None:
+        return 0
+    return int(lib.magi2_sage_attn_v4_mask_bytes(int(valid), int(hq)))
+
+
+def sage_attn_from_packed_qkv_d128_v2_cpp(
+    recv_qkv: Tensor,
+    sinks_f32: Tensor,
+    out_shd: Tensor,
+    workspace: Tensor,
+    valid: int,
+    q_cnt: int,
+    kv_cnt: int,
+    *,
+    ext_mask_bits: Optional[Tensor] = None,
+    mask_mode: int = 0,
+    kv_shared_reuse: bool = False,
+    out_h_lo: int = 0,
+    sm_scale: Optional[float] = None,
+    sparse_top_p: float = 1.0,
+    sparse_local_radius: int = 16,
+    sparse_protected_tail: int = 0,
+) -> None:
+    """v0.6 Track F5b packed-QKV SageAttention-2 v4 with optional cross-step sparse mask save/reuse."""
+    lib = get_lib()
+    assert lib is not None
+    assert mask_mode in (0, 1, 2), (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp mask_mode must be 0, 1 or 2; got {mask_mode}"
+    )
+    assert recv_qkv.is_contiguous() and out_shd.is_contiguous(), (
+        "sage_attn_from_packed_qkv_d128_v2_cpp requires contiguous recv_qkv and out_shd"
+    )
+    assert int(recv_qkv.shape[2]) == 128 and int(out_shd.shape[2]) == 128
+    assert recv_qkv.dtype == torch.bfloat16, (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp requires bfloat16 recv_qkv, got {recv_qkv.dtype}"
+    )
+    assert int(recv_qkv.shape[1]) == int(q_cnt) + 2 * int(kv_cnt), (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp recv_qkv.shape[1]={recv_qkv.shape[1]} "
+        f"!= q_cnt+2*kv_cnt={int(q_cnt) + 2 * int(kv_cnt)}"
+    )
+    assert int(sinks_f32.numel()) >= int(q_cnt), (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp sinks numel {sinks_f32.numel()} < q_cnt {q_cnt}"
+    )
+    out_h_tot = int(out_shd.shape[1])
+    if valid <= 0 or q_cnt <= 0:
+        return
+    assert out_h_lo >= 0 and out_h_lo + q_cnt <= out_h_tot, (
+        f"sage_attn_from_packed_qkv_d128_v2_cpp out_h slice [{out_h_lo},{out_h_lo + q_cnt}) "
+        f"exceeds out_h_tot={out_h_tot}"
+    )
+    assert int(recv_qkv.shape[0]) >= valid and int(out_shd.shape[0]) >= valid
+    if 0.0 < sparse_top_p < 1.0 and mask_mode != 0:
+        need_mask_bytes = sage_attn_v4_mask_bytes(valid, q_cnt)
+        assert (
+            ext_mask_bits is not None
+            and ext_mask_bits.is_cuda
+            and ext_mask_bits.device == recv_qkv.device
+            and ext_mask_bits.is_contiguous()
+            and ext_mask_bits.nbytes >= need_mask_bytes
+        ), (
+            "sage_attn_from_packed_qkv_d128_v2_cpp mask_mode != 0 requires contiguous CUDA "
+            f"ext_mask_bits on recv_qkv device with nbytes >= {need_mask_bytes}"
+        )
+    sinks = sinks_f32.float().contiguous()
+    if sm_scale is None:
+        sm_scale = 128.0 ** -0.5
+    ws_bytes = int(workspace.numel()) * int(workspace.element_size())
+    ext_ptr = int(ext_mask_bits.data_ptr()) if ext_mask_bits is not None else 0
+    ext_bytes = int(ext_mask_bits.nbytes) if ext_mask_bits is not None else 0
+    lib.magi2_sage_attn_from_packed_qkv_d128_v2(
+        recv_qkv.data_ptr(),
+        sinks.data_ptr(),
+        out_shd.data_ptr(),
+        workspace.data_ptr(),
+        ws_bytes,
+        ext_ptr,
+        ext_bytes,
+        int(mask_mode),
+        int(valid),
+        int(q_cnt),
+        int(kv_cnt),
+        1 if kv_shared_reuse else 0,
+        int(out_h_lo),
+        out_h_tot,
+        float(sm_scale),
+        float(sparse_top_p),
+        int(sparse_local_radius),
+        int(sparse_protected_tail),
+        _stream_ptr(recv_qkv.device),
+    )
+    return None

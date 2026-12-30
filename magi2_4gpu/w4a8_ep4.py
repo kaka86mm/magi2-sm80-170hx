@@ -332,12 +332,26 @@ class DistributedW4A8Magi2:
             and sm80_ext.sm80_moe_async_unpack_enabled()
             and (self._use_moe_v31 or self._use_moe_v32)
         )
+        # v0.6 Track F3/F4 toggles
+        self._use_moe_w4_fused: bool = bool(
+            sm80_ext.sm80_moe_w4_fused_enabled()
+            and self.moe_int8
+            and self._use_sm80_cpp
+        )
+        self._use_w4a8_cpp: bool = bool(
+            sm80_ext.sm80_w4a8_cpp_enabled() and self._use_sm80_cpp
+        )
         # v0.4 Track D3: zero-extra-VRAM split W_qkv ('qkv' default) / W_split ('all') startup-bubble hiding.
         self._split_proj_mode = (
             sm80_ext.sm80_split_proj_mode() if self._use_sm80_cpp else "off"
         )
         self._use_split_proj = self._split_proj_mode != "off"
         self._use_dual_island_a2a = False
+        # v0.6 Track F1 modality-aware mixed-precision cross-island A2A spans
+        self._a2a_video_ctx_id: Optional[int] = None
+        self._a2a_moe_v_span: Optional[tuple[list[int], list[int]]] = None
+        self._a2a_attn_v_span: Optional[tuple[list[int], list[int]]] = None
+        self._a2a_cur_rows: int = 0
         self._orig_parallel_fns: Optional[tuple] = None
         self._moe_hot_limit = max(16_384, min(48_000, self.token_chunk * 6))
 
@@ -400,6 +414,12 @@ class DistributedW4A8Magi2:
         # v0.5 Track E2 INT8-staged Tmp_h scratch (96 MiB int8 + fp16 group scales)
         self._moe_tmp_h_i8_scratch: Optional[Tensor] = None
         self._moe_tmp_h_sc_f16_scratch: Optional[Tensor] = None
+        # v0.6 Track F4 per-stream reusable W4A8 activation INT8 workspaces
+        self._w4a8_x_i8_ws_main: Optional[Tensor] = None
+        self._w4a8_x_sc_ws_main: Optional[Tensor] = None
+        self._w4a8_x_i8_ws_aux: Optional[Tensor] = None
+        self._w4a8_x_sc_ws_aux: Optional[Tensor] = None
+        self._w4a8_last_main_mk: Optional[tuple[int, int]] = None
         # v0.3 Track C2 fused INT8 v2 scratch & GPU batch-plan buffers
         self._moe_h_sc_grp256_scratch: Optional[Tensor] = None
         self._moe_plan_eids: Optional[Tensor] = None
@@ -408,6 +428,10 @@ class DistributedW4A8Magi2:
         self._moe_plan_meta: Optional[Tensor] = None
         # Track B2 reusable SageAttention workspace & zero-alloc A2A / e_ids pools
         self._sage_ws: Optional[Tensor] = None
+        # v0.6 Track F5b cross-step sparse block-mask cache
+        self._sage_mask_cache: dict[tuple[int, int], Tensor] = {}
+        self._sage_mask_saved_step: dict[tuple[int, int], int] = {}
+        self._sage_mask_key: Optional[tuple] = None
         self._a2a_pool: Optional[Tensor] = None
         self._eids_pin_ring: Optional[Tensor] = None
         self._eids_gpu_ring: Optional[Tensor] = None
@@ -421,6 +445,16 @@ class DistributedW4A8Magi2:
             torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
         )
         self._ev_unpack_done: Optional[torch.cuda.Event] = (
+            torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
+        )
+        # v0.6 Track F2 single-slot persistent offload buffer
+        self._single_slot_offload: bool = sm80_ext.sm80_single_slot_offload_enabled()
+        self._offload_slot_gpu: Optional[dict[str, Tensor]] = None
+        self._offload_slot_layer: Optional[int] = None
+        self._ev_offload_free: Optional[torch.cuda.Event] = (
+            torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
+        )
+        self._ev_offload_ready: Optional[torch.cuda.Event] = (
             torch.cuda.Event(enable_timing=False) if device.type == "cuda" else None
         )
 
@@ -468,8 +502,106 @@ class DistributedW4A8Magi2:
         self._pin_r_hist_idx = 0
         self._num_den_buf: Optional[Tensor] = None
 
-    def _a2a_async(self, recv: Tensor, send: Tensor, slot_id: int, *, is_h2s: bool = False) -> bool:
-        """Cross-island A2A enqueue: FP8 / INT8 grp128 per env mode, else exact BF16."""
+    def _refresh_a2a_video_spans(self, ctx, rows: int) -> None:
+        """v0.6 Track F1: cache per-rank video byte spans (modality & sequence order) once per step."""
+        if (
+            sm80_ext.sm80_a2a_fp8_mixed_mode() == "off"
+            or ctx is None
+            or not self._use_dual_island_a2a
+        ):
+            return
+        rows = int(rows)
+        if self._a2a_video_ctx_id == id(ctx) and self._a2a_cur_rows == rows:
+            return
+        sizes = getattr(ctx, "sizes", None)
+        if sizes:
+            v_len = max(0, min(int(sizes[0]), rows))
+        else:
+            v_len = rows
+        moe_lo, moe_hi = 0, v_len
+        if v_len == 0:
+            attn_lo, attn_hi = 0, 0
+        elif v_len == rows:
+            attn_lo, attn_hi = 0, rows
+        else:
+            inv_perm = getattr(ctx, "inv_perm", None)
+            if inv_perm is None:
+                attn_lo, attn_hi = 0, v_len
+            else:
+                is_vid = inv_perm.reshape(-1)[:rows] < v_len
+                bad = torch.nonzero(~is_vid, as_tuple=False).flatten().cpu().tolist()
+                best_lo, best_hi = 0, 0
+                prev = -1
+                for b in bad:
+                    if b - prev - 1 > best_hi - best_lo:
+                        best_lo, best_hi = prev + 1, b
+                    prev = b
+                if rows - prev - 1 > best_hi - best_lo:
+                    best_lo, best_hi = prev + 1, rows
+                attn_lo, attn_hi = best_lo, best_hi
+        if (
+            self.device.type == "cuda"
+            and dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
+            local = torch.tensor(
+                [moe_lo, moe_hi, attn_lo, attn_hi], dtype=torch.int64, device=self.device
+            )
+            gathered = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+            dist.all_gather(gathered, local)
+            vals = torch.stack(gathered, dim=0).cpu().tolist()
+            self._a2a_moe_v_span = ([int(v[0]) for v in vals], [int(v[1]) for v in vals])
+            self._a2a_attn_v_span = ([int(v[2]) for v in vals], [int(v[3]) for v in vals])
+        else:
+            self._a2a_moe_v_span = ([moe_lo], [moe_hi])
+            self._a2a_attn_v_span = ([attn_lo], [attn_hi])
+        self._a2a_video_ctx_id = id(ctx)
+        self._a2a_cur_rows = rows
+
+    def _a2a_mixed_params(self, recv: Tensor, send: Tensor, is_h2s: bool, order: str):
+        """v0.6 Track F1: compute 4-rank aligned byte spans for mixed-precision A2A, or None."""
+        mixed_mode = sm80_ext.sm80_a2a_fp8_mixed_mode()
+        use_mixed = (mixed_mode == "all") or (mixed_mode == "h2s" and is_h2s)
+        if (
+            use_mixed
+            and send.dtype == torch.bfloat16
+            and recv.dtype == torch.bfloat16
+            and (recv.nbytes % 4 == 0)
+            and self._a2a_cur_rows > 0
+        ):
+            q_bytes = recv.nbytes // 4
+            if q_bytes % 256 != 0:
+                return None
+            span = self._a2a_moe_v_span if order == "moe" else self._a2a_attn_v_span
+            if (
+                span is not None
+                and len(span[0]) == 4
+                and len(span[1]) == 4
+                and (q_bytes % self._a2a_cur_rows == 0)
+            ):
+                row_bytes = q_bytes // self._a2a_cur_rows
+                offs: list[int] = []
+                lens: list[int] = []
+                for k in range(4):
+                    raw_lo = int(span[0][k]) * row_bytes
+                    raw_hi = int(span[1][k]) * row_bytes
+                    off_k = (raw_lo + 15) & ~15
+                    len_k = ((raw_hi - off_k) & ~255) if raw_hi > off_k else 0
+                    offs.append(off_k)
+                    lens.append(len_k)
+                return offs, lens
+        return None
+
+    def _a2a_async(
+        self, recv: Tensor, send: Tensor, slot_id: int, *, is_h2s: bool = False, order: str = "attn"
+    ) -> bool:
+        """Cross-island A2A enqueue: mixed-FP8 / FP8 / INT8 grp128 per env mode, else exact BF16."""
+        mixed = self._a2a_mixed_params(recv, send, is_h2s, order)
+        if mixed is not None:
+            return sm80_ext.dual_island_all_to_all_async_fp8_mixed(
+                recv, send, slot_id, mixed[0], mixed[1], is_h2s=is_h2s
+            )
         fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
         use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
         if (
@@ -492,8 +624,15 @@ class DistributedW4A8Magi2:
             return sm80_ext.dual_island_all_to_all_async_i8(recv, send, slot_id)
         return sm80_ext.dual_island_all_to_all_async(recv, send, slot_id)
 
-    def _a2a_sync(self, recv: Tensor, send: Tensor, *, is_h2s: bool = False) -> bool:
-        """Cross-island A2A sync: FP8 / INT8 grp128 per env mode, else exact BF16."""
+    def _a2a_sync(
+        self, recv: Tensor, send: Tensor, *, is_h2s: bool = False, order: str = "attn"
+    ) -> bool:
+        """Cross-island A2A sync: mixed-FP8 / FP8 / INT8 grp128 per env mode, else exact BF16."""
+        mixed = self._a2a_mixed_params(recv, send, is_h2s, order)
+        if mixed is not None:
+            return sm80_ext.dual_island_all_to_all_fp8_mixed(
+                recv, send, mixed[0], mixed[1], is_h2s=is_h2s
+            )
         fp8_mode = sm80_ext.sm80_a2a_fp8_mode()
         use_fp8 = (fp8_mode == "all") or (fp8_mode == "h2s" and is_h2s)
         if (
@@ -581,6 +720,10 @@ class DistributedW4A8Magi2:
 
         if self.moe_int8 and self._use_sm80_cpp:
             # Track B1/C2/D1 INT8 scratch (never allocate 393 MiB _moe_gu_out_scratch in this mode!)
+            use_w4_fused = bool(
+                self._use_moe_w4_fused
+                and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
+            )
             need_hx = s_len * d_head
             if (
                 self._moe_head_x_i8_scratch is None
@@ -588,25 +731,34 @@ class DistributedW4A8Magi2:
             ):
                 self._moe_head_x_i8_scratch = torch.empty((need_hx,), dtype=torch.int8, device=dev)
                 self._moe_head_x_sc_scratch = torch.empty((s_len,), dtype=torch.float32, device=dev)
-            need_w = epb * (2 * d_expert) * d_head
-            if self._moe_w_i8_scratch is None or self._moe_w_i8_scratch.numel() < need_w:
-                self._moe_w_i8_scratch = torch.empty((need_w,), dtype=torch.int8, device=dev)
-            if self._use_moe_async_unpack:
-                # Pre-allocate the async W_down unpack destination on first MoE use so steady-state
-                # VRAM is stable; _decide_cache_vram() reserves the same bytes via wdn_reserve when
-                # this scratch is still None at the initial cache decision.
-                need_wdn_pre = epb * d_head * d_expert
-                if (
-                    self._moe_wdn_i8_scratch is None
-                    or self._moe_wdn_i8_scratch.numel() < need_wdn_pre
-                ):
-                    self._moe_wdn_i8_scratch = torch.empty(
-                        (need_wdn_pre,), dtype=torch.int8, device=dev
-                    )
+            if not use_w4_fused:
+                need_w = epb * (2 * d_expert) * d_head
+                if self._moe_w_i8_scratch is None or self._moe_w_i8_scratch.numel() < need_w:
+                    self._moe_w_i8_scratch = torch.empty((need_w,), dtype=torch.int8, device=dev)
+                if self._use_moe_async_unpack:
+                    # Pre-allocate the async W_down unpack destination on first MoE use so steady-state
+                    # VRAM is stable; _decide_cache_vram() reserves the same bytes via wdn_reserve when
+                    # this scratch is still None at the initial cache decision.
+                    need_wdn_pre = epb * d_head * d_expert
+                    if (
+                        self._moe_wdn_i8_scratch is None
+                        or self._moe_wdn_i8_scratch.numel() < need_wdn_pre
+                    ):
+                        self._moe_wdn_i8_scratch = torch.empty(
+                            (need_wdn_pre,), dtype=torch.int8, device=dev
+                        )
             need_h = hot_limit * d_expert
             if self._moe_h_i8_scratch is None or self._moe_h_i8_scratch.numel() < need_h:
                 self._moe_h_i8_scratch = torch.empty((need_h,), dtype=torch.int8, device=dev)
-            if self._use_moe_v3 or self._use_moe_v2:
+            if use_w4_fused:
+                # v0.6 Track F3: only Tmp_h_bf16 + Out_h_i8 + Out_h_scales needed (0 W_i8 scratch!)
+                if self._moe_h_sc_scratch is None or self._moe_h_sc_scratch.numel() < hot_limit:
+                    self._moe_h_sc_scratch = torch.empty(
+                        (hot_limit,), dtype=torch.float32, device=dev
+                    )
+                if self._moe_hrot_scratch is None or self._moe_hrot_scratch.numel() < need_h:
+                    self._moe_hrot_scratch = torch.empty((need_h,), dtype=torch.bfloat16, device=dev)
+            if not use_w4_fused and (self._use_moe_v3 or self._use_moe_v2):
                 # v0.3/v0.4 Track C2/D1: per-256-block H scales + reusable GPU batch-plan buffers.
                 need_h_sc = hot_limit * (d_expert // 256)
                 if (
@@ -628,7 +780,9 @@ class DistributedW4A8Magi2:
                     )
                 if self._moe_plan_ntiles is None:
                     self._moe_plan_ntiles = torch.empty((1,), dtype=torch.int32, device=dev)
-            if self._use_moe_v3:
+            if use_w4_fused:
+                pass
+            elif self._use_moe_v3:
                 # v0.4 Track D1: ~250 MiB VRAM saved vs v0.2 — NO _moe_hrot_scratch (192 MiB BF16),
                 # NO _moe_x_i8_scratch/_moe_x_sc_scratch (24 MiB), NO _moe_x_scratch (48 MiB BF16 dn_out).
                 # Only w_gu (32 MiB @ epb=16) + w_dn (16 MiB @ epb=16) resident for L2-hot sequential use.
@@ -803,6 +957,16 @@ class DistributedW4A8Magi2:
             isinstance(t, Tensor) and t.is_cuda for t in self._prefetched_gpu.values()
         )
         self._prefetched_gpu = None
+        # v0.6 F2/F4/F5b: keep _offload_slot_gpu allocated for reuse; just reset slot state.
+        self._offload_slot_layer = None
+        self._a2a_video_ctx_id = None
+        self._a2a_moe_v_span = None
+        self._a2a_attn_v_span = None
+        self._a2a_cur_rows = 0
+        self._w4a8_last_main_mk = None
+        self._sage_mask_cache.clear()
+        self._sage_mask_saved_step.clear()
+        self._sage_mask_key = None
         cleared_cuda = prefetched_cuda or any(
             isinstance(t, Tensor) and t.is_cuda
             for t in (
@@ -829,9 +993,57 @@ class DistributedW4A8Magi2:
         if cleared_cuda and self.device.type == "cuda":
             torch.cuda.empty_cache()
 
+    def _init_offload_slot_gpu(self) -> None:
+        """v0.6 Track F2: pre-allocate ONE persistent GPU offload slot from the first offloaded layer."""
+        if not self._single_slot_offload or self._offload_slot_gpu is not None:
+            return
+        off_layers = [
+            li for li in self._moe_packs if not self._moe_is_resident.get(li, True)
+        ]
+        if not off_layers:
+            return
+        cpu_pack = self._moe_packs[off_layers[0]]
+        dev = self.device
+        slot: dict[str, Tensor] = {}
+        for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
+            src = cpu_pack[k]
+            slot[k] = torch.empty(src.shape, dtype=src.dtype, device=dev)
+        slot["gu_cb"] = cpu_pack["gu_cb"]
+        slot["dn_cb"] = cpu_pack["dn_cb"]
+        self._offload_slot_gpu = slot
+        self._offload_slot_layer = None
+
     def _enqueue_prefetch(self, next_layer_idx: int) -> None:
         if next_layer_idx not in self._moe_packs or self._moe_is_resident.get(next_layer_idx, True):
             return
+        if self._single_slot_offload:
+            if self._offload_slot_gpu is None:
+                self._init_offload_slot_gpu()
+            if self._offload_slot_gpu is not None:
+                if self._offload_slot_layer == next_layer_idx:
+                    return
+                cpu_pack = self._moe_packs[next_layer_idx]
+                slot = self._offload_slot_gpu
+                if self._copy_stream is not None:
+                    with torch.cuda.stream(self._copy_stream):
+                        if (
+                            self._offload_slot_layer is not None
+                            and self._ev_offload_free is not None
+                        ):
+                            self._copy_stream.wait_event(self._ev_offload_free)
+                        for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
+                            slot[k].copy_(cpu_pack[k], non_blocking=True)
+                        slot["gu_cb"] = cpu_pack["gu_cb"]
+                        slot["dn_cb"] = cpu_pack["dn_cb"]
+                        if self._ev_offload_ready is not None:
+                            self._ev_offload_ready.record(self._copy_stream)
+                else:
+                    for k in ("gu_q", "gu_sr", "gu_sc", "dn_q", "dn_sr", "dn_sc"):
+                        slot[k].copy_(cpu_pack[k], non_blocking=False)
+                    slot["gu_cb"] = cpu_pack["gu_cb"]
+                    slot["dn_cb"] = cpu_pack["dn_cb"]
+                self._offload_slot_layer = next_layer_idx
+                return
         if self._prefetched_layer == next_layer_idx and self._prefetched_gpu is not None:
             return
         cpu_pack = self._moe_packs[next_layer_idx]
@@ -861,6 +1073,19 @@ class DistributedW4A8Magi2:
             self._enqueue_prefetch(layer_idx + 1)
             return self._moe_packs[layer_idx], False
 
+        if self._single_slot_offload:
+            if self._offload_slot_gpu is None:
+                self._init_offload_slot_gpu()
+            if self._offload_slot_layer != layer_idx:
+                self._enqueue_prefetch(layer_idx)
+            cur_s = torch.cuda.current_stream(self.device)
+            if self._copy_stream is not None:
+                if self._ev_offload_ready is not None:
+                    cur_s.wait_event(self._ev_offload_ready)
+                else:
+                    cur_s.wait_stream(self._copy_stream)
+            return self._offload_slot_gpu, True
+
         if self._prefetched_layer != layer_idx or self._prefetched_gpu is None:
             self._enqueue_prefetch(layer_idx)
         gpu_pack = self._prefetched_gpu
@@ -877,6 +1102,152 @@ class DistributedW4A8Magi2:
         self._prefetched_gpu = None
         self._enqueue_prefetch(layer_idx + 1)
         return gpu_pack, True
+
+    def _release_moe_gpu_pack(self, layer_idx: int, release_after: bool) -> None:
+        """v0.6 Track F2: record slot-free event and immediately prefetch layer_idx+1 into the single slot."""
+        if release_after and self._single_slot_offload and self._offload_slot_gpu is not None:
+            if self._ev_offload_free is not None and self.device.type == "cuda":
+                cur_s = torch.cuda.current_stream(self.device)
+                self._ev_offload_free.record(cur_s)
+            self._enqueue_prefetch(layer_idx + 1)
+
+    def _get_w4a8_act_ws(self, m: int, k: int) -> tuple[Tensor, Tensor]:
+        """v0.6 Track F4: per-stream reusable W4A8 activation INT8 workspace (aux never aliases MoE scratch)."""
+        m = int(m)
+        k = int(k)
+        on_aux = False
+        if self.device.type == "cuda" and self._aux_stream is not None:
+            on_aux = torch.cuda.current_stream(self.device) == self._aux_stream
+        if on_aux:
+            if self._w4a8_x_i8_ws_aux is None or self._w4a8_x_i8_ws_aux.numel() < m * k:
+                self._w4a8_x_i8_ws_aux = torch.empty(
+                    (max(1, m * k),), dtype=torch.int8, device=self.device
+                )
+            if self._w4a8_x_sc_ws_aux is None or self._w4a8_x_sc_ws_aux.numel() < m:
+                self._w4a8_x_sc_ws_aux = torch.empty(
+                    (max(1, m),), dtype=torch.float32, device=self.device
+                )
+            return (
+                self._w4a8_x_i8_ws_aux.view(-1)[: m * k].view(m, k),
+                self._w4a8_x_sc_ws_aux.view(-1)[:m],
+            )
+        if self._w4a8_x_sc_ws_main is None or self._w4a8_x_sc_ws_main.numel() < m:
+            self._w4a8_x_sc_ws_main = torch.empty(
+                (max(1, m),), dtype=torch.float32, device=self.device
+            )
+        if self._moe_hrot_scratch is not None and self._moe_hrot_scratch.nbytes >= m * k:
+            i8 = self._moe_hrot_scratch.view(torch.int8)[: m * k].view(m, k)
+            return i8, self._w4a8_x_sc_ws_main.view(-1)[:m]
+        if self._w4a8_x_i8_ws_main is None or self._w4a8_x_i8_ws_main.numel() < m * k:
+            self._w4a8_x_i8_ws_main = torch.empty(
+                (max(1, m * k),), dtype=torch.int8, device=self.device
+            )
+        return (
+            self._w4a8_x_i8_ws_main.view(-1)[: m * k].view(m, k),
+            self._w4a8_x_sc_ws_main.view(-1)[:m],
+        )
+
+    def _linear_video_w4a8_cpp(
+        self,
+        rows: Tensor,
+        q: Tensor,
+        sr: Tensor,
+        sc: Tensor,
+        cb: Tensor,
+        rot: int,
+        *,
+        reuse_x_i8: bool = False,
+        out_buf: Optional[Tensor] = None,
+        beta: float = 0.0,
+    ) -> Tensor:
+        """v0.6 Track F4 native SM80 W4A8 INT8 dense linear wrapper with per-stream workspace."""
+        rows_c = rows if rows.is_contiguous() else rows.contiguous()
+        m = int(rows_c.shape[0])
+        k = int(q.shape[1]) * 2
+        n = int(q.shape[0])
+        x_i8, x_sc = self._get_w4a8_act_ws(m, k)
+        valid_out = (
+            out_buf is not None
+            and out_buf.is_contiguous()
+            and out_buf.dtype == torch.bfloat16
+            and out_buf.device == q.device
+            and out_buf.numel() >= m * n
+        )
+        if beta != 0.0 and not valid_out:
+            raise RuntimeError(
+                "_linear_video_w4a8_cpp beta accumulation requires valid contiguous bf16 out_buf"
+            )
+        use_out = out_buf if valid_out else None
+        res = sm80_ext.w4a8_linear_i8_bf16_cpp(
+            rows_c,
+            q.contiguous(),
+            sr.contiguous(),
+            sc.contiguous(),
+            cb.contiguous(),
+            rot_size=int(rot),
+            reuse_x_i8=bool(reuse_x_i8),
+            beta=float(beta),
+            x_i8_ws=x_i8,
+            x_sc_ws=x_sc,
+            out_buf=use_out,
+        )
+        if not reuse_x_i8:
+            on_aux = (
+                self.device.type == "cuda"
+                and self._aux_stream is not None
+                and torch.cuda.current_stream(self.device) == self._aux_stream
+            )
+            if not on_aux:
+                self._w4a8_last_main_mk = (m, k)
+        if out_buf is not None and res.data_ptr() != out_buf.data_ptr():
+            out_buf.copy_(res)
+            return out_buf
+        return res
+
+    def _sage_mask_plan(
+        self,
+        ctx,
+        layer_idx: int,
+        ci: int,
+        q_cnt: int,
+        top_p: float,
+        loc_rad: int,
+        prot_tail: int,
+    ) -> tuple[int, Optional[Tensor]]:
+        """v0.6 Track F5b: decide sparse block-mask save/reuse mode and cached packed-mask buffer."""
+        mask_key = (
+            int(ctx.valid),
+            round(float(top_p), 5),
+            int(loc_rad),
+            int(prot_tail),
+            int(q_cnt),
+        )
+        if self._sage_mask_key != mask_key:
+            self._sage_mask_cache.clear()
+            self._sage_mask_saved_step.clear()
+            self._sage_mask_key = mask_key
+        start_s = sm80_ext.sm80_sage_mask_reuse_start()
+        interval = sm80_ext.sm80_sage_mask_reuse_interval()
+        ckey = (int(layer_idx), int(ci))
+        if self._step_idx < start_s:
+            return 0, None
+        saved_step = self._sage_mask_saved_step.get(ckey, -9999)
+        if ckey not in self._sage_mask_cache or (self._step_idx - saved_step) >= interval:
+            nbytes = sm80_ext.sage_attn_v4_mask_bytes(int(ctx.valid), int(q_cnt))
+            if nbytes <= 0:
+                return 0, None
+            buf = self._sage_mask_cache.get(ckey)
+            if (
+                buf is None
+                or buf.numel() < nbytes
+                or not buf.is_cuda
+                or buf.device != self.device
+            ):
+                buf = torch.empty((nbytes,), dtype=torch.uint8, device=self.device)
+                self._sage_mask_cache[ckey] = buf
+            self._sage_mask_saved_step[ckey] = self._step_idx
+            return 1, buf
+        return 2, self._sage_mask_cache[ckey]
 
     def _bind_quantized_linear(
         self,
@@ -902,6 +1273,28 @@ class DistributedW4A8Magi2:
         cb_f = cb.float() if cb is not None else None
         ck = self._ck
         use_ck = self.linear_mode == "hybrid" and ck is not None and q.is_cuda
+
+        def _w4a8_ok(rows: Tensor, qp: Tensor, srp: Tensor) -> bool:
+            if not (self._use_w4a8_cpp and use_ck and not self._force_w4a16):
+                return False
+            if not (gs == 16 and rot in (0, 256) and cb_f is not None):
+                return False
+            if not (rows.is_cuda and rows.ndim == 2 and rows.dtype == torch.bfloat16):
+                return False
+            if srp.element_size() != 1 or not qp.is_cuda:
+                return False
+            k = int(qp.shape[1]) * 2
+            if k < 128 or k % 64 != 0 or int(rows.shape[1]) != k:
+                return False
+            if rot == 256 and k % 256 != 0:
+                return False
+            return True
+
+        def _clear_w4a8_main_mk() -> None:
+            if self.device.type == "cuda" and self._aux_stream is not None:
+                if torch.cuda.current_stream(self.device) == self._aux_stream:
+                    return
+            self._w4a8_last_main_mk = None
 
         # v0.4 Track D3: zero-extra-VRAM split W_qkv ('qkv'/'all') / W_split ('all' only).
         if self._use_split_proj and bits == 4 and mod.num_modality == 1:
@@ -954,9 +1347,31 @@ class DistributedW4A8Magi2:
 
                 def _make_part_fwd(qp: Tensor, srp: Tensor, scp: Tensor):
                     def _linear_video_p(
-                        rows: Tensor, out_buf: Optional[Tensor] = None
+                        rows: Tensor,
+                        out_buf: Optional[Tensor] = None,
+                        *,
+                        reuse_x_i8: bool = False,
                     ) -> Tensor:
                         if use_ck and not self._force_w4a16:
+                            if _w4a8_ok(rows, qp, srp):
+                                do_reuse = bool(
+                                    reuse_x_i8
+                                    and int(rows.shape[0]) > 0
+                                    and self._w4a8_last_main_mk
+                                    == (int(rows.shape[0]), int(qp.shape[1]) * 2)
+                                )
+                                return self._linear_video_w4a8_cpp(
+                                    rows,
+                                    qp,
+                                    srp,
+                                    scp,
+                                    cb_f,
+                                    rot,
+                                    reuse_x_i8=do_reuse,
+                                    out_buf=out_buf,
+                                    beta=0.0,
+                                )
+                            _clear_w4a8_main_mk()
                             res = ck.w4a8_int8_linear(
                                 rows,
                                 qp,
@@ -975,7 +1390,12 @@ class DistributedW4A8Magi2:
                             rows, qp, srp, scp, cb_f, gs, rot, w4a8_ops, out_buf=out_buf
                         )
 
-                    def _fwd_p(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
+                    def _fwd_p(
+                        x: Tensor,
+                        sizes: Optional[list[int]] = None,
+                        *,
+                        reuse_x_i8: bool = False,
+                    ) -> Tensor:
                         if self._force_w4a16 or not use_ck:
                             return _triton_w4a16_linear(
                                 x, qp, srp, scp, cb_f, gs, rot, w4a8_ops
@@ -989,7 +1409,9 @@ class DistributedW4A8Magi2:
                                 )
                             if v_len < x.shape[0]:
                                 out = x.new_empty(x.shape[0], qp.shape[0])
-                                _linear_video_p(x[:v_len], out_buf=out[:v_len])
+                                _linear_video_p(
+                                    x[:v_len], out_buf=out[:v_len], reuse_x_i8=reuse_x_i8
+                                )
                                 _triton_w4a16_linear(
                                     x[v_len:],
                                     qp,
@@ -1002,6 +1424,7 @@ class DistributedW4A8Magi2:
                                     out_buf=out[v_len:],
                                 )
                                 return out
+                            return _linear_video_p(x, reuse_x_i8=reuse_x_i8)
                         return _linear_video_p(x)
 
                     return _fwd_p
@@ -1013,7 +1436,9 @@ class DistributedW4A8Magi2:
 
                 def _fwd_split(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
                     c0 = _fwd_part0(x, sizes)
-                    c1 = _fwd_part1(x, sizes)
+                    c1 = _fwd_part1(
+                        x, sizes, reuse_x_i8=self._use_w4a8_cpp
+                    )
                     out = x.new_empty((x.shape[0], n_rows))
                     out.index_copy_(1, idx_c0, c0)
                     out.index_copy_(1, idx_rest, c1)
@@ -1073,6 +1498,18 @@ class DistributedW4A8Magi2:
                         rows: Tensor, out_buf: Optional[Tensor] = None
                     ) -> Tensor:
                         if use_ck and not self._force_w4a16:
+                            if _w4a8_ok(rows, qp, srp):
+                                return self._linear_video_w4a8_cpp(
+                                    rows,
+                                    qp,
+                                    srp,
+                                    sc,
+                                    cb_f,
+                                    rot,
+                                    out_buf=out_buf,
+                                    beta=0.0,
+                                )
+                            _clear_w4a8_main_mk()
                             res = ck.w4a8_int8_linear(
                                 rows,
                                 qp,
@@ -1091,7 +1528,62 @@ class DistributedW4A8Magi2:
                             rows, qp, srp, sc, cb_f, gs, rot, w4a8_ops, out_buf=out_buf
                         )
 
-                    def _fwd_p(x: Tensor, sizes: Optional[list[int]] = None) -> Tensor:
+                    def _fwd_p(
+                        x: Tensor,
+                        sizes: Optional[list[int]] = None,
+                        *,
+                        accum_out: Optional[Tensor] = None,
+                    ) -> Tensor:
+                        if accum_out is not None:
+                            if self._force_w4a16 or not use_ck:
+                                res = _triton_w4a16_linear(
+                                    x, qp, srp, sc, cb_f, gs, rot, w4a8_ops
+                                )
+                                accum_out.add_(res)
+                                return accum_out
+                            v_len = self._cur_v_len
+                            if v_len is not None and self._cur_total_s == x.shape[0]:
+                                if v_len <= 0:
+                                    res = _triton_w4a16_linear(
+                                        x, qp, srp, sc, cb_f, gs, rot, w4a8_ops
+                                    )
+                                    accum_out.add_(res)
+                                    return accum_out
+                                if v_len < x.shape[0]:
+                                    if _w4a8_ok(x[:v_len], qp, srp):
+                                        self._linear_video_w4a8_cpp(
+                                            x[:v_len],
+                                            qp,
+                                            srp,
+                                            sc,
+                                            cb_f,
+                                            rot,
+                                            out_buf=accum_out[:v_len],
+                                            beta=1.0,
+                                        )
+                                    else:
+                                        accum_out[:v_len].add_(_linear_video_p(x[:v_len]))
+                                    res_a = _triton_w4a16_linear(
+                                        x[v_len:], qp, srp, sc, cb_f, gs, rot, w4a8_ops
+                                    )
+                                    accum_out[v_len:].add_(res_a)
+                                    return accum_out
+                                if _w4a8_ok(x, qp, srp):
+                                    self._linear_video_w4a8_cpp(
+                                        x,
+                                        qp,
+                                        srp,
+                                        sc,
+                                        cb_f,
+                                        rot,
+                                        out_buf=accum_out,
+                                        beta=1.0,
+                                    )
+                                    return accum_out
+                                accum_out.add_(_linear_video_p(x))
+                                return accum_out
+                            accum_out.add_(_linear_video_p(x))
+                            return accum_out
                         if self._force_w4a16 or not use_ck:
                             return _triton_w4a16_linear(
                                 x, qp, srp, sc, cb_f, gs, rot, w4a8_ops
@@ -1131,7 +1623,7 @@ class DistributedW4A8Magi2:
                     y = _fwd_012(x_012, sizes)
                     del x_012
                     x_3 = x.index_select(1, idx_x3).contiguous()
-                    y.add_(_fwd_3(x_3, sizes))
+                    _fwd_3(x_3, sizes, accum_out=y)
                     del x_3
                     return y
 
@@ -1143,6 +1635,11 @@ class DistributedW4A8Magi2:
             rows: Tensor, q_: Tensor, sr_: Tensor, sc_: Tensor, out_buf: Optional[Tensor] = None
         ) -> Tensor:
             if use_ck and not self._force_w4a16:
+                if _w4a8_ok(rows, q_, sr_):
+                    return self._linear_video_w4a8_cpp(
+                        rows, q_, sr_, sc_, cb_f, rot, out_buf=out_buf, beta=0.0
+                    )
+                _clear_w4a8_main_mk()
                 res = ck.w4a8_int8_linear(
                     rows,
                     q_,
@@ -1311,13 +1808,18 @@ class DistributedW4A8Magi2:
                             sm80_ext.moe_extract_head_s2h_cpp(
                                 x_h0.view(s_rows, 4, d_head), s_in_pool[0], 0
                             )
-                            if not self._a2a_async(r_in_pool[0], s_in_pool[0], 0):
+                            if not self._a2a_async(
+                                r_in_pool[0], s_in_pool[0], 0, order="moe"
+                            ):
                                 raise RuntimeError(
                                     "Dual-Island async A2A unavailable (MoE S2H slot 0)"
                                 )
                             x_h0 = None
 
-                            x_rest = split_pair[1](x_norm)
+                            if self._use_w4a8_cpp:
+                                x_rest = split_pair[1](x_norm, reuse_x_i8=True)
+                            else:
+                                x_rest = split_pair[1](x_norm)
                             # Start shared/modality FFN on aux_s AFTER split_linear finishes so it
                             # never steals SMs from split_linear, overlapped with Heads 0-3 MoE.
                             aux_s.wait_stream(main_s)
@@ -1330,7 +1832,9 @@ class DistributedW4A8Magi2:
                             sm80_ext.moe_extract_head_s2h_cpp(
                                 x_rest.view(s_rows, 12, d_head), s_in_pool[1], 0
                             )
-                            if not self._a2a_async(r_in_pool[1], s_in_pool[1], 1):
+                            if not self._a2a_async(
+                                r_in_pool[1], s_in_pool[1], 1, order="moe"
+                            ):
                                 raise RuntimeError(
                                     "Dual-Island async A2A unavailable (MoE S2H slot 1)"
                                 )
@@ -1345,7 +1849,7 @@ class DistributedW4A8Magi2:
                                 if drop_x:
                                     x_rest = None
                                 rb = r_in_pool[idx % 3]
-                                if not self._a2a_async(rb, sb, idx):
+                                if not self._a2a_async(rb, sb, idx, order="moe"):
                                     raise RuntimeError(
                                         f"Dual-Island async A2A unavailable (MoE S2H slot {idx})"
                                     )
@@ -1370,7 +1874,7 @@ class DistributedW4A8Magi2:
                                     x_sp = None
                                     x_shd = None
                                 rb = r_in_pool[idx % 3]
-                                if not self._a2a_async(rb, sb, idx):
+                                if not self._a2a_async(rb, sb, idx, order="moe"):
                                     raise RuntimeError(
                                         f"Dual-Island async A2A unavailable (MoE S2H slot {idx})"
                                     )
@@ -1414,7 +1918,9 @@ class DistributedW4A8Magi2:
                                     s_out.view(4 * s_rows, d_head),
                                 )
                                 r_out = r_out_pool[h & 1]
-                                if not self._a2a_async(r_out, s_out, 4 + h, is_h2s=True):
+                                if not self._a2a_async(
+                                    r_out, s_out, 4 + h, is_h2s=True, order="moe"
+                                ):
                                     raise RuntimeError("Dual-Island async A2A unavailable (MoE H2S)")
                             if merge_k_pair is None:
                                 if out_shd is None:
@@ -1427,6 +1933,7 @@ class DistributedW4A8Magi2:
                                     sm80_ext.dual_island_all_to_all_wait(4 + h, self.device)
                                     sm80_ext.moe_insert_head_h2s_cpp(r_out_pool[h & 1], out_shd, h)
                         finally:
+                            self._release_moe_gpu_pack(layer_idx, release_after)
                             if release_after:
                                 del pack
                         if split_pair is not None:
@@ -1446,7 +1953,7 @@ class DistributedW4A8Magi2:
                                 (s_rows, 4, d_head), dtype=torch.bfloat16, device=self.device
                             )
                             sm80_ext.moe_insert_head_h2s_cpp(r_out_pool[1], out_3, 0)
-                            routed.add_(merge_k_pair[1](out_3.view(s_rows, -1)))
+                            merge_k_pair[1](out_3.view(s_rows, -1), accum_out=routed)
                             del out_3
                             routed.add_(aux_out)
                             del aux_out
@@ -1751,7 +2258,90 @@ class DistributedW4A8Magi2:
                     sub_toks = sorted_toks[tok_offset : tok_offset + n_tok]
                     sub_wts = sorted_wts[tok_offset : tok_offset + n_tok]
                     tok_offset += n_tok
-                    if self._use_moe_v2:
+                    use_w4_fused = bool(
+                        self._use_moe_w4_fused
+                        and not (self._use_moe_v2 or self._use_moe_v3 or self._use_moe_v32)
+                    )
+                    if use_w4_fused:
+                        # v0.6 Track F3: fused on-the-fly W4A8->INT8 MoE (0 unpack_w4a8_to_i8 calls!)
+                        e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
+                        if n_tok <= hot_limit:
+                            tile_table = build_tile_table_bm64_fast(batch_counts, dev, bm=128)
+                            if int(tile_table.shape[0]) == 0:
+                                continue
+                            h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+                                head_x_i8,
+                                head_x_sc,
+                                gu_q,
+                                gu_sr,
+                                gu_sc,
+                                gu_cb,
+                                e_ids,
+                                tile_table,
+                                tok_idx=sub_toks,
+                                tmp_h_bf16=self._moe_hrot_scratch,
+                                out_h_i8=self._moe_h_i8_scratch,
+                                out_h_scales=self._moe_h_sc_scratch,
+                            )
+                            sm80_ext.moe_down_scatter_w4_64x256_pertok_cpp(
+                                h_i8,
+                                h_sc,
+                                dn_q,
+                                dn_sr,
+                                dn_sc,
+                                dn_cb,
+                                e_ids,
+                                tile_table,
+                                out_buf=out_h_f32,
+                                tok_idx=sub_toks,
+                                wts=sub_wts,
+                            )
+                        else:
+                            for s_off in range(0, n_tok, hot_limit):
+                                s_end = min(s_off + hot_limit, n_tok)
+                                sl_toks = sub_toks[s_off:s_end]
+                                sl_wts = sub_wts[s_off:s_end]
+                                if s_off == 0 and s_end == n_tok:
+                                    s_counts = batch_counts
+                                else:
+                                    s_counts = []
+                                    cursor = 0
+                                    for n in batch_counts:
+                                        s_counts.append(
+                                            max(0, min(cursor + n, s_end) - max(cursor, s_off))
+                                        )
+                                        cursor += n
+                                tile_table = build_tile_table_bm64_fast(s_counts, dev, bm=128)
+                                if int(tile_table.shape[0]) == 0:
+                                    continue
+                                h_i8, h_sc = sm80_ext.moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+                                    head_x_i8,
+                                    head_x_sc,
+                                    gu_q,
+                                    gu_sr,
+                                    gu_sc,
+                                    gu_cb,
+                                    e_ids,
+                                    tile_table,
+                                    tok_idx=sl_toks,
+                                    tmp_h_bf16=self._moe_hrot_scratch,
+                                    out_h_i8=self._moe_h_i8_scratch,
+                                    out_h_scales=self._moe_h_sc_scratch,
+                                )
+                                sm80_ext.moe_down_scatter_w4_64x256_pertok_cpp(
+                                    h_i8,
+                                    h_sc,
+                                    dn_q,
+                                    dn_sr,
+                                    dn_sc,
+                                    dn_cb,
+                                    e_ids,
+                                    tile_table,
+                                    out_buf=out_h_f32,
+                                    tok_idx=sl_toks,
+                                    wts=sl_wts,
+                                )
+                    elif self._use_moe_v2:
                         # v0.3 Track C2: exact BM=128 tile table (0 GPU plan launch overhead, 0 dummy CTAs)
                         # + L2-friendly sequential unpack when n_tok <= hot_limit.
                         e_ids, batch_counts = self._select_batch_eids(base, lo, hi, c_slice)
@@ -2327,6 +2917,52 @@ class DistributedW4A8Magi2:
             )
             split_pair = getattr(attn.linear_qkv, "_fwd_split_pair", None)
             proj_k_pair = getattr(attn.linear_proj, "_fwd_split_k_pair", None)
+
+            def _call_sage_packed(
+                recv_c: Tensor,
+                sinks_c: Tensor,
+                out_c: Tensor,
+                q_cnt: int,
+                kv_cnt: int,
+                ci: int,
+            ) -> None:
+                if sparse_on and sm80_ext.sm80_sage_mask_reuse_enabled():
+                    mask_mode, mbuf = self._sage_mask_plan(
+                        ctx, layer_idx, ci, q_cnt, top_p, loc_rad, prot_tail
+                    )
+                    if mask_mode != 0 and mbuf is not None:
+                        sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+                            recv_c,
+                            sinks_c,
+                            out_c,
+                            self._sage_ws,
+                            ctx.valid,
+                            q_cnt,
+                            kv_cnt,
+                            ext_mask_bits=mbuf,
+                            mask_mode=mask_mode,
+                            kv_shared_reuse=(kv_cnt == 0),
+                            out_h_lo=0,
+                            sparse_top_p=top_p,
+                            sparse_local_radius=loc_rad,
+                            sparse_protected_tail=prot_tail,
+                        )
+                        return
+                sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+                    recv_c,
+                    sinks_c,
+                    out_c,
+                    self._sage_ws,
+                    ctx.valid,
+                    q_cnt,
+                    kv_cnt,
+                    kv_shared_reuse=(kv_cnt == 0),
+                    out_h_lo=0,
+                    sparse_top_p=top_p,
+                    sparse_local_radius=loc_rad,
+                    sparse_protected_tail=prot_tail,
+                )
+
             if (
                 use_pipe
                 and use_sage_v4
@@ -2384,7 +3020,10 @@ class DistributedW4A8Magi2:
                     raise RuntimeError("Dual-Island async A2A unavailable (attn S2H slot 0)")
                 qkv_c0 = None
 
-                qkv_rest = split_pair[1](x_n, ctx.sizes)
+                if self._use_w4a8_cpp:
+                    qkv_rest = split_pair[1](x_n, ctx.sizes, reuse_x_i8=True)
+                else:
+                    qkv_rest = split_pair[1](x_n, ctx.sizes)
                 # Chunk 1 has q_cnt=4, kv_cnt=0 -> 4-head S2H slice (not the full 6-head slot).
                 sb1 = s_qkv_pool[1].reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
                 rb1 = r_qkv_pool[1].reshape(-1)[: 4 * rows * 4 * D].view(4, rows, 4, D)
@@ -2499,20 +3138,7 @@ class DistributedW4A8Magi2:
                         recv_c = rb_full.view(4 * rows, q_cnt + 2 * kv_cnt, D)
                     sinks_c = sinks_local[q_lo : q_lo + q_cnt].contiguous()
                     out_c = s_o_pool[ci & 1].view(s_tot, q_cnt, D)
-                    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-                        recv_c,
-                        sinks_c,
-                        out_c,
-                        self._sage_ws,
-                        ctx.valid,
-                        q_cnt,
-                        kv_cnt,
-                        kv_shared_reuse=(kv_cnt == 0),
-                        out_h_lo=0,
-                        sparse_top_p=top_p,
-                        sparse_local_radius=loc_rad,
-                        sparse_protected_tail=prot_tail,
-                    )
+                    _call_sage_packed(recv_c, sinks_c, out_c, q_cnt, kv_cnt, ci)
                     if ctx.valid < s_tot:
                         out_c[ctx.valid:].zero_()
                     if not self._a2a_async(r_o_pool[ci & 1], s_o_pool[ci & 1], 4 + ci, is_h2s=True):
@@ -2550,7 +3176,7 @@ class DistributedW4A8Magi2:
                         out_h_loc_tot=4,
                         out_h_lo=0,
                     )
-                    y.add_(proj_k_pair[1](out_3, ctx.sizes))
+                    proj_k_pair[1](out_3, ctx.sizes, accum_out=y)
                     del out_3, x_n, g, rope_f
                     return y
                 if out is None:
@@ -2684,20 +3310,7 @@ class DistributedW4A8Magi2:
                         recv_c = rb_full.view(4 * rows, q_cnt + 2 * kv_cnt, D)
                     sinks_c = sinks_local[q_lo : q_lo + q_cnt].contiguous()
                     out_c = s_o_pool[ci & 1].view(s_tot, q_cnt, D)
-                    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-                        recv_c,
-                        sinks_c,
-                        out_c,
-                        self._sage_ws,
-                        ctx.valid,
-                        q_cnt,
-                        kv_cnt,
-                        kv_shared_reuse=(kv_cnt == 0),
-                        out_h_lo=0,
-                        sparse_top_p=top_p,
-                        sparse_local_radius=loc_rad,
-                        sparse_protected_tail=prot_tail,
-                    )
+                    _call_sage_packed(recv_c, sinks_c, out_c, q_cnt, kv_cnt, ci)
                     if ctx.valid < s_tot:
                         out_c[ctx.valid:].zero_()
                     if not self._a2a_async(r_o_pool[ci & 1], s_o_pool[ci & 1], 4 + ci, is_h2s=True):
@@ -2733,7 +3346,7 @@ class DistributedW4A8Magi2:
                         out_h_loc_tot=4,
                         out_h_lo=0,
                     )
-                    y.add_(proj_k_pair[1](out_3, ctx.sizes))
+                    proj_k_pair[1](out_3, ctx.sizes, accum_out=y)
                     del out_3, x_n, qkv, g, rope_f
                     return y
                 if out is None:
@@ -2813,20 +3426,7 @@ class DistributedW4A8Magi2:
                     out_c = s_o_pool[ci].view(s_tot, q_cnt, D)
                     if use_sage_v4:
                         self._ensure_sage_v4_ws(ctx.valid, q_cnt, kv_cnt, sparse_on)
-                        sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
-                            recv_c,
-                            sinks_c,
-                            out_c,
-                            self._sage_ws,
-                            ctx.valid,
-                            q_cnt,
-                            kv_cnt,
-                            kv_shared_reuse=False,
-                            out_h_lo=0,
-                            sparse_top_p=top_p,
-                            sparse_local_radius=loc_rad,
-                            sparse_protected_tail=prot_tail,
-                        )
+                        _call_sage_packed(recv_c, sinks_c, out_c, q_cnt, kv_cnt, ci)
                         if ctx.valid < s_tot:
                             out_c[ctx.valid:].zero_()
                     else:
@@ -2945,7 +3545,10 @@ class DistributedW4A8Magi2:
         self._patched_modules.append((attn, "forward"))
 
     def _attn_a2a(self, recv: Tensor, send: Tensor, is_s2h: bool = True) -> None:
-        if not (self._use_dual_island_a2a and self._a2a_sync(recv, send, is_h2s=(not is_s2h))):
+        if not (
+            self._use_dual_island_a2a
+            and self._a2a_sync(recv, send, is_h2s=(not is_s2h), order="attn")
+        ):
             dist.all_to_all_single(recv, send)
 
     def _flash_h8_hnd(
@@ -3073,6 +3676,7 @@ class DistributedW4A8Magi2:
                         )
                     return out_bf.to(x.dtype)
                 finally:
+                    self._release_moe_gpu_pack(layer_idx, release_after)
                     if release_after:
                         del pack
 
@@ -3209,6 +3813,7 @@ class DistributedW4A8Magi2:
                                     dn_out = grouped_mm_sm80(h_rot, w_dn, tile_table, bm, out_buf=self._moe_dn_out_scratch)
                                     weighted_scatter_add_triton(dn_out, sl_toks, sl_wts, out_h)
             finally:
+                self._release_moe_gpu_pack(layer_idx, release_after)
                 if release_after:
                     del pack
             return out.to(x.dtype)
@@ -3234,9 +3839,13 @@ class DistributedW4A8Magi2:
             int(0.8 * (1024 ** 3)) if nbytes >= 500 * (1024 ** 2) else int(0.4 * (1024 ** 3))
         )
         wdn_reserve = (
-            (self.experts_per_batch * 512 * 2048)
-            if (self._use_moe_async_unpack and self._moe_wdn_i8_scratch is None)
-            else 0
+            0
+            if self._use_moe_w4_fused
+            else (
+                (self.experts_per_batch * 512 * 2048)
+                if (self._use_moe_async_unpack and self._moe_wdn_i8_scratch is None)
+                else 0
+            )
         )
         i8_buf = nbytes // 2
         # Full 4-buf INT8 VRAM (h2 + r0 + r1 + r2) vs tight 2-buf INT8 VRAM (h2 + r0 in VRAM, r1/r2 pinned CPU).
@@ -3456,6 +4065,8 @@ class DistributedW4A8Magi2:
             def _make_wrapped(idx: int, fn: Callable):
                 def _wrapped(*args, **kwargs):
                     ctx_arg = args[2] if len(args) >= 3 else kwargs.get("ctx")
+                    if ctx_arg is not None:
+                        self._refresh_a2a_video_spans(ctx_arg, int(args[0].shape[0]))
 
                     if cache_on and idx == self._moe_first:
                         self._skip_moe_this_step = False
@@ -3710,6 +4321,22 @@ class DistributedW4A8Magi2:
         self._moe_plan_tiles = None
         self._moe_plan_ntiles = None
         self._moe_plan_meta = None
+        self._w4a8_x_i8_ws_main = None
+        self._w4a8_x_sc_ws_main = None
+        self._w4a8_x_i8_ws_aux = None
+        self._w4a8_x_sc_ws_aux = None
+        self._w4a8_last_main_mk = None
+        self._offload_slot_gpu = None
+        self._offload_slot_layer = None
+        self._ev_offload_free = None
+        self._ev_offload_ready = None
+        self._a2a_video_ctx_id = None
+        self._a2a_moe_v_span = None
+        self._a2a_attn_v_span = None
+        self._a2a_cur_rows = 0
+        self._sage_mask_cache.clear()
+        self._sage_mask_saved_step.clear()
+        self._sage_mask_key = None
         self._sage_ws = None
         self._a2a_pool = None
         self._eids_pin_ring = None
@@ -4062,6 +4689,9 @@ class DistributedW4A8Magi2:
                     dn_rot=int(dn_m.get("convrot_groupsize", 256)),
                 )
 
+        # v0.6 Track F2: pre-allocate the single persistent offload GPU slot before the first
+        # forward so _decide_cache_vram() observes true steady-state VRAM.
+        holder._init_offload_slot_gpu()
         holder._install_layer_hooks()
         model.eval()
         parallel.barrier()

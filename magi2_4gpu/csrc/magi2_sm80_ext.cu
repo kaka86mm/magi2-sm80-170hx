@@ -228,6 +228,21 @@ int shm_open_existing(const std::string& name, size_t size, uint8_t** out_base) 
   std::abort();
 }
 
+// v0.6 Track F1: layout helper for modality-aware mixed-precision cross-island wire payload.
+// [0, fp8_data): FP8 E4M3 data, [fp8_data, fp8_data+fp8_sc): FP16 scales,
+// [fp8_data+fp8_sc, +head_bytes): exact BF16 prefix, then exact BF16 suffix.
+static inline void calc_mixed_layout(size_t q_bytes, size_t v_off, size_t v_len,
+                                     int64_t& n_grp, size_t& fp8_data, size_t& fp8_sc,
+                                     size_t& head_bytes, size_t& tail_bytes,
+                                     size_t& wire_bytes) {
+  n_grp = static_cast<int64_t>(v_len >> 8);
+  fp8_data = static_cast<size_t>(n_grp) * 128u;
+  fp8_sc = ((static_cast<size_t>(n_grp) * sizeof(__half)) + 255u) & ~size_t(255u);
+  head_bytes = v_off;
+  tail_bytes = q_bytes - v_off - v_len;
+  wire_bytes = fp8_data + fp8_sc + head_bytes + tail_bytes;
+}
+
 struct DualIslandA2A {
   int rank = 0;
   int dev = 0;
@@ -784,6 +799,252 @@ struct DualIslandA2A {
     CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
     CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
     run_fp8(send, recv, q_bytes, s_comm);
+    CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
+  }
+
+  // v0.6 Track F1: symmetric validation for mixed-precision A2A (identical on all 4 ranks).
+  static bool mixed_args_valid(size_t q_bytes, const size_t rank_off[4],
+                               const size_t rank_len[4]) {
+    if (q_bytes == 0 || (q_bytes & 15u) != 0) return false;
+    bool any_len = false;
+    for (int k = 0; k < 4; ++k) {
+      if ((rank_off[k] & 15u) != 0) return false;
+      if ((rank_len[k] & 255u) != 0) return false;
+      if (rank_off[k] > q_bytes || rank_len[k] > q_bytes - rank_off[k]) return false;
+      if (rank_len[k] > 0) any_len = true;
+    }
+    return any_len;
+  }
+
+  static size_t mixed_global_max_wire(size_t q_bytes, const size_t rank_off[4],
+                                      const size_t rank_len[4]) {
+    size_t global_max_wire = 0;
+    for (int k = 0; k < 4; ++k) {
+      int64_t n_grp = 0;
+      size_t fp8_data = 0, fp8_sc = 0, head_bytes = 0, tail_bytes = 0, wire_bytes = 0;
+      calc_mixed_layout(q_bytes, rank_off[k], rank_len[k], n_grp, fp8_data, fp8_sc,
+                        head_bytes, tail_bytes, wire_bytes);
+      if (wire_bytes > global_max_wire) global_max_wire = wire_bytes;
+    }
+    return global_max_wire;
+  }
+
+  void run_fp8_mixed(const uint8_t* send, uint8_t* recv, size_t q_bytes,
+                     const size_t rank_off[4], const size_t rank_len[4], int is_h2s,
+                     cudaStream_t st) {
+    if (q_bytes == 0) return;
+    if (!mixed_args_valid(q_bytes, rank_off, rank_len)) {
+      run(send, recv, q_bytes, st);
+      return;
+    }
+    if ((reinterpret_cast<uintptr_t>(send) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(recv) & 15u) != 0) {
+      fprintf(stderr,
+              "[magi2_sm80] run_fp8_mixed unaligned send/recv: send=%p recv=%p q_bytes=%zu\n",
+              static_cast<const void*>(send), static_cast<void*>(recv), q_bytes);
+      std::abort();
+    }
+
+    int64_t all_n_grp[4];
+    size_t all_fp8_data[4], all_fp8_sc[4], all_head[4], all_tail[4], all_wire[4];
+    size_t global_max_wire = 0;
+    for (int k = 0; k < 4; ++k) {
+      calc_mixed_layout(q_bytes, rank_off[k], rank_len[k], all_n_grp[k], all_fp8_data[k],
+                        all_fp8_sc[k], all_head[k], all_tail[k], all_wire[k]);
+      if (all_wire[k] > global_max_wire) global_max_wire = all_wire[k];
+    }
+    ensure_comp_bufs(global_max_wire);
+
+    int tx_r[2], rx_r[2];
+    if (is_h2s == 0) {
+      tx_r[0] = rank; tx_r[1] = rank;
+      rx_r[0] = rem0; rx_r[1] = rem1;
+    } else {
+      tx_r[0] = rem0; tx_r[1] = rem1;
+      rx_r[0] = rank; rx_r[1] = rank;
+    }
+    int64_t tx_n_grp[2], rx_n_grp[2];
+    size_t tx_fp8_data[2], tx_fp8_sc[2], tx_head[2], tx_tail[2], tx_wire[2];
+    size_t rx_fp8_data[2], rx_fp8_sc[2], rx_head[2], rx_tail[2], rx_wire[2];
+    for (int i = 0; i < 2; ++i) {
+      const int tk = tx_r[i];
+      tx_n_grp[i] = all_n_grp[tk];
+      tx_fp8_data[i] = all_fp8_data[tk];
+      tx_fp8_sc[i] = all_fp8_sc[tk];
+      tx_head[i] = all_head[tk];
+      tx_tail[i] = all_tail[tk];
+      tx_wire[i] = all_wire[tk];
+      const int rk = rx_r[i];
+      rx_n_grp[i] = all_n_grp[rk];
+      rx_fp8_data[i] = all_fp8_data[rk];
+      rx_fp8_sc[i] = all_fp8_sc[rk];
+      rx_head[i] = all_head[rk];
+      rx_tail[i] = all_tail[rk];
+      rx_wire[i] = all_wire[rk];
+    }
+
+    const uint8_t* send_r[2] = {send + static_cast<size_t>(tx_r[0]) * q_bytes,
+                                send + static_cast<size_t>(tx_r[1]) * q_bytes};
+    uint8_t* recv_r[2] = {recv + static_cast<size_t>(rx_r[0]) * q_bytes,
+                          recv + static_cast<size_t>(rx_r[1]) * q_bytes};
+
+    CK_CUDA(cudaEventRecord(ev_start, st));
+    CK_CUDA(cudaStreamWaitEvent(s_nvlink, ev_start, 0));
+
+    // (1) Self quarter: local HBM D2D
+    const uint8_t* send_self = send + static_cast<size_t>(rank) * q_bytes;
+    uint8_t* recv_self = recv + static_cast<size_t>(rank) * q_bytes;
+    if (send_self != recv_self) {
+      CK_CUDA(cudaMemcpyAsync(recv_self, send_self, q_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+
+    // (2) Intra-island NV12 P2P on dedicated s_nvlink stream (exact BF16, identical to run())
+    const uint8_t* send_peer = send + static_cast<size_t>(peer) * q_bytes;
+    uint8_t* recv_peer = recv + static_cast<size_t>(peer) * q_bytes;
+    for (size_t off_p = 0; off_p < q_bytes; off_p += kP2pChunk) {
+      const size_t len_p = (q_bytes - off_p < kP2pChunk) ? (q_bytes - off_p) : kP2pChunk;
+      const uint64_t ps = ++p2p_seq;
+      const int sp = static_cast<int>(ps % kP2pSlots);
+      CK_CUDA(cudaMemcpyAsync(peer_p2p + static_cast<size_t>(sp) * kP2pChunk, send_peer + off_p,
+                              len_p, cudaMemcpyDeviceToDevice, s_nvlink));
+      k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u - 1u);
+      CK_LAUNCH();
+      CK_CUDA(cudaMemcpyAsync(recv_peer + off_p, own_p2p + static_cast<size_t>(sp) * kP2pChunk,
+                              len_p, cudaMemcpyDeviceToDevice, s_nvlink));
+      k_p2p_barrier2<<<1, 32, 0, s_nvlink>>>(p2p_my_flag[sp], p2p_peer_flag[sp], ps * 2u);
+      CK_LAUNCH();
+    }
+    CK_CUDA(cudaEventRecord(ev_nvlink_done, s_nvlink));
+
+    // (3) Pack modality-aware cross-island send quarters into comp_tx[0..1]
+    for (int i = 0; i < 2; ++i) {
+      const uint8_t* src = send_r[i];
+      const size_t v_off = rank_off[tx_r[i]];
+      const size_t v_len = rank_len[tx_r[i]];
+      if (tx_n_grp[i] > 0) {
+        const int pack_grid = static_cast<int>(
+            std::min<int64_t>((tx_n_grp[i] + 7) / 8, 65535));
+        k_sm80_bf16_to_fp8_grp128<<<pack_grid, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(src + v_off), comp_tx[i],
+            reinterpret_cast<__half*>(comp_tx[i] + tx_fp8_data[i]), tx_n_grp[i]);
+        CK_LAUNCH();
+      }
+      if (tx_head[i] > 0) {
+        CK_CUDA(cudaMemcpyAsync(comp_tx[i] + tx_fp8_data[i] + tx_fp8_sc[i], src, tx_head[i],
+                                cudaMemcpyDeviceToDevice, st));
+      }
+      if (tx_tail[i] > 0) {
+        CK_CUDA(cudaMemcpyAsync(comp_tx[i] + tx_fp8_data[i] + tx_fp8_sc[i] + tx_head[i],
+                                src + v_off + v_len, tx_tail[i], cudaMemcpyDeviceToDevice, st));
+      }
+    }
+
+    // (4) 4-slot full-duplex Copy-Engine DMA loop over global_max_wire (zero-deadlock)
+    const size_t chunk_bytes = (global_max_wire >= (8u << 20)) ? (2u << 20) : (1u << 20);
+    int last_dp = -1;
+    for (size_t off_c = 0; off_c < global_max_wire; off_c += chunk_bytes) {
+      const uint64_t ds = ++dma_seq;
+      const int dp = static_cast<int>(ds % kDmaSlots);
+      const int next_dp = static_cast<int>((ds + 1u) % kDmaSlots);
+
+      for (int i = 0; i < 2; ++i) {
+        if (off_c < tx_wire[i]) {
+          const size_t rem = tx_wire[i] - off_c;
+          const size_t len_i = (rem < chunk_bytes) ? rem : chunk_bytes;
+          CK_CUDA(cudaMemcpyAsync(shm_buf(my_isl, dp, my_pos, i), comp_tx[i] + off_c, len_i,
+                                  cudaMemcpyDeviceToHost, st));
+        }
+      }
+      if (h2d_used[next_dp]) {
+        CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[next_dp], 0));
+      }
+      k_a2a_barrier4<<<1, 32, 0, st>>>(shm_flags[dp][rank], shm_flags[dp][0], shm_flags[dp][1],
+                                       shm_flags[dp][2], shm_flags[dp][3], ds);
+      CK_LAUNCH();
+      CK_CUDA(cudaEventRecord(ev_d2h[dp], st));
+
+      CK_CUDA(cudaStreamWaitEvent(s_h2d, ev_d2h[dp], 0));
+      for (int i = 0; i < 2; ++i) {
+        if (off_c < rx_wire[i]) {
+          const size_t rem = rx_wire[i] - off_c;
+          const size_t len_i = (rem < chunk_bytes) ? rem : chunk_bytes;
+          CK_CUDA(cudaMemcpyAsync(comp_rx[i] + off_c, shm_buf(other_isl, dp, i, my_pos),
+                                  len_i, cudaMemcpyHostToDevice, s_h2d));
+        }
+      }
+      CK_CUDA(cudaEventRecord(ev_h2d[dp], s_h2d));
+      h2d_used[dp] = true;
+      last_dp = dp;
+    }
+
+    // (5) Unpack received modality-aware quarters back to exact BF16 on st
+    if (last_dp >= 0) {
+      CK_CUDA(cudaStreamWaitEvent(st, ev_h2d[last_dp], 0));
+    }
+    for (int i = 0; i < 2; ++i) {
+      uint8_t* dst = recv_r[i];
+      const size_t v_off = rank_off[rx_r[i]];
+      const size_t v_len = rank_len[rx_r[i]];
+      if (rx_n_grp[i] > 0) {
+        const int unpack_grid = static_cast<int>(
+            std::min<int64_t>((rx_n_grp[i] + 7) / 8, 65535));
+        k_sm80_fp8_to_bf16_grp128<<<unpack_grid, 256, 0, st>>>(
+            comp_rx[i], reinterpret_cast<const __half*>(comp_rx[i] + rx_fp8_data[i]),
+            reinterpret_cast<uint16_t*>(dst + v_off), rx_n_grp[i]);
+        CK_LAUNCH();
+      }
+      if (rx_head[i] > 0) {
+        CK_CUDA(cudaMemcpyAsync(dst, comp_rx[i] + rx_fp8_data[i] + rx_fp8_sc[i], rx_head[i],
+                                cudaMemcpyDeviceToDevice, st));
+      }
+      if (rx_tail[i] > 0) {
+        CK_CUDA(cudaMemcpyAsync(dst + v_off + v_len,
+                                comp_rx[i] + rx_fp8_data[i] + rx_fp8_sc[i] + rx_head[i],
+                                rx_tail[i], cudaMemcpyDeviceToDevice, st));
+      }
+    }
+
+    // (6) Join intra-island NV12 P2P
+    CK_CUDA(cudaStreamWaitEvent(st, ev_nvlink_done, 0));
+  }
+
+  void run_sync_fp8_mixed(const uint8_t* send, uint8_t* recv, size_t q_bytes,
+                          const size_t rank_off[4], const size_t rank_len[4], int is_h2s,
+                          cudaStream_t caller_st) {
+    if (!ready_ok) {
+      fprintf(stderr, "[magi2_sm80] run_sync_fp8_mixed called on unready A2A handle\n");
+      std::abort();
+    }
+    if (q_bytes == 0) return;
+    if (mixed_args_valid(q_bytes, rank_off, rank_len)) {
+      ensure_comp_bufs(mixed_global_max_wire(q_bytes, rank_off, rank_len));
+    }
+    CK_CUDA(cudaEventRecord(ev_sync_in, caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_sync_in, 0));
+    run_fp8_mixed(send, recv, q_bytes, rank_off, rank_len, is_h2s, s_comm);
+    CK_CUDA(cudaEventRecord(ev_sync_done, s_comm));
+    CK_CUDA(cudaStreamWaitEvent(caller_st, ev_sync_done, 0));
+  }
+
+  void run_async_fp8_mixed(const uint8_t* send, uint8_t* recv, size_t q_bytes,
+                           const size_t rank_off[4], const size_t rank_len[4], int is_h2s,
+                           cudaStream_t caller_st, int slot_id) {
+    if (!ready_ok || slot_id < 0 || slot_id >= kAsyncSlots) {
+      fprintf(stderr, "[magi2_sm80] run_async_fp8_mixed invalid slot=%d ready=%d\n", slot_id,
+              static_cast<int>(ready_ok));
+      std::abort();
+    }
+    const int slot = slot_id & 7;
+    if (q_bytes == 0) {
+      CK_CUDA(cudaEventRecord(ev_done[slot], caller_st));
+      return;
+    }
+    if (mixed_args_valid(q_bytes, rank_off, rank_len)) {
+      ensure_comp_bufs(mixed_global_max_wire(q_bytes, rank_off, rank_len));
+    }
+    CK_CUDA(cudaEventRecord(ev_in[slot], caller_st));
+    CK_CUDA(cudaStreamWaitEvent(s_comm, ev_in[slot], 0));
+    run_fp8_mixed(send, recv, q_bytes, rank_off, rank_len, is_h2s, s_comm);
     CK_CUDA(cudaEventRecord(ev_done[slot], s_comm));
   }
 
@@ -3079,6 +3340,46 @@ void magi2_a2a_run_async_fp8(void* handle, const void* send_ptr, void* recv_ptr,
   ensure_sm80_lut_on_dev(ctx->dev);
   ctx->run_async_fp8(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
                      q_bytes, static_cast<cudaStream_t>(caller_stream), slot_id);
+}
+
+void magi2_a2a_run_fp8_mixed(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                             size_t off0, size_t off1, size_t off2, size_t off3,
+                             size_t len0, size_t len1, size_t len2, size_t len3,
+                             int is_h2s, void* stream) {
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_fp8_mixed invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
+  if (q_bytes == 0) return;
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
+  ensure_sm80_lut_on_dev(ctx->dev);
+  const size_t rank_off[4] = {off0, off1, off2, off3};
+  const size_t rank_len[4] = {len0, len1, len2, len3};
+  ctx->run_sync_fp8_mixed(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                          q_bytes, rank_off, rank_len, is_h2s, static_cast<cudaStream_t>(stream));
+}
+
+void magi2_a2a_run_async_fp8_mixed(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                                   size_t off0, size_t off1, size_t off2, size_t off3,
+                                   size_t len0, size_t len1, size_t len2, size_t len3,
+                                   int is_h2s, void* caller_stream, int slot_id) {
+  if (!handle || (q_bytes > 0 && (!send_ptr || !recv_ptr))) {
+    fprintf(stderr,
+            "[magi2_sm80] magi2_a2a_run_async_fp8_mixed invalid args: handle=%p send=%p recv=%p q_bytes=%zu\n",
+            handle, send_ptr, recv_ptr, q_bytes);
+    std::abort();
+  }
+  auto* ctx = static_cast<DualIslandA2A*>(handle);
+  DeviceGuard dg(ctx->dev);
+  ensure_sm80_lut_on_dev(ctx->dev);
+  const size_t rank_off[4] = {off0, off1, off2, off3};
+  const size_t rank_len[4] = {len0, len1, len2, len3};
+  ctx->run_async_fp8_mixed(static_cast<const uint8_t*>(send_ptr), static_cast<uint8_t*>(recv_ptr),
+                           q_bytes, rank_off, rank_len, is_h2s,
+                           static_cast<cudaStream_t>(caller_stream), slot_id);
 }
 
 void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream) {

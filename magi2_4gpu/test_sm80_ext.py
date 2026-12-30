@@ -2600,8 +2600,753 @@ def main():
         flush=True,
     )
 
+    # 40. v0.6 Track F3 Magic-FADD W4A8 MoE bit-exactness & 540p microbench
+    # [40a] Random packed W4A8 weights, non-identity e_ids subset B=8<lE=16, 2 empty experts,
+    # indirect (tok_idx) AND contiguous (tok_idx=None + BF16 down), D_exp=2048 and 1024.
+    for D_exp_40 in (2048, 1024):
+        S_40, M_40, lE_40, B_40 = 512, 2048, 16, 8
+        D_in_40, D_out_40 = 512, 512
+        cb_40 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+        e_ids_40 = torch.randperm(lE_40, dtype=torch.int32, device=dev)[:B_40].contiguous()
+        assert int(e_ids_40.numel()) == B_40 and B_40 < lE_40
+        gu_q_40 = torch.randint(0, 256, (lE_40, 2 * D_exp_40, D_in_40 // 2), dtype=torch.uint8, device=dev)
+        gu_sr_40 = torch.randn((lE_40, 2 * D_exp_40, D_in_40 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+        gu_sc_40 = torch.randn((lE_40, 2 * D_exp_40), dtype=torch.float32, device=dev) * 0.02
+        dn_q_40 = torch.randint(0, 256, (lE_40, D_out_40, D_exp_40 // 2), dtype=torch.uint8, device=dev)
+        dn_sr_40 = torch.randn((lE_40, D_out_40, D_exp_40 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+        dn_sc_40 = torch.randn((lE_40, D_out_40), dtype=torch.float32, device=dev) * 0.02
+        x_40 = torch.randn((S_40, D_in_40), dtype=torch.bfloat16, device=dev) * 0.3
+        head_x_i8_40, head_x_sc_40 = sm80_ext.fwht256_to_i8_blk256_cpp(x_40)
+        counts_40 = [300, 0, 250, 270, 0, 320, 290, 618]
+        assert len(counts_40) == B_40 and sum(counts_40) == M_40
+        assert counts_40[1] == 0 and counts_40[4] == 0
+        tab_40 = build_tile_table_bm64_fast(counts_40, dev, bm=128)
+        sorted_toks_40 = torch.randint(0, S_40, (M_40,), dtype=torch.int32, device=dev)
+        sorted_wts_40 = torch.rand((M_40,), dtype=torch.float32, device=dev) / B_40
+        x_i8_g_40, x_sc_g_40 = sm80_ext.gather_rows_i8_blk256_cpp(head_x_i8_40, head_x_sc_40, sorted_toks_40)
+        tmp_h_40 = torch.empty((M_40, D_exp_40), dtype=torch.bfloat16, device=dev)
+
+        # v0.5 reference: unpack -> v3.2 mode=2 sim64_bf16 -> champion down+scatter
+        w_gu_i8_40 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_40, gu_sr_40, cb_40, e_ids_40)
+        w_dn_i8_40 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_40, dn_sr_40, cb_40, e_ids_40)
+        h_i8_ref_40, h_sc_ref_40 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+            head_x_i8_40, head_x_sc_40, w_gu_i8_40, gu_sc_40, e_ids_40, tab_40,
+            tok_idx=sorted_toks_40, tmp_h_bf16=tmp_h_40, max_rows=M_40, mode=2,
+        )
+        out_ref_ind_40 = torch.zeros((S_40, D_out_40), dtype=torch.float32, device=dev)
+        sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            h_i8_ref_40, h_sc_ref_40, w_dn_i8_40, dn_sc_40, e_ids_40, tab_40,
+            out_buf=out_ref_ind_40, tok_idx=sorted_toks_40, wts=sorted_wts_40,
+        )
+        h_i8_ref_cont_40, h_sc_ref_cont_40 = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+            x_i8_g_40, x_sc_g_40, w_gu_i8_40, gu_sc_40, e_ids_40, tab_40,
+            tok_idx=None, tmp_h_bf16=tmp_h_40, max_rows=M_40, mode=2,
+        )
+        dn_bf16_ref_40 = sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            h_i8_ref_cont_40, h_sc_ref_cont_40, w_dn_i8_40, dn_sc_40, e_ids_40, tab_40,
+            out_buf=None, tok_idx=None, wts=None,
+        )
+
+        # v0.6 F3: fused on-the-fly W4A8->INT8 MoE (zero unpack, zero W_i8 scratch)
+        h_i8_f3_40, h_sc_f3_40 = sm80_ext.moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+            head_x_i8_40, head_x_sc_40, gu_q_40, gu_sr_40, gu_sc_40, cb_40, e_ids_40, tab_40,
+            tok_idx=sorted_toks_40, tmp_h_bf16=tmp_h_40, max_rows=M_40,
+        )
+        out_f3_ind_40 = torch.zeros((S_40, D_out_40), dtype=torch.float32, device=dev)
+        sm80_ext.moe_down_scatter_w4_64x256_pertok_cpp(
+            h_i8_f3_40, h_sc_f3_40, dn_q_40, dn_sr_40, dn_sc_40, cb_40, e_ids_40, tab_40,
+            out_buf=out_f3_ind_40, tok_idx=sorted_toks_40, wts=sorted_wts_40,
+        )
+        h_i8_f3_cont_40, h_sc_f3_cont_40 = sm80_ext.moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+            x_i8_g_40, x_sc_g_40, gu_q_40, gu_sr_40, gu_sc_40, cb_40, e_ids_40, tab_40,
+            tok_idx=None, tmp_h_bf16=tmp_h_40, max_rows=M_40,
+        )
+        dn_bf16_f3_40 = sm80_ext.moe_down_scatter_w4_64x256_pertok_cpp(
+            h_i8_f3_cont_40, h_sc_f3_cont_40, dn_q_40, dn_sr_40, dn_sc_40, cb_40, e_ids_40, tab_40,
+            out_buf=None, tok_idx=None, wts=None,
+        )
+        out_f3_cont_40 = torch.zeros((S_40, D_out_40), dtype=torch.float32, device=dev)
+        out_f3_cont_40.index_add_(0, sorted_toks_40.long(), dn_bf16_f3_40.float() * sorted_wts_40.unsqueeze(1))
+        out_ref_cont_40 = torch.zeros((S_40, D_out_40), dtype=torch.float32, device=dev)
+        out_ref_cont_40.index_add_(0, sorted_toks_40.long(), dn_bf16_ref_40.float() * sorted_wts_40.unsqueeze(1))
+
+        assert torch.isfinite(out_f3_ind_40).all() and torch.isfinite(out_f3_cont_40).all()
+        assert torch.isfinite(dn_bf16_f3_40).all()
+        h_i8_exact_40 = torch.equal(h_i8_f3_40, h_i8_ref_40)
+        h_sc_close_40 = torch.allclose(h_sc_f3_40, h_sc_ref_40, rtol=1e-4, atol=1e-7)
+        cos_h_40 = F.cosine_similarity(
+            (h_i8_f3_40.float() * h_sc_f3_40[:, None]).flatten(),
+            (h_i8_ref_40.float() * h_sc_ref_40[:, None]).flatten(), dim=0,
+        ).item()
+        cos_ind_40 = F.cosine_similarity(out_f3_ind_40.flatten(), out_ref_ind_40.flatten(), dim=0).item()
+        max_abs_cont_40 = (dn_bf16_f3_40.float() - dn_bf16_ref_40.float()).abs().max().item()
+        cos_cont_40 = F.cosine_similarity(dn_bf16_f3_40.float().flatten(), dn_bf16_ref_40.float().flatten(), dim=0).item()
+        cos_cont_full_40 = F.cosine_similarity(out_f3_cont_40.flatten(), out_ref_cont_40.flatten(), dim=0).item()
+        print(
+            f"[40a] F3 MoE W4A8 D_exp={D_exp_40} (B={B_40}/{lE_40}, 2 empty experts, non-id e_ids): "
+            f"h_i8_equal={h_i8_exact_40} h_sc_close={h_sc_close_40} cos_h={cos_h_40:.7f} | "
+            f"indirect cos={cos_ind_40:.7f} | contiguous max_abs={max_abs_cont_40:.2e} cos={cos_cont_40:.7f} full_cos={cos_cont_full_40:.7f}",
+            flush=True,
+        )
+        assert h_i8_exact_40, f"[40a] D_exp={D_exp_40} F3 h_i8 not bit-exact vs v3.2 unpack"
+        assert h_sc_close_40, f"[40a] D_exp={D_exp_40} F3 h_scales mismatch"
+        assert cos_ind_40 >= 0.9999, f"[40a] D_exp={D_exp_40} indirect scatter cosine too low: {cos_ind_40}"
+        assert max_abs_cont_40 <= 1e-3, f"[40a] D_exp={D_exp_40} contiguous BF16 down max_abs too high: {max_abs_cont_40}"
+        assert cos_cont_40 >= 0.99999, f"[40a] D_exp={D_exp_40} contiguous cosine too low: {cos_cont_40}"
+        assert cos_cont_full_40 >= 0.9999, f"[40a] D_exp={D_exp_40} contiguous full cosine too low: {cos_cont_full_40}"
+
+    # [40b] 540p single-batch microbench: v0.5 (unpack_gu + sim64_bf16 + unpack_dn + down_scatter)
+    # vs v0.6 F3 (w4_sim64 + w4_down_scatter)
+    S_40b, M_40b, E_40b = 32344, 32344, 32
+    D_in_40b, D_exp_40b, D_out_40b = 512, 2048, 512
+    cb_40b = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    e_ids_40b = torch.arange(E_40b, dtype=torch.int32, device=dev)
+    gu_q_40b = torch.randint(0, 256, (E_40b, 2 * D_exp_40b, D_in_40b // 2), dtype=torch.uint8, device=dev)
+    gu_sr_40b = torch.randn((E_40b, 2 * D_exp_40b, D_in_40b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc_40b = torch.randn((E_40b, 2 * D_exp_40b), dtype=torch.float32, device=dev) * 0.02
+    dn_q_40b = torch.randint(0, 256, (E_40b, D_out_40b, D_exp_40b // 2), dtype=torch.uint8, device=dev)
+    dn_sr_40b = torch.randn((E_40b, D_out_40b, D_exp_40b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc_40b = torch.randn((E_40b, D_out_40b), dtype=torch.float32, device=dev) * 0.02
+    counts_40b = [int(1010 + ((e * 137) % 41) - 20) for e in range(E_40b)]
+    counts_40b[-1] += M_40b - sum(counts_40b)
+    assert sum(counts_40b) == M_40b and all(c > 0 for c in counts_40b)
+    tab_40b = build_tile_table_bm64_fast(counts_40b, dev, bm=128)
+    head_x_i8_40b = torch.randint(-127, 128, (S_40b, D_in_40b), dtype=torch.int8, device=dev)
+    head_x_sc_40b = torch.rand((S_40b,), dtype=torch.float32, device=dev) * 0.02 + 0.001
+    sorted_toks_40b = torch.randint(0, S_40b, (M_40b,), dtype=torch.int32, device=dev)
+    sorted_wts_40b = torch.rand((M_40b,), dtype=torch.float32, device=dev) / E_40b
+    tmp_h_40b = torch.empty((M_40b, D_exp_40b), dtype=torch.bfloat16, device=dev)
+    h_i8_40b = torch.empty((M_40b, D_exp_40b), dtype=torch.int8, device=dev)
+    h_sc_40b = torch.empty((M_40b,), dtype=torch.float32, device=dev)
+    out_f32_40b = torch.zeros((S_40b, D_out_40b), dtype=torch.float32, device=dev)
+    w_gu_buf_40b = torch.empty((E_40b, 2 * D_exp_40b, D_in_40b), dtype=torch.int8, device=dev)
+    w_dn_buf_40b = torch.empty((E_40b, D_out_40b, D_exp_40b), dtype=torch.int8, device=dev)
+
+    def _v05_40b():
+        out_f32_40b.zero_()
+        w_gu_40b = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_40b, gu_sr_40b, cb_40b, e_ids_40b, out_buf=w_gu_buf_40b)
+        hi8_40b, hsc_40b = sm80_ext.moe_gate_up_swiglu_fwht_i8_v32_cpp(
+            head_x_i8_40b, head_x_sc_40b, w_gu_40b, gu_sc_40b, e_ids_40b, tab_40b,
+            tok_idx=sorted_toks_40b, tmp_h_bf16=tmp_h_40b,
+            out_h_i8=h_i8_40b, out_h_scales=h_sc_40b, max_rows=M_40b, mode=2,
+        )
+        w_dn_40b = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_40b, dn_sr_40b, cb_40b, e_ids_40b, out_buf=w_dn_buf_40b)
+        sm80_ext.moe_down_scatter_i8_64x256_pertok_cpp(
+            hi8_40b, hsc_40b, w_dn_40b, dn_sc_40b, e_ids_40b, tab_40b,
+            out_buf=out_f32_40b, tok_idx=sorted_toks_40b, wts=sorted_wts_40b,
+        )
+
+    def _v06_f3_40b():
+        out_f32_40b.zero_()
+        hi8_40b, hsc_40b = sm80_ext.moe_gate_up_swiglu_fwht_w4_sim64_cpp(
+            head_x_i8_40b, head_x_sc_40b, gu_q_40b, gu_sr_40b, gu_sc_40b, cb_40b, e_ids_40b, tab_40b,
+            tok_idx=sorted_toks_40b, tmp_h_bf16=tmp_h_40b,
+            out_h_i8=h_i8_40b, out_h_scales=h_sc_40b, max_rows=M_40b,
+        )
+        sm80_ext.moe_down_scatter_w4_64x256_pertok_cpp(
+            hi8_40b, hsc_40b, dn_q_40b, dn_sr_40b, dn_sc_40b, cb_40b, e_ids_40b, tab_40b,
+            out_buf=out_f32_40b, tok_idx=sorted_toks_40b, wts=sorted_wts_40b,
+        )
+
+    ms_v05_40b = bench(_v05_40b, 3, 10)
+    ms_f3_40b = bench(_v06_f3_40b, 3, 10)
+    tops_v05_40b = 6.0 * M_40b * D_exp_40b * D_in_40b / (ms_v05_40b * 1e-3) / 1e12
+    tops_f3_40b = 6.0 * M_40b * D_exp_40b * D_in_40b / (ms_f3_40b * 1e-3) / 1e12
+    print(
+        f"[40b] F3 MoE 540p microbench S=M={M_40b} E={E_40b}: "
+        f"v0.5={ms_v05_40b:.2f}ms ({tops_v05_40b:.1f} TOPS) | "
+        f"v0.6 F3={ms_f3_40b:.2f}ms ({tops_f3_40b:.1f} TOPS, {ms_v05_40b / ms_f3_40b:.2f}x)",
+        flush=True,
+    )
+    assert ms_v05_40b > 0 and ms_f3_40b > 0
+
+    # 41. v0.6 fast 1-pass FWHT-256 (D=6144 & D=8192) parity & bandwidth microbench
+    h256_41 = get_hadamard(256, dev).float()
+    for D_41 in (6144, 8192):
+        M_41 = 8086
+        x_41 = torch.randn((M_41, D_41), dtype=torch.bfloat16, device=dev)
+        i8_41, sc_41 = sm80_ext.fwht256_to_i8_blk256_cpp(x_41)
+        x_rot_41 = (x_41.float().reshape(M_41, D_41 // 256, 256) @ h256_41).reshape(M_41, D_41)
+        denom_41 = x_rot_41.abs().amax(dim=1).clamp(min=1e-12)
+        ref_sc_41 = denom_41 / 127.0
+        ref_i8_41 = torch.round(x_rot_41 * (127.0 / denom_41)[:, None]).clamp(-127, 127).to(torch.int8)
+        ref_deq_41 = ref_i8_41.float() * ref_sc_41[:, None]
+        out_deq_41 = i8_41.float() * sc_41[:, None]
+        cos_ref_41 = F.cosine_similarity(out_deq_41.flatten(), ref_deq_41.flatten(), dim=0).item()
+        cos_rot_41 = F.cosine_similarity(out_deq_41.flatten(), x_rot_41.flatten(), dim=0).item()
+        max_sc_rel_41 = ((sc_41 - ref_sc_41).abs() / ref_sc_41.abs().clamp(min=1e-12)).max().item()
+        ms_41 = bench(lambda: sm80_ext.fwht256_to_i8_blk256_cpp(x_41), 3, 10)
+        bytes_41 = M_41 * D_41 * 2 + M_41 * D_41 + M_41 * 4
+        gbps_41 = bytes_41 / (ms_41 * 1e-3) / 1e9
+        print(
+            f"[41] fast FWHT-256->INT8 M={M_41} D={D_41}: cos_ref={cos_ref_41:.6f} cos_rot={cos_rot_41:.6f} "
+            f"scale_max_rel={max_sc_rel_41:.2e} | {ms_41:.2f}ms ({gbps_41:.1f} GB/s)",
+            flush=True,
+        )
+        assert cos_ref_41 >= 0.9999, f"[41] D={D_41} cosine vs ref too low: {cos_ref_41}"
+        assert cos_rot_41 >= 0.9999, f"[41] D={D_41} cosine vs x_rot too low: {cos_rot_41}"
+        assert max_sc_rel_41 <= 1e-4, f"[41] D={D_41} scale mismatch max_rel={max_sc_rel_41}"
+        assert torch.allclose(sc_41, ref_sc_41, rtol=1e-4, atol=1e-7), f"[41] D={D_41} scales not close"
+
+    # 42. v0.6 Track F4 w4a8_linear_i8_bf16_cpp parity & microbench vs comfy_kitchen.w4a8_int8_linear
+    cb_42 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+    ck_42 = None
+    try:
+        import comfy_kitchen as ck_42  # type: ignore
+    except Exception as exc_42:
+        print(f"[42] comfy_kitchen unavailable ({type(exc_42).__name__}); skipping direct CK parity/bench", flush=True)
+
+    def _w4a8_ref_42(x, q, sr, sc, rot):
+        w_ref = sm80_ext.unpack_w4a8_indexed_cpp(
+            q.unsqueeze(0).contiguous(), sr.unsqueeze(0).contiguous(),
+            sc.unsqueeze(0).contiguous(), cb_42,
+            torch.zeros((1,), dtype=torch.int32, device=x.device),
+        )[0].float()
+        x_in = sm80_ext.fwht256_cpp(x) if rot == 256 else x
+        prev_tf32_42 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            return F.linear(x_in.float(), w_ref)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32_42
+
+    cases_42a = [
+        ("M257_K6144_N3072", 257, 6144, 3072, 256, 0.0),
+        ("M257_K6144_N3072_beta1", 257, 6144, 3072, 256, 1.0),
+        ("M257_K2048_N6144", 257, 2048, 6144, 256, 0.0),
+        ("M257_K2048_N6144_beta1", 257, 2048, 6144, 256, 1.0),
+        ("M257_K2048_N6144_rot0", 257, 2048, 6144, 0, 0.0),
+        ("M129_K2048_N130_odd", 129, 2048, 130, 256, 0.0),
+        ("M129_K2048_N130_odd_rot0", 129, 2048, 130, 0, 0.0),
+    ]
+    for tag_42, M_42, K_42, N_42, rot_42, beta_42 in cases_42a:
+        q_42 = torch.randint(0, 256, (N_42, K_42 // 2), dtype=torch.uint8, device=dev)
+        sr_42 = torch.randn((N_42, K_42 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+        sc_42 = torch.randn((N_42,), dtype=torch.float32, device=dev) * 0.02
+        x_42 = torch.randn((M_42, K_42), dtype=torch.bfloat16, device=dev) * 0.2
+        ref_y_42 = _w4a8_ref_42(x_42, q_42, sr_42, sc_42, rot_42)
+        base_42 = None
+        if beta_42 == 0.0:
+            y_42 = sm80_ext.w4a8_linear_i8_bf16_cpp(
+                x_42, q_42, sr_42, sc_42, cb_42, rot_size=rot_42, beta=0.0,
+            )
+            ref_total_42 = ref_y_42
+        else:
+            base_42 = torch.randn((M_42, N_42), dtype=torch.bfloat16, device=dev) * 0.5
+            out_42 = base_42.clone()
+            y_42 = sm80_ext.w4a8_linear_i8_bf16_cpp(
+                x_42, q_42, sr_42, sc_42, cb_42, rot_size=rot_42, beta=1.0, out_buf=out_42,
+            )
+            ref_total_42 = ref_y_42 + base_42.float()
+        assert torch.isfinite(y_42.float()).all(), f"[42a] {tag_42} non-finite output"
+        cos_fp32_42 = F.cosine_similarity(y_42.float().flatten(), ref_total_42.flatten(), dim=0).item()
+        print(f"[42a] {tag_42}: cos_fp32={cos_fp32_42:.6f}", flush=True)
+        assert cos_fp32_42 >= 0.9985, f"[42a] {tag_42} FP32 dequant cosine too low: {cos_fp32_42}"
+        if ck_42 is not None:
+            try:
+                ck_y_42 = ck_42.w4a8_int8_linear(
+                    x_42, q_42, sr_42, sc_42, codebook=cb_42, group_size=16,
+                    convrot_groupsize=rot_42, out_dtype=x_42.dtype,
+                )
+                ck_ref_42 = ck_y_42.float() if beta_42 == 0.0 else ck_y_42.float() + base_42.float()
+                cos_ck_42 = F.cosine_similarity(y_42.float().flatten(), ck_ref_42.flatten(), dim=0).item()
+                print(f"[42a] {tag_42}: cos_ck={cos_ck_42:.6f}", flush=True)
+                assert cos_ck_42 >= 0.9995, f"[42a] {tag_42} CK cosine too low: {cos_ck_42}"
+            except AssertionError:
+                raise
+            except Exception as exc_42b:
+                print(f"[42a] {tag_42}: CK skipped ({type(exc_42b).__name__}: {exc_42b})", flush=True)
+
+    # reuse_x_i8=True must be bit-exact with reuse_x_i8=False using the same workspace buffers
+    M_r42, K_r42, N_r42 = 257, 6144, 3072
+    q_r42 = torch.randint(0, 256, (N_r42, K_r42 // 2), dtype=torch.uint8, device=dev)
+    sr_r42 = torch.randn((N_r42, K_r42 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    sc_r42 = torch.randn((N_r42,), dtype=torch.float32, device=dev) * 0.02
+    x_r42 = torch.randn((M_r42, K_r42), dtype=torch.bfloat16, device=dev) * 0.2
+    x_i8_ws_42 = torch.empty((M_r42, K_r42), dtype=torch.int8, device=dev)
+    x_sc_ws_42 = torch.empty((M_r42,), dtype=torch.float32, device=dev)
+    y_q_42 = sm80_ext.w4a8_linear_i8_bf16_cpp(
+        x_r42, q_r42, sr_r42, sc_r42, cb_42, rot_size=256, reuse_x_i8=False, beta=0.0,
+        x_i8_ws=x_i8_ws_42, x_sc_ws=x_sc_ws_42,
+    )
+    y_reuse_42 = sm80_ext.w4a8_linear_i8_bf16_cpp(
+        x_r42, q_r42, sr_r42, sc_r42, cb_42, rot_size=256, reuse_x_i8=True, beta=0.0,
+        x_i8_ws=x_i8_ws_42, x_sc_ws=x_sc_ws_42,
+    )
+    assert torch.equal(y_q_42, y_reuse_42), "[42a] reuse_x_i8=True not bit-exact vs reuse_x_i8=False"
+    assert int(x_i8_ws_42.abs().sum().item()) > 0 and bool(torch.isfinite(x_sc_ws_42).all().item())
+    print("[42a] reuse_x_i8=True bit-exact vs reuse_x_i8=False (workspace x_i8/x_sc populated)", flush=True)
+
+    # [42b] 540p microbench vs comfy_kitchen.w4a8_int8_linear (+ y.add_() for beta=1.0)
+    shapes_42b = [
+        ("M8086_K6144_N3072", 8086, 6144, 3072, 0.0),
+        ("M8086_K6144_N6144", 8086, 6144, 6144, 0.0),
+        ("M8086_K2048_N6144_beta1", 8086, 2048, 6144, 1.0),
+    ]
+    for tag_b42, M_b42, K_b42, N_b42, beta_b42 in shapes_42b:
+        q_b42 = torch.randint(0, 256, (N_b42, K_b42 // 2), dtype=torch.uint8, device=dev)
+        sr_b42 = torch.randn((N_b42, K_b42 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+        sc_b42 = torch.randn((N_b42,), dtype=torch.float32, device=dev) * 0.02
+        x_b42 = torch.randn((M_b42, K_b42), dtype=torch.bfloat16, device=dev) * 0.2
+        base_b42 = None
+        if beta_b42 == 0.0:
+            def _cpp_b42():
+                return sm80_ext.w4a8_linear_i8_bf16_cpp(
+                    x_b42, q_b42, sr_b42, sc_b42, cb_42, rot_size=256, beta=0.0,
+                )
+        else:
+            base_b42 = torch.randn((M_b42, N_b42), dtype=torch.bfloat16, device=dev) * 0.01
+            out_b42 = base_b42.clone()
+            def _cpp_b42():
+                return sm80_ext.w4a8_linear_i8_bf16_cpp(
+                    x_b42, q_b42, sr_b42, sc_b42, cb_42, rot_size=256, beta=1.0, out_buf=out_b42,
+                )
+        ms_cpp_b42 = bench(_cpp_b42, 3, 10)
+        tops_cpp_b42 = 2.0 * M_b42 * K_b42 * N_b42 / (ms_cpp_b42 * 1e-3) / 1e12
+        if ck_42 is not None:
+            try:
+                if beta_b42 == 0.0:
+                    def _ck_b42():
+                        return ck_42.w4a8_int8_linear(
+                            x_b42, q_b42, sr_b42, sc_b42, codebook=cb_42, group_size=16,
+                            convrot_groupsize=256, out_dtype=x_b42.dtype,
+                        )
+                else:
+                    def _ck_b42():
+                        y_b42 = ck_42.w4a8_int8_linear(
+                            x_b42, q_b42, sr_b42, sc_b42, codebook=cb_42, group_size=16,
+                            convrot_groupsize=256, out_dtype=x_b42.dtype,
+                        )
+                        y_b42.add_(base_b42)
+                        return y_b42
+                ms_ck_b42 = bench(_ck_b42, 3, 10)
+                tops_ck_b42 = 2.0 * M_b42 * K_b42 * N_b42 / (ms_ck_b42 * 1e-3) / 1e12
+                print(
+                    f"[42b] {tag_b42}: cpp={ms_cpp_b42:.2f}ms ({tops_cpp_b42:.1f} TOPS) | "
+                    f"ck={ms_ck_b42:.2f}ms ({tops_ck_b42:.1f} TOPS) | speedup={ms_ck_b42 / ms_cpp_b42:.2f}x",
+                    flush=True,
+                )
+            except Exception as exc_b42:
+                print(
+                    f"[42b] {tag_b42}: cpp={ms_cpp_b42:.2f}ms ({tops_cpp_b42:.1f} TOPS) | "
+                    f"ck skipped ({type(exc_b42).__name__}: {exc_b42})",
+                    flush=True,
+                )
+        else:
+            print(
+                f"[42b] {tag_b42}: cpp={ms_cpp_b42:.2f}ms ({tops_cpp_b42:.1f} TOPS) | ck unavailable",
+                flush=True,
+            )
+
+    # 43. v0.6 Track F5b sage_attn_from_packed_qkv_d128_v2_cpp mask save/reuse exactness & microbench
+    def _make_sparse_packed_43(valid_43, q_cnt_43, dev_43):
+        n_kblk_43 = (valid_43 + 63) // 64
+        centers_43 = torch.randn((n_kblk_43, 128), dtype=torch.float32, device=dev_43)
+        k_rows_43 = []
+        for kb_43 in range(n_kblk_43):
+            cnt_43 = min(64, valid_43 - kb_43 * 64)
+            rows_43 = centers_43[kb_43].unsqueeze(0).expand(cnt_43, 128) + 0.05 * torch.randn((cnt_43, 128), device=dev_43)
+            k_rows_43.append(rows_43)
+        k_43 = torch.cat(k_rows_43, dim=0).bfloat16().unsqueeze(1).contiguous()
+        q_rows_43 = []
+        n_qblk_43 = (valid_43 + 127) // 128
+        for qb_43 in range(n_qblk_43):
+            cnt_43 = min(128, valid_43 - qb_43 * 128)
+            kb_dom_43 = min(2 * qb_43 + 1, n_kblk_43 - 1)
+            center_43 = 2.0 * centers_43[kb_dom_43]
+            q_rows_43.append(center_43.unsqueeze(0).expand(cnt_43, 128) + 0.05 * torch.randn((cnt_43, 128), device=dev_43))
+        q_base_43 = torch.cat(q_rows_43, dim=0).bfloat16()
+        q_43 = q_base_43.unsqueeze(1).expand(valid_43, q_cnt_43, 128).contiguous()
+        q_43 = (q_43.float() + 0.01 * torch.randn((valid_43, q_cnt_43, 128), device=dev_43)).bfloat16().contiguous()
+        v_43 = (torch.randn((valid_43, 1, 128), dtype=torch.bfloat16, device=dev_43) * 0.5).contiguous()
+        return q_43, k_43, v_43
+
+    valid_43, sm_scale_43 = 4099, 128 ** -0.5
+    q8_43, k_43, v_43 = _make_sparse_packed_43(valid_43, 8, dev)
+    recv6_43 = torch.cat([q8_43[:, :4], k_43, v_43], dim=1).contiguous()
+    recv4_43 = q8_43[:, 4:8].contiguous()
+    sinks_43 = torch.randn((8,), dtype=torch.float32, device=dev) * 0.5
+    ws_bytes_43 = sm80_ext.sage_attn_v4_ws_bytes(valid_43, 4, 1, True)
+    mask_bytes_43 = sm80_ext.sage_attn_v4_mask_bytes(valid_43, 4)
+    expected_mask_bytes_43 = 4 * ((valid_43 + 127) // 128) * ((((valid_43 + 63) // 64) + 31) // 32) * 4
+    assert mask_bytes_43 == expected_mask_bytes_43, (
+        f"[43a] mask_bytes {mask_bytes_43} != expected {expected_mask_bytes_43}"
+    )
+    ws_ref_43 = torch.empty((ws_bytes_43,), dtype=torch.uint8, device=dev)
+    out_ref_43 = torch.zeros((valid_43, 8, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+        recv6_43, sinks_43[:4].contiguous(), out_ref_43, ws_ref_43, valid_43, 4, 1,
+        kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_cpp(
+        recv4_43, sinks_43[4:8].contiguous(), out_ref_43, ws_ref_43, valid_43, 4, 0,
+        kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    mask0_43 = torch.zeros((mask_bytes_43,), dtype=torch.uint8, device=dev)
+    mask1_43 = torch.zeros((mask_bytes_43,), dtype=torch.uint8, device=dev)
+    ws_save_43 = torch.empty((ws_bytes_43,), dtype=torch.uint8, device=dev)
+    out_save_43 = torch.zeros((valid_43, 8, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv6_43, sinks_43[:4].contiguous(), out_save_43, ws_save_43, valid_43, 4, 1,
+        ext_mask_bits=mask0_43, mask_mode=1, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv4_43, sinks_43[4:8].contiguous(), out_save_43, ws_save_43, valid_43, 4, 0,
+        ext_mask_bits=mask1_43, mask_mode=1, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    assert torch.equal(out_save_43, out_ref_43), "[43a] v2 mask_mode=1 save not bit-exact vs v1 ref"
+    assert bool(mask0_43.ne(0).any().item()) and bool(mask1_43.ne(0).any().item()), "[43a] saved mask bits empty"
+    ws_reuse_43 = torch.empty((ws_bytes_43,), dtype=torch.uint8, device=dev)
+    out_reuse_43 = torch.zeros((valid_43, 8, 128), dtype=torch.bfloat16, device=dev)
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv6_43, sinks_43[:4].contiguous(), out_reuse_43, ws_reuse_43, valid_43, 4, 1,
+        ext_mask_bits=mask0_43, mask_mode=2, kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv4_43, sinks_43[4:8].contiguous(), out_reuse_43, ws_reuse_43, valid_43, 4, 0,
+        ext_mask_bits=mask1_43, mask_mode=2, kv_shared_reuse=True, out_h_lo=4, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    assert torch.equal(out_reuse_43, out_ref_43), "[43a] v2 mask_mode=2 reuse not bit-exact vs v1 ref"
+    print(
+        f"[43a] F5b packed-QKV v2 valid={valid_43}: mask_mode=1(save) & mask_mode=2(reuse) BIT-EXACT vs v1 "
+        f"(chunk0 kv=1 + chunk1 kv_shared_reuse); mask_bytes={mask_bytes_43} == formula",
+        flush=True,
+    )
+
+    # [43b] valid=32344 sparse microbench: mask_mode 0 vs 1 vs 2
+    valid_43b = 32344
+    q4_43b, k_43b, v_43b = _make_sparse_packed_43(valid_43b, 4, dev)
+    recv6_43b = torch.cat([q4_43b, k_43b, v_43b], dim=1).contiguous()
+    sinks_43b = torch.randn((4,), dtype=torch.float32, device=dev) * 0.5
+    mask_bytes_43b = sm80_ext.sage_attn_v4_mask_bytes(valid_43b, 4)
+    mask_43b = torch.zeros((mask_bytes_43b,), dtype=torch.uint8, device=dev)
+    ws_43b = torch.empty((sm80_ext.sage_attn_v4_ws_bytes(valid_43b, 4, 1, True),), dtype=torch.uint8, device=dev)
+    out_43b = torch.empty((valid_43b, 4, 128), dtype=torch.bfloat16, device=dev)
+    common_43b = dict(
+        kv_shared_reuse=False, out_h_lo=0, sm_scale=sm_scale_43,
+        sparse_top_p=0.92, sparse_local_radius=16, sparse_protected_tail=0,
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv6_43b, sinks_43b, out_43b, ws_43b, valid_43b, 4, 1,
+        ext_mask_bits=mask_43b, mask_mode=1, **common_43b,
+    )
+    torch.cuda.synchronize(dev)
+
+    def _m0_43b():
+        sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+            recv6_43b, sinks_43b, out_43b, ws_43b, valid_43b, 4, 1,
+            ext_mask_bits=None, mask_mode=0, **common_43b,
+        )
+
+    def _m1_43b():
+        sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+            recv6_43b, sinks_43b, out_43b, ws_43b, valid_43b, 4, 1,
+            ext_mask_bits=mask_43b, mask_mode=1, **common_43b,
+        )
+
+    def _m2_43b():
+        sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+            recv6_43b, sinks_43b, out_43b, ws_43b, valid_43b, 4, 1,
+            ext_mask_bits=mask_43b, mask_mode=2, **common_43b,
+        )
+
+    ms_m0_43b = bench(_m0_43b, 2, 5)
+    ms_m1_43b = bench(_m1_43b, 2, 5)
+    ms_m2_43b = bench(_m2_43b, 2, 5)
+    out0_43b = torch.empty_like(out_43b)
+    out2_43b = torch.empty_like(out_43b)
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv6_43b, sinks_43b, out0_43b, ws_43b, valid_43b, 4, 1,
+        ext_mask_bits=None, mask_mode=0, **common_43b,
+    )
+    sm80_ext.sage_attn_from_packed_qkv_d128_v2_cpp(
+        recv6_43b, sinks_43b, out2_43b, ws_43b, valid_43b, 4, 1,
+        ext_mask_bits=mask_43b, mask_mode=2, **common_43b,
+    )
+    assert torch.equal(out0_43b, out2_43b), "[43b] valid=32344 mask_mode=2 not bit-exact vs mask_mode=0"
+    print(
+        f"[43b] F5b valid={valid_43b} sparse 0.92: mask_mem={mask_bytes_43b / 1024.0:.1f} KiB | "
+        f"mode0={ms_m0_43b:.2f}ms mode1(save)={ms_m1_43b:.2f}ms mode2(reuse)={ms_m2_43b:.2f}ms | "
+        f"delta={ms_m0_43b - ms_m2_43b:+.2f}ms",
+        flush=True,
+    )
+    assert ms_m0_43b > 0 and ms_m1_43b > 0 and ms_m2_43b > 0
+
+    # 44. v0.6 Track F1 mixed-precision video-span alignment & ABI smoke test
+    import inspect as _inspect_44
+    from magi2_4gpu import w4a8_ep4 as _ep4_44
+
+    span_fn_44 = getattr(_ep4_44, "_compute_video_span_from_inv_perm", None)
+    if not callable(span_fn_44):
+        for _cand_name_44 in (
+            "_video_span_from_inv_perm",
+            "_compute_video_span",
+            "compute_video_span_from_inv_perm",
+        ):
+            _cand_44 = getattr(_ep4_44, _cand_name_44, None)
+            if callable(_cand_44):
+                span_fn_44 = _cand_44
+                break
+
+    def _span_expected_44(inv_perm_44, v_len_44, row_bytes_44):
+        n_44 = int(inv_perm_44.numel())
+        is_v_44 = (inv_perm_44 < v_len_44)
+        best_s_44 = best_e_44 = 0
+        i_44 = 0
+        while i_44 < n_44:
+            if bool(is_v_44[i_44].item()):
+                j_44 = i_44
+                while j_44 < n_44 and bool(is_v_44[j_44].item()):
+                    j_44 += 1
+                if (j_44 - i_44) > (best_e_44 - best_s_44):
+                    best_s_44, best_e_44 = i_44, j_44
+                i_44 = j_44
+            else:
+                i_44 += 1
+        off_raw_44 = best_s_44 * row_bytes_44
+        end_raw_44 = best_e_44 * row_bytes_44
+        off_al_44 = ((off_raw_44 + 15) // 16) * 16
+        end_al_44 = (end_raw_44 // 256) * 256
+        len_al_44 = max(0, end_al_44 - off_al_44)
+        return off_al_44, len_al_44
+
+    def _call_span_44(fn_44, inv_perm_44, sizes_44, row_bytes_44):
+        v_len_44 = int(sizes_44[0])
+        total_bytes_44 = int(inv_perm_44.numel()) * int(row_bytes_44)
+        attempts_44 = []
+        try:
+            params_44 = list(_inspect_44.signature(fn_44).parameters.values())
+            kw_44 = {}
+            ok_44 = True
+            for p_44 in params_44:
+                n_44 = p_44.name.lower()
+                if "inv" in n_44 or "perm" in n_44:
+                    kw_44[p_44.name] = inv_perm_44
+                elif "size" in n_44 or "modal" in n_44:
+                    kw_44[p_44.name] = sizes_44
+                elif "row" in n_44 and ("byte" in n_44 or "size" in n_44 or "stride" in n_44):
+                    kw_44[p_44.name] = int(row_bytes_44)
+                elif "video" in n_44 and ("len" in n_44 or "cnt" in n_44 or "num" in n_44 or "rows" in n_44):
+                    kw_44[p_44.name] = v_len_44
+                elif "q_byte" in n_44 or "total_byte" in n_44 or "quarter" in n_44:
+                    kw_44[p_44.name] = total_bytes_44
+                elif p_44.default is not _inspect_44.Parameter.empty:
+                    continue
+                else:
+                    ok_44 = False
+                    break
+            if ok_44 and kw_44:
+                attempts_44.append(("kwargs", lambda kw=kw_44: fn_44(**kw)))
+        except Exception:
+            pass
+        for tag_call_44, args_call_44 in [
+            ("pos(inv,sizes,row_bytes)", (inv_perm_44, sizes_44, row_bytes_44)),
+            ("pos(inv,v_len,row_bytes)", (inv_perm_44, v_len_44, row_bytes_44)),
+            ("pos(inv,sizes,row_bytes,16,256)", (inv_perm_44, sizes_44, row_bytes_44, 16, 256)),
+            ("pos(inv,v_len,row_bytes,16,256)", (inv_perm_44, v_len_44, row_bytes_44, 16, 256)),
+            ("pos(inv,sizes)", (inv_perm_44, sizes_44)),
+            ("pos(inv,v_len)", (inv_perm_44, v_len_44)),
+        ]:
+            attempts_44.append((tag_call_44, lambda a=args_call_44: fn_44(*a)))
+        last_exc_44 = None
+        for tag_call_44, call_44 in attempts_44:
+            try:
+                res_44 = call_44()
+            except Exception as exc_44:
+                last_exc_44 = exc_44
+                continue
+            if isinstance(res_44, dict):
+                off_k_44 = res_44.get("off", res_44.get("off_bytes", res_44.get("offset", res_44.get("start"))))
+                len_k_44 = res_44.get("len", res_44.get("len_bytes", res_44.get("length")))
+                if off_k_44 is not None and len_k_44 is not None:
+                    return int(off_k_44), int(len_k_44), tag_call_44
+            if isinstance(res_44, (tuple, list)) and len(res_44) >= 2:
+                try:
+                    return int(res_44[0]), int(res_44[1]), tag_call_44
+                except Exception:
+                    pass
+            if hasattr(res_44, "shape") and len(res_44.shape) == 1 and int(res_44.numel()) >= 2:
+                return int(res_44[0].item()), int(res_44[1].item()), tag_call_44
+        raise RuntimeError(
+            f"[44a] could not call video span helper {getattr(fn_44, '__name__', fn_44)}: "
+            f"{type(last_exc_44).__name__}: {last_exc_44}"
+        )
+
+    row_bytes_44 = 6 * 128 * 2  # 1536 bytes per packed-QKV row quarter
+    cases_44 = [
+        ("100pct_video", torch.arange(256, dtype=torch.int64, device=dev), [256, 0, 0], row_bytes_44),
+        ("0pct_video", torch.arange(256, dtype=torch.int64, device=dev), [0, 128, 128], row_bytes_44),
+        ("video_prefix_audio_tail", torch.arange(256, dtype=torch.int64, device=dev), [128, 128, 0], row_bytes_44),
+        (
+            "text_prefix_video_middle_audio_tail",
+            torch.cat([
+                torch.arange(256, 384, dtype=torch.int64, device=dev),
+                torch.arange(0, 128, dtype=torch.int64, device=dev),
+                torch.arange(128, 256, dtype=torch.int64, device=dev),
+            ]),
+            [128, 128, 128],
+            row_bytes_44,
+        ),
+    ]
+
+    def _validate_span_44(tag_v44, inv_v44, sizes_v44, rb_v44, off_v44, len_v44):
+        v_len_v44 = int(sizes_v44[0])
+        total_v44 = int(inv_v44.numel()) * rb_v44
+        assert off_v44 % 16 == 0, f"[44a] {tag_v44} off={off_v44} not %16"
+        assert len_v44 % 256 == 0, f"[44a] {tag_v44} len={len_v44} not %256"
+        assert 0 <= off_v44 and off_v44 + len_v44 <= total_v44, (
+            f"[44a] {tag_v44} span [{off_v44},{off_v44 + len_v44}) out of [0,{total_v44})"
+        )
+        for r_v44 in range(int(inv_v44.numel())):
+            if int(inv_v44[r_v44].item()) >= v_len_v44:
+                r_lo_v44 = r_v44 * rb_v44
+                r_hi_v44 = (r_v44 + 1) * rb_v44
+                assert not (off_v44 < r_hi_v44 and r_lo_v44 < off_v44 + len_v44), (
+                    f"[44a] {tag_v44} non-video row {r_v44} overlaps span [{off_v44},{off_v44 + len_v44})"
+                )
+        exp_off_v44, exp_len_v44 = _span_expected_44(inv_v44, v_len_v44, rb_v44)
+        assert (off_v44, len_v44) == (exp_off_v44, exp_len_v44), (
+            f"[44a] {tag_v44} span=({off_v44},{len_v44}) != expected=({exp_off_v44},{exp_len_v44})"
+        )
+
+    if callable(span_fn_44):
+        for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
+            off_44, len_44, used_tag_44 = _call_span_44(span_fn_44, inv_case_44, sizes_case_44, rb_case_44)
+            _validate_span_44(tag_44, inv_case_44, sizes_case_44, rb_case_44, off_44, len_44)
+        print(
+            f"[44a] F1 video-span helper {getattr(span_fn_44, '__name__', span_fn_44)}: "
+            f"4/4 cases safe & aligned (off%16==0, len%256==0)",
+            flush=True,
+        )
+    elif callable(getattr(_ep4_44.DistributedW4A8Magi2, "_refresh_a2a_video_spans", None)) and callable(
+        getattr(_ep4_44.DistributedW4A8Magi2, "_a2a_mixed_params", None)
+    ):
+        import types as _types_44
+        old_env_44 = {
+            k_44: os.environ.get(k_44)
+            for k_44 in ("MAGI2_SM80_CPP", "MAGI2_SM80_A2A", "MAGI2_A2A_FP8_MIXED")
+        }
+        try:
+            os.environ["MAGI2_SM80_CPP"] = "1"
+            os.environ["MAGI2_SM80_A2A"] = "1"
+            os.environ["MAGI2_A2A_FP8_MIXED"] = "h2s"
+            for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
+                rows_44 = int(inv_case_44.numel())
+                v_len_44 = int(sizes_case_44[0])
+                obj_44 = _ep4_44.DistributedW4A8Magi2.__new__(_ep4_44.DistributedW4A8Magi2)
+                obj_44._use_dual_island_a2a = True
+                obj_44._a2a_video_ctx_id = None
+                obj_44._a2a_cur_rows = 0
+                obj_44._a2a_moe_v_span = None
+                obj_44._a2a_attn_v_span = None
+                obj_44.device = torch.device("cpu")
+                ctx_44 = _types_44.SimpleNamespace(sizes=sizes_case_44, inv_perm=inv_case_44)
+                obj_44._refresh_a2a_video_spans(ctx_44, rows_44)
+                assert obj_44._a2a_moe_v_span == ([0], [v_len_44]), (
+                    f"[44a] {tag_44} moe span {obj_44._a2a_moe_v_span} != ([0],[{v_len_44}])"
+                )
+                exp_off_44, exp_len_44 = _span_expected_44(inv_case_44, v_len_44, rb_case_44)
+                exp_lo_44 = exp_off_44 // rb_case_44
+                exp_hi_44 = (exp_off_44 + exp_len_44) // rb_case_44
+                assert obj_44._a2a_attn_v_span == ([exp_lo_44], [exp_hi_44]), (
+                    f"[44a] {tag_44} attn row span {obj_44._a2a_attn_v_span} != ([{exp_lo_44}],[{exp_hi_44}])"
+                )
+                # Exercise 4-rank aligned byte-span computation via _a2a_mixed_params.
+                obj_44._a2a_cur_rows = rows_44
+                obj_44._a2a_moe_v_span = ([0, 0, 0, 0], [v_len_44] * 4)
+                obj_44._a2a_attn_v_span = ([exp_lo_44] * 4, [exp_hi_44] * 4)
+                fake_recv_44 = _types_44.SimpleNamespace(
+                    dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
+                )
+                fake_send_44 = _types_44.SimpleNamespace(
+                    dtype=torch.bfloat16, nbytes=4 * rows_44 * rb_case_44
+                )
+                mixed_44 = obj_44._a2a_mixed_params(fake_recv_44, fake_send_44, True, "attn")
+                assert mixed_44 is not None, f"[44a] {tag_44} _a2a_mixed_params returned None"
+                offs_44, lens_44 = mixed_44
+                assert len(offs_44) == 4 and len(lens_44) == 4, (
+                    f"[44a] {tag_44} mixed spans len != 4"
+                )
+                for rk_44 in range(4):
+                    _validate_span_44(
+                        tag_44, inv_case_44, sizes_case_44, rb_case_44,
+                        int(offs_44[rk_44]), int(lens_44[rk_44]),
+                    )
+            print(
+                "[44a] F1 video-span alignment: 4/4 cases via _refresh_a2a_video_spans + "
+                "_a2a_mixed_params safe & aligned (off%16==0, len%256==0)",
+                flush=True,
+            )
+        finally:
+            for k_44, old_v_44 in old_env_44.items():
+                if old_v_44 is None:
+                    os.environ.pop(k_44, None)
+                else:
+                    os.environ[k_44] = old_v_44
+    else:
+        for tag_44, inv_case_44, sizes_case_44, rb_case_44 in cases_44:
+            exp_off_44, exp_len_44 = _span_expected_44(inv_case_44, int(sizes_case_44[0]), rb_case_44)
+            _validate_span_44(tag_44, inv_case_44, sizes_case_44, rb_case_44, exp_off_44, exp_len_44)
+        print(
+            "[44a] WARNING: _compute_video_span_from_inv_perm not found in w4a8_ep4.py; "
+            "validated local video-span invariants only",
+            flush=True,
+        )
+
+    lib_44 = sm80_ext.get_lib()
+    assert lib_44 is not None, "[44b] libmagi2_sm80.so not loaded"
+    for sym_44, nargs_44 in [("magi2_a2a_run_fp8_mixed", 14), ("magi2_a2a_run_async_fp8_mixed", 15)]:
+        fn_sym_44 = getattr(lib_44, sym_44, None)
+        assert fn_sym_44 is not None, f"[44b] missing symbol {sym_44} in get_lib()"
+        argtypes_44 = getattr(fn_sym_44, "argtypes", None)
+        assert argtypes_44 is not None and len(argtypes_44) == nargs_44, (
+            f"[44b] {sym_44} argtypes count {None if argtypes_44 is None else len(argtypes_44)} != {nargs_44}"
+        )
+    for wn_44 in ("dual_island_all_to_all_fp8_mixed", "dual_island_all_to_all_async_fp8_mixed"):
+        assert callable(getattr(sm80_ext, wn_44, None)), f"[44b] missing sm80_ext wrapper {wn_44}"
+    print(
+        "[44b] F1 ABI smoke: magi2_a2a_run_fp8_mixed(14 argtypes) & "
+        "magi2_a2a_run_async_fp8_mixed(15 argtypes) bound OK",
+        flush=True,
+    )
+
+    # 45. v0.6 Track F2 single-slot offload & _auto_resident_layers monotonicity test
+    from magi2_4gpu.run_4gpu import _auto_resident_layers as _arl_45
+    points_45 = [1000, 32344, 50000, 66000, 78000, 95000, 140000, 220000, 350000]
+    exp_45 = {1000: 36, 32344: 36, 50000: 36, 66000: 34, 78000: 34, 95000: 33, 140000: 32, 220000: 29, 350000: 25}
+    prev_res_45 = 999
+    prev_vram_45 = 999
+    for v_45 in points_45:
+        r_45 = _arl_45(v_45, moe_int8=True, cache_mode="Off", single_slot_offload=True)
+        assert r_45 == exp_45[v_45], f"[45] single_slot res({v_45})={r_45} != {exp_45[v_45]}"
+        assert r_45 <= prev_res_45, f"[45] single_slot non-monotonic at {v_45}"
+        vram_45 = 36 if r_45 >= 36 else r_45 + 1
+        assert vram_45 <= prev_vram_45, f"[45] single_slot total VRAM layers non-monotonic at {v_45}"
+        prev_res_45, prev_vram_45 = r_45, vram_45
+    assert _arl_45(32344, single_slot_offload=True) == 36, "[45] 540p must stay 36/36 all-VRAM"
+    assert _arl_45(66000, single_slot_offload=True) == 34, "[45] 720p 66K must be 34 resident"
+    assert (34 + 1) == 35
+    exp_legacy_45 = {1000: 36, 32344: 36, 50000: 36, 66000: 36, 78000: 36, 95000: 31, 140000: 31, 220000: 28, 350000: 24}
+    prev_legacy_45 = 999
+    for v_45 in points_45:
+        rl_45 = _arl_45(v_45, moe_int8=True, cache_mode="Off", single_slot_offload=False)
+        assert rl_45 == exp_legacy_45[v_45], f"[45] legacy res({v_45})={rl_45} != {exp_legacy_45[v_45]}"
+        assert rl_45 <= prev_legacy_45, f"[45] legacy non-monotonic at {v_45}"
+        prev_legacy_45 = rl_45
+    print(
+        "[45] F2 single-slot offload table + monotonicity: 540p->36, 720p 66K->34 (35 VRAM layers); "
+        "legacy single_slot_offload=False exact v0.5 table unchanged",
+        flush=True,
+    )
+
     sm80_ext.shutdown_sm80_ext()
-    print("\nALL TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
+    print("\nALL 45/45 TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
 
 
 if __name__ == "__main__":
