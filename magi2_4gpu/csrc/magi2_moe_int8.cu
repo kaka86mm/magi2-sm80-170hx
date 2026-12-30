@@ -1392,22 +1392,23 @@ __global__ void __launch_bounds__(32) k_sm80_moe_build_batch_plan_gpu_v2(
     for (int le = 0; le < span; ++le) {
       E_ids_out[le] = base + lo + le;
     }
-    const int slice_end = slice_off + slice_cap;
-    int cursor = 0;
+    const int64_t slice_end = static_cast<int64_t>(slice_off) + static_cast<int64_t>(slice_cap);
+    int64_t cursor = 0;
     int emitted = 0;
     for (int local_e = 0; local_e < span; ++local_e) {
       const int c = __ldg(Counts_gpu + lo + local_e);
-      const int e_lo = cursor;
-      const int e_hi = cursor + c;
-      const int s0 = (e_lo > slice_off) ? e_lo : slice_off;
-      const int s1 = (e_hi < slice_end) ? e_hi : slice_end;
+      const int64_t e_lo = cursor;
+      const int64_t e_hi = cursor + c;
+      const int64_t s0 = (e_lo > static_cast<int64_t>(slice_off)) ? e_lo
+                                                                  : static_cast<int64_t>(slice_off);
+      const int64_t s1 = (e_hi < slice_end) ? e_hi : slice_end;
       if (s1 > s0) {
-        const int rel_lo = s0 - slice_off;
-        const int rel_hi = s1 - slice_off;
-        for (int rs = rel_lo; rs < rel_hi && emitted < max_tiles; rs += bm) {
-          const int re = (rs + bm < rel_hi) ? (rs + bm) : rel_hi;
-          Tile_table_out[emitted * 3 + 0] = rs;
-          Tile_table_out[emitted * 3 + 1] = re;
+        const int64_t rel_lo = s0 - static_cast<int64_t>(slice_off);
+        const int64_t rel_hi = s1 - static_cast<int64_t>(slice_off);
+        for (int64_t rs = rel_lo; rs < rel_hi && emitted < max_tiles; rs += bm) {
+          const int64_t re = (rs + bm < rel_hi) ? (rs + bm) : rel_hi;
+          Tile_table_out[emitted * 3 + 0] = static_cast<int32_t>(rs);
+          Tile_table_out[emitted * 3 + 1] = static_cast<int32_t>(re);
           Tile_table_out[emitted * 3 + 2] = local_e;
           ++emitted;
         }
@@ -1416,10 +1417,10 @@ __global__ void __launch_bounds__(32) k_sm80_moe_build_batch_plan_gpu_v2(
     }
     Num_tiles_out[0] = emitted;
     Slice_meta_out[0] = abs_batch_start + slice_off;
-    const int clamped_end = (cursor < slice_end) ? cursor : slice_end;
-    int slice_rows = clamped_end - slice_off;
+    const int64_t clamped_end = (cursor < slice_end) ? cursor : slice_end;
+    int64_t slice_rows = clamped_end - static_cast<int64_t>(slice_off);
     if (slice_rows < 0) slice_rows = 0;
-    Slice_meta_out[1] = slice_rows;
+    Slice_meta_out[1] = static_cast<int32_t>(slice_rows);
   }
 }
 
@@ -1474,14 +1475,16 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_fwht_64x256_
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int tok_off = (Tok_off_gpu_opt != nullptr) ? __ldg(Tok_off_gpu_opt) : 0;
 
   if (tid < 64) {
     const bool ok = (m0 + tid) < row_end;
     const int32_t src_tok =
-        ok ? ((Tok_idx_i32_opt != nullptr) ? __ldg(Tok_idx_i32_opt + tok_off + m0 + tid)
-                                           : (m0 + tid))
+        ok ? ((Tok_idx_i32_opt != nullptr)
+                  ? __ldg(Tok_idx_i32_opt + static_cast<int64_t>(tok_off) + m0 + tid)
+                  : (m0 + tid))
            : 0;
     sTok[tid] = src_tok;
     sXsc[tid] = ok ? __ldg(Head_x_scales + src_tok) : 0.0f;
@@ -1858,10 +1861,14 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_scatter_i8_32x256_grp2
   if constexpr (kScatter) {
     float* Out_f32 = reinterpret_cast<float*>(Out_ptr);
     const int tok_off = (Tok_off_gpu_opt != nullptr) ? __ldg(Tok_off_gpu_opt) : 0;
-    const int32_t tok0 = v0_ok ? __ldg(Tok_idx_i32_opt + tok_off + m0 + r0) : 0;
-    const int32_t tok1 = v1_ok ? __ldg(Tok_idx_i32_opt + tok_off + m0 + r1) : 0;
-    const float wt0 = v0_ok ? __ldg(Wts_f32_opt + tok_off + m0 + r0) : 0.0f;
-    const float wt1 = v1_ok ? __ldg(Wts_f32_opt + tok_off + m0 + r1) : 0.0f;
+    const int32_t tok0 =
+        v0_ok ? __ldg(Tok_idx_i32_opt + static_cast<int64_t>(tok_off) + m0 + r0) : 0;
+    const int32_t tok1 =
+        v1_ok ? __ldg(Tok_idx_i32_opt + static_cast<int64_t>(tok_off) + m0 + r1) : 0;
+    const float wt0 =
+        v0_ok ? __ldg(Wts_f32_opt + static_cast<int64_t>(tok_off) + m0 + r0) : 0.0f;
+    const float wt1 =
+        v1_ok ? __ldg(Wts_f32_opt + static_cast<int64_t>(tok_off) + m0 + r1) : 0.0f;
     const int64_t row0_off = static_cast<int64_t>(tok0) * dst_row_stride;
     const int64_t row1_off = static_cast<int64_t>(tok1) * dst_row_stride;
 #pragma unroll
@@ -2090,10 +2097,14 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_scatter_i8_64x128_grp2
   if constexpr (kScatter) {
     float* Out_f32 = reinterpret_cast<float*>(Out_ptr);
     const int tok_off = (Tok_off_gpu_opt != nullptr) ? __ldg(Tok_off_gpu_opt) : 0;
-    const int32_t tok0 = v0_ok ? __ldg(Tok_idx_i32_opt + tok_off + m0 + r0) : 0;
-    const int32_t tok1 = v1_ok ? __ldg(Tok_idx_i32_opt + tok_off + m0 + r1) : 0;
-    const float wt0 = v0_ok ? __ldg(Wts_f32_opt + tok_off + m0 + r0) : 0.0f;
-    const float wt1 = v1_ok ? __ldg(Wts_f32_opt + tok_off + m0 + r1) : 0.0f;
+    const int32_t tok0 =
+        v0_ok ? __ldg(Tok_idx_i32_opt + static_cast<int64_t>(tok_off) + m0 + r0) : 0;
+    const int32_t tok1 =
+        v1_ok ? __ldg(Tok_idx_i32_opt + static_cast<int64_t>(tok_off) + m0 + r1) : 0;
+    const float wt0 =
+        v0_ok ? __ldg(Wts_f32_opt + static_cast<int64_t>(tok_off) + m0 + r0) : 0.0f;
+    const float wt1 =
+        v1_ok ? __ldg(Wts_f32_opt + static_cast<int64_t>(tok_off) + m0 + r1) : 0.0f;
     const int64_t row0_off = static_cast<int64_t>(tok0) * dst_row_stride;
     const int64_t row1_off = static_cast<int64_t>(tok1) * dst_row_stride;
 #pragma unroll
@@ -2194,6 +2205,7 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_gate_up_swiglu_i8_v31(
 
   const int m0 = __ldg(Tile_table + tile_id * 3 + 0);
   const int row_end = __ldg(Tile_table + tile_id * 3 + 1);
+  if (m0 >= row_end) return;
   const int local_e = __ldg(Tile_table + tile_id * 3 + 2);
   const int total_k_tiles = D_in >> 6;  // >= 2 guaranteed by host guard
 
@@ -2577,7 +2589,8 @@ __global__ void __launch_bounds__(256, 2) k_sm80_moe_down_scatter_i8_64x256_pert
           float* dst_row = Out_f32 + dst_tok * dst_row_stride + n_blk_base;
           const float* src_row = sOut + sr * 264;
 #pragma unroll
-          for (int c = lane; c < 256; c += 32) {
+          for (int i = 0; i < 8; ++i) {
+            const int c = i * 32 + lane;
             atomicAdd(dst_row + c, src_row[c]);
           }
         }
@@ -2859,7 +2872,7 @@ void magi2_moe_build_batch_plan_gpu_v2(const void* Counts_gpu,
                                        int slice_off, int slice_cap, int max_tiles,
                                        void* E_ids_out, void* Tile_table_out,
                                        void* Num_tiles_out, void* Slice_meta_out, void* stream) {
-  if (lo < 0 || hi <= lo || hi > 256 || bm <= 0 || slice_off < 0 || slice_cap <= 0 ||
+  if (lo < 0 || hi <= lo || hi > 256 || bm <= 0 || slice_off < 0 || slice_cap < 0 ||
       max_tiles <= 0) {
     fprintf(stderr,
             "[magi2_moe_int8] bad batch plan v2 args: lo=%d hi=%d bm=%d slice_off=%d slice_cap=%d max_tiles=%d\n",
@@ -2930,6 +2943,12 @@ void magi2_moe_down_scatter_i8_v3(const void* H_i8, const void* H_scales_grp256,
             "[magi2_moe_int8] down_scatter_v3 requires Tok_idx_i32_opt and Wts_f32_opt both NULL or both non-NULL\n");
     std::abort();
   }
+  if (mode_tile < 0 || mode_tile > 2) {
+    fprintf(stderr,
+            "[magi2_moe_int8] down_scatter_v3 invalid mode_tile=%d (expected 0, 1, or 2)\n",
+            mode_tile);
+    std::abort();
+  }
   if (mode_tile == 1 && (D_out & 255) != 0) {
     fprintf(stderr,
             "[magi2_moe_int8] down_scatter_v3 mode_tile=1 requires D_out %% 256 == 0 (got D_out=%d)\n",
@@ -2938,6 +2957,12 @@ void magi2_moe_down_scatter_i8_v3(const void* H_i8, const void* H_scales_grp256,
   }
   const bool use_32x256 = (mode_tile == 1) || (mode_tile == 0 && (D_out & 255) == 0);
   const bool scatter = (Tok_idx_i32_opt != nullptr);
+  if (scatter && dst_row_stride < D_out) {
+    fprintf(stderr,
+            "[magi2_moe_int8] down_scatter_v3 scatter requires dst_row_stride >= D_out (got %lld < %d)\n",
+            static_cast<long long>(dst_row_stride), D_out);
+    std::abort();
+  }
   int dev = 0;
   CK_CUDA(cudaGetDevice(&dev));
   const bool track = (dev >= 0 && dev < 32);
@@ -3080,6 +3105,12 @@ void magi2_moe_down_scatter_i8_64x256_pertok(const void* H_i8, const void* H_sca
   if ((Tok_idx_i32_opt == nullptr) != (Wts_f32_opt == nullptr)) {
     fprintf(stderr,
             "[magi2_moe_int8] down_pertok requires Tok_idx_i32_opt and Wts_f32_opt both NULL or both non-NULL\n");
+    std::abort();
+  }
+  if ((Tok_idx_i32_opt != nullptr) && dst_row_stride < D_out) {
+    fprintf(stderr,
+            "[magi2_moe_int8] down_pertok scatter requires dst_row_stride >= D_out (got %lld < %d)\n",
+            static_cast<long long>(dst_row_stride), D_out);
     std::abort();
   }
   int dev = 0;

@@ -145,19 +145,19 @@ def main() -> int:
     )
     vram_cache = _v02_flag("sm80_vram_cache_enabled")
     sage_v4 = _v02_flag("sm80_sage_v4_enabled")
-    sage_sparse = _v02_flag("sm80_sage_sparse_enabled")
+    sage_sparse = _v02_flag("sm80_sage_sparse_enabled") and sage_v4
     sage_top_p = _v03_val("sm80_sage_top_p", args.sage_top_p)
     sage_local_radius = _v03_val("sm80_sage_local_radius", 16)
-    moe_v2 = _v02_flag("sm80_moe_v2_enabled")
-    attn_4chunk = _v02_flag("sm80_attn_4chunk_enabled")
+    moe_v2 = _v02_flag("sm80_moe_v2_enabled") and moe_int8
+    attn_4chunk = _v02_flag("sm80_attn_4chunk_enabled") and pipe_a2a
     a2a_fp8 = _v02_flag("sm80_a2a_fp8_enabled")
     cache_i8 = _v02_flag("sm80_cache_i8_vram_enabled")
     w4a16_cpp = _v02_flag("sm80_w4a16_cpp_enabled")
-    moe_v3 = _v02_flag("sm80_moe_v3_enabled")
-    moe_v31 = _v02_flag("sm80_moe_v31_enabled")
-    moe_v3_gpu_plan = _v02_flag("sm80_moe_v3_gpu_plan_enabled")
+    moe_v3 = _v02_flag("sm80_moe_v3_enabled") and moe_int8 and not moe_v2
+    moe_v31 = _v02_flag("sm80_moe_v31_enabled") and moe_int8 and not moe_v2 and not moe_v3
+    moe_v3_gpu_plan = _v02_flag("sm80_moe_v3_gpu_plan_enabled") and moe_v3
     moe_v3_down_tile = _v03_val("sm80_moe_v3_down_tile_mode", 0)
-    split_proj = _v02_flag("sm80_split_proj_enabled")
+    split_proj = _v03_val("sm80_split_proj_mode", "off")
     sparse_bn64 = os.environ.get("MAGI2_SAGE_SPARSE_BN64", "0").strip() == "1"
 
     if is_main:
@@ -239,6 +239,11 @@ def main() -> int:
         layer.attention.forward = _mk_attn(orig_attn_fwd)
 
         orig_qkv_fwd = layer.attention.linear_qkv.forward
+        # _fwd_split calls local closures via forward; 4-chunk Sage calls _fwd_split_pair directly.
+        # Wrap forward unconditionally, plus both tuple elements when split W_qkv is active.
+        layer.attention.linear_qkv.forward = lambda *a, _f=orig_qkv_fwd, **kw: _rec(
+            "attn_qkv_proj", lambda: _f(*a, **kw)
+        )
         orig_qkv_pair = getattr(layer.attention.linear_qkv, "_fwd_split_pair", None)
         if isinstance(orig_qkv_pair, tuple) and len(orig_qkv_pair) == 2 and all(
             callable(p) for p in orig_qkv_pair
@@ -247,15 +252,6 @@ def main() -> int:
             layer.attention.linear_qkv._fwd_split_pair = tuple(
                 (lambda *a, _f=p, **kw: _rec("attn_qkv_proj", lambda: _f(*a, **kw)))
                 for p in orig_qkv_pair
-            )
-        elif orig_qkv_pair is None:
-            # Non-split mode: time the monolithic QKV GEMM via forward.
-            layer.attention.linear_qkv.forward = lambda *a, _f=orig_qkv_fwd, **kw: _rec(
-                "attn_qkv_proj", lambda: _f(*a, **kw)
-            )
-        elif callable(orig_qkv_pair):
-            layer.attention.linear_qkv._fwd_split_pair = lambda *a, _f=orig_qkv_pair, **kw: _rec(
-                "attn_qkv_proj", lambda: _f(*a, **kw)
             )
 
         orig_mlp_fwd = layer.mlp.forward
@@ -286,7 +282,7 @@ def main() -> int:
                 callable(p) for p in orig_split_pair
             ):
                 # Track D3 _fwd_split_pair is a 2-tuple (part0, part1), not a single callable.
-                # Wrap BOTH elements so moe_split_merge reports 36*2 + 36 = 108 calls with SPLIT_PROJ=1.
+                # Wrap BOTH elements so moe_split_merge reports 36*2 + 36 = 108 calls with SPLIT_PROJ=all.
                 layer.mlp.split_linear._fwd_split_pair = tuple(
                     (lambda *a, _f=p, **kw: _rec("moe_split_merge", lambda: _f(*a, **kw)))
                     for p in orig_split_pair

@@ -2188,10 +2188,8 @@ static void sage_v4_run_q_and_flash(
     CK_LAUNCH();
   }
 
-  static const bool s_use_sparse_bn64 = []() {
-    const char* e = std::getenv("MAGI2_SAGE_SPARSE_BN64");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
-  }();
+  const char* env_bn64 = std::getenv("MAGI2_SAGE_SPARSE_BN64");
+  const bool use_sparse_bn64 = (env_bn64 != nullptr && env_bn64[0] == '1' && env_bn64[1] == '\0');
   static std::atomic<uint32_t> attr_bn128_dense_mask{0u};
   static std::atomic<uint32_t> attr_bn128_sparse_mask{0u};
   int dev = 0;
@@ -2199,7 +2197,7 @@ static void sage_v4_run_q_and_flash(
   const bool track = (dev >= 0 && dev < 32);
   const int n_qcta = (valid + 63) / 64;
   if (sparse) {
-    if (s_use_sparse_bn64) {
+    if (use_sparse_bn64) {
       k_sm80_sage2_flash_attn_bn64_d128<true><<<dim3(n_qcta, hq), 128, 41216, st>>>(
           Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
           ActiveKIdx, ActiveKCount, Out_shd,

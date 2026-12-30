@@ -531,27 +531,14 @@ def _auto_resident_layers(
 ) -> int:
     # Exact VRAM budget on 79.3 GiB 170HX: non_moe ~11.0 GiB + 1.7055 GiB/layer MoE + ~0.65 GiB scratch.
     # NOTE: Whenever res_layers < 36, async double-buffering holds +2 offloaded layers (3.41 GiB) in VRAM concurrently!
-    # v0.2 adds _a2a_pool + _sage_ws + BF16/INT8 MoE scratch + VRAM First-Block Cache;
-    # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens.
-    # v0.4 Track D1: MoE v3 frees ~250 MiB of MoE scratch (inline gather + fused FP32 down_scatter),
-    # so 36/36 MoE residency at 720p (63.3K tok, Taylor & Fast) remains comfortably intact.
-    if moe_int8 and moe_v3:
-        if max_valid <= 90_000:
-            return 36
-    if moe_int8 and moe_v31:
-        # v0.4.1 MoE v3.1 shares the proven safe envelope: <=78K with cache=Off, <=68K with cache ON
-        # -> 36/36 resident at 720p (63.3K tokens) with ~104 MiB extra margin.
-        if cache_mode == "Off":
-            if max_valid <= 78_000:
-                return 36
-        else:
-            if max_valid <= 68_000:
-                return 36
-            if max_valid <= 90_000:
-                return 32
+    # Single monotonic budget across all MoE variants (v0.2/v3/v3.1) and cache modes:
+    # INT8 MoE with cache=Off frees enough scratch to keep 36 layers up to 78K tokens;
+    # with cache ON (or BF16 MoE) the 36-layer ceiling is 68K tokens.
     if moe_int8 and cache_mode == "Off":
         if max_valid <= 78_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom)
+        if max_valid <= 90_000:
+            return 32
     else:
         if max_valid <= 68_000:
             return 36  # 36+0 in VRAM (~72.4 GiB weights -> ~6.9 GiB headroom: 480p/540p 5-10s, 720p 12.5fps 5s)
@@ -788,7 +775,7 @@ def main() -> int:
 
     ap.add_argument("--resident-moe-layers", default="auto", help="auto or integer 0..36 (36 = all 40 layers in VRAM)")
     ap.add_argument(
-        "--experts-per-batch", type=int, default=int(os.environ.get("MAGI2_EPB", "0")),
+        "--experts-per-batch", type=int, default=int(os.environ.get("MAGI2_EPB") or "0"),
         help="0=auto (32 for INT8 MoE v3.1/v0.2, 16 for opt-in MAGI2_MOE_V3=1, 128 for BF16); "
              "explicit --experts-per-batch N / MAGI2_EPB always wins",
     )
@@ -925,7 +912,7 @@ def main() -> int:
     moe_v31_eff = _v03_flag("sm80_moe_v31_enabled", True) and moe_int8_eff and not moe_v2_eff and not moe_v3_eff
     moe_v3_gpu_plan_eff = _v03_flag("sm80_moe_v3_gpu_plan_enabled", True) and moe_v3_eff
     moe_v3_down_tile_eff = _v03_val("sm80_moe_v3_down_tile_mode", 0)
-    split_proj_eff = _v03_flag("sm80_split_proj_enabled", True)
+    split_proj_eff = _v03_val("sm80_split_proj_mode", "off")
     attn_4chunk_eff = _v03_flag("sm80_attn_4chunk_enabled", False) and pipe_a2a_eff
     a2a_fp8_eff = _v03_flag("sm80_a2a_fp8_enabled", False)
     cache_i8_eff = _v03_flag("sm80_cache_i8_vram_enabled", False)
@@ -1126,6 +1113,7 @@ def main() -> int:
             item = payload["item"]
             job_ok = False
             err_msg = ""
+            conds_one = cond = video_cpu = audio_cpu = None
             try:
                 job = _resolve_sample_items([item], args, out_dir)[0]
                 enc_err = None
@@ -1251,6 +1239,8 @@ def main() -> int:
                                     pass
                 else:
                     dec_err = None
+                    turbo_vae = None
+                    audio_vae = None
                     if parallel.is_main():
                         try:
                             turbo_vae = get_turbo_vaed(str(models_root / "turbo_vae"), device, torch.bfloat16)
@@ -1290,6 +1280,10 @@ def main() -> int:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 if parallel.is_main():
                     print(f"[magi2-serve] JOB FAILED [{p.name}]: {err_msg}", flush=True)
+            finally:
+                conds_one = cond = video_cpu = audio_cpu = None
+                gc.collect()
+                torch.cuda.empty_cache()
 
             if parallel.is_main():
                 try:

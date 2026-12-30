@@ -1855,14 +1855,16 @@ def main():
     # 35. v0.4.1 Track D1-v3.1 Per-Token INT8 MoE Exact Parity & Coalesced Scatter Gate
     # [35a] Exact parity: unaligned tail sizes, uneven expert counts, indirect + contiguous gather
     S_35, M_35, E_35, D_in_35, D_exp_35, D_out_35 = 768, 2111, 8, 512, 2048, 512
+    lE_35 = 32
     cb_35 = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
-    e_ids_35 = torch.arange(E_35, dtype=torch.int32, device=dev)
-    gu_q_35 = torch.randint(0, 256, (E_35, 2 * D_exp_35, D_in_35 // 2), dtype=torch.uint8, device=dev)
-    gu_sr_35 = torch.randn((E_35, 2 * D_exp_35, D_in_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
-    gu_sc_35 = torch.randn((E_35, 2 * D_exp_35), dtype=torch.float32, device=dev) * 0.02
-    dn_q_35 = torch.randint(0, 256, (E_35, D_out_35, D_exp_35 // 2), dtype=torch.uint8, device=dev)
-    dn_sr_35 = torch.randn((E_35, D_out_35, D_exp_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
-    dn_sc_35 = torch.randn((E_35, D_out_35), dtype=torch.float32, device=dev) * 0.02
+    # Non-identity e_ids from a 32-expert bank to exercise local_e != src_e scale-table indexing.
+    e_ids_35 = torch.randperm(lE_35, dtype=torch.int32, device=dev)[:E_35].contiguous()
+    gu_q_35 = torch.randint(0, 256, (lE_35, 2 * D_exp_35, D_in_35 // 2), dtype=torch.uint8, device=dev)
+    gu_sr_35 = torch.randn((lE_35, 2 * D_exp_35, D_in_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    gu_sc_35 = torch.randn((lE_35, 2 * D_exp_35), dtype=torch.float32, device=dev) * 0.02
+    dn_q_35 = torch.randint(0, 256, (lE_35, D_out_35, D_exp_35 // 2), dtype=torch.uint8, device=dev)
+    dn_sr_35 = torch.randn((lE_35, D_out_35, D_exp_35 // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
+    dn_sc_35 = torch.randn((lE_35, D_out_35), dtype=torch.float32, device=dev) * 0.02
     w_gu_i8_35 = sm80_ext.unpack_w4a8_to_i8_cpp(gu_q_35, gu_sr_35, cb_35, e_ids_35)
     w_dn_i8_35 = sm80_ext.unpack_w4a8_to_i8_cpp(dn_q_35, dn_sr_35, cb_35, e_ids_35)
     head_x_i8_35 = torch.randint(-127, 128, (S_35, D_in_35), dtype=torch.int8, device=dev)
@@ -1914,7 +1916,7 @@ def main():
     sm80_ext.weighted_scatter_add_i32_cpp(dn_bf16_v02_35, sorted_toks_35, sorted_wts_35, out_v02_f32_35)
 
     h_f32_35 = h_i8_v31_35.float() * h_sc_v31_35.unsqueeze(1)
-    w_dn_f32_35 = w_dn_i8_35.float() * dn_sc_35.unsqueeze(-1)
+    w_dn_f32_35 = w_dn_i8_35.float() * dn_sc_35[e_ids_35.long()].unsqueeze(-1)
     out_ref_f32_35 = torch.zeros((S_35, D_out_35), dtype=torch.float32, device=dev)
     prev_tf32_35 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False

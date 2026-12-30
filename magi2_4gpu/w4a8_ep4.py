@@ -695,6 +695,11 @@ class DistributedW4A8Magi2:
     def reset_cache(self, total_steps: Optional[int] = None) -> None:
         if total_steps is not None:
             self.total_steps = int(total_steps)
+        if self.device.type == "cuda":
+            if self._copy_stream is not None:
+                self._copy_stream.synchronize()
+            if self._aux_stream is not None:
+                self._aux_stream.synchronize()
         self._step_idx = 0
         self._consec_skips = 0
         self._total_skips = 0
@@ -703,8 +708,11 @@ class DistributedW4A8Magi2:
         self._prev_h2_cpu = None
         self._prev_r_cpu = None
         self._prefetched_layer = None
+        prefetched_cuda = isinstance(self._prefetched_gpu, dict) and any(
+            isinstance(t, Tensor) and t.is_cuda for t in self._prefetched_gpu.values()
+        )
         self._prefetched_gpu = None
-        cleared_cuda = any(
+        cleared_cuda = prefetched_cuda or any(
             isinstance(t, Tensor) and t.is_cuda
             for t in (
                 self._pin_h2_slots[0],
@@ -1328,11 +1336,15 @@ class DistributedW4A8Magi2:
             sorted_toks,
             sorted_wts,
         )
+        # Opt-in v3 GPU plan slices by slice_cap=hot_limit and covers at most 50% of routed
+        # tokens per expert group; gate it off on long sequences / large epb where that bound
+        # cannot hold, falling back to exact host slicing (never silently drop routed tokens).
         v3_gpu_plan = bool(
             self.moe_int8
             and self._use_sm80_cpp
             and self._use_moe_v3
             and self._use_moe_v3_gpu_plan
+            and s_len * min(8, epb) <= 4 * hot_limit
         )
         if not v3_gpu_plan:
             # Overlap async D2H copy of counts with out_h_f32.zero_() + FWHT-256!
@@ -1548,7 +1560,7 @@ class DistributedW4A8Magi2:
                             w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                 gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                             )
-                            need_wdn = int(e_ids.numel()) * d_head * d_exp
+                            need_wdn = max(epb, int(e_ids.numel())) * d_head * d_exp
                             if (
                                 self._moe_wdn_i8_scratch is None
                                 or self._moe_wdn_i8_scratch.numel() < need_wdn
@@ -1642,7 +1654,7 @@ class DistributedW4A8Magi2:
                             w_gu_i8 = sm80_ext.unpack_w4a8_to_i8_cpp(
                                 gu_q, gu_sr, gu_cb, e_ids, out_buf=self._moe_w_i8_scratch
                             )
-                            need_wdn = int(e_ids.numel()) * d_head * d_exp
+                            need_wdn = max(epb, int(e_ids.numel())) * d_head * d_exp
                             if (
                                 self._moe_wdn_i8_scratch is None
                                 or self._moe_wdn_i8_scratch.numel() < need_wdn
