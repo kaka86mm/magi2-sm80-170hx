@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 from typing import Optional
@@ -55,6 +56,63 @@ def sm80_sage_attn_enabled() -> bool:
 def sm80_vram_cache_enabled() -> bool:
     """Runtime switch: VRAM-resident First-Block Cache requiring conservative headroom (3x block + 3.5 GiB free)."""
     return _env_flag("MAGI2_VRAM_CACHE", "1")
+
+
+# --- v0.3 runtime toggles ---
+
+def sm80_sage_v4_enabled() -> bool:
+    """Runtime switch: v0.3 SageAttention-2 v4 (2-CTA BN=64 + packed-QKV + native block-sparse)."""
+    return _env_flag("MAGI2_SAGE_V4", "1")
+
+
+def sm80_sage_sparse_enabled() -> bool:
+    """Runtime switch: native block-sparse SpargeAttn mask inside SageAttention v4."""
+    return _env_flag("MAGI2_SAGE_SPARSE", "0")
+
+
+def sm80_sage_top_p() -> float:
+    """SpargeAttn top-p probability mass (clamped to (0.0, 1.0], fallback 0.92)."""
+    try:
+        val = float(os.environ.get("MAGI2_SAGE_TOP_P", "0.92").strip())
+    except (TypeError, ValueError):
+        return 0.92
+    if not math.isfinite(val):
+        return 0.92
+    return min(1.0, max(1e-6, val))
+
+
+def sm80_sage_local_radius() -> int:
+    """Number of always-attended local KV blocks in block-sparse SageAttention v4 (>= 0)."""
+    try:
+        val = int(os.environ.get("MAGI2_SAGE_LOCAL_RADIUS", "16").strip())
+    except (TypeError, ValueError):
+        return 16
+    return max(0, val)
+
+
+def sm80_moe_v2_enabled() -> bool:
+    """Runtime switch: v0.3 single-pass fused INT8 v2 MoE + GPU batch plan."""
+    return _env_flag("MAGI2_MOE_V2", "1")
+
+
+def sm80_attn_4chunk_enabled() -> bool:
+    """Runtime switch: v0.3 4-chunk attention compute-comm pipeline."""
+    return _env_flag("MAGI2_ATTN_4CHUNK", "1")
+
+
+def sm80_a2a_fp8_enabled() -> bool:
+    """Runtime switch: v0.3 cross-island FP8 E4M3 compressed DualIslandA2A."""
+    return _env_flag("MAGI2_A2A_FP8", "0")
+
+
+def sm80_cache_i8_vram_enabled() -> bool:
+    """Runtime switch: v0.3 INT8 VRAM First-Block Cache + TaylorSeer residuals."""
+    return _env_flag("MAGI2_CACHE_I8_VRAM", "1")
+
+
+def sm80_w4a16_cpp_enabled() -> bool:
+    """Runtime switch: v0.3 zero-copy C++ W4A16 rotated BF16 linear."""
+    return _env_flag("MAGI2_W4A16_CPP", "1")
 
 
 def get_lib() -> Optional[ctypes.CDLL]:
@@ -158,6 +216,42 @@ def get_lib() -> Optional[ctypes.CDLL]:
             "rebuild with bash magi2_4gpu/build_sm80_ext.sh"
         ) from exc
 
+    # --- v0.3 Track C1/C2/C3/C4 bindings ---
+    try:
+        lib.magi2_a2a_run_fp8.argtypes = [c_vp, c_vp, c_vp, c_sz, c_vp]
+        lib.magi2_a2a_run_async_fp8.argtypes = [c_vp, c_vp, c_vp, c_sz, c_vp, c_i]
+        lib.magi2_bf16_to_fp8_grp128.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
+        lib.magi2_fp8_to_bf16_grp128.argtypes = [c_vp, c_vp, c_vp, c_i64, c_vp]
+        lib.magi2_w4a16_linear_bf16.argtypes = [c_vp] * 9 + [c_i] * 4 + [c_vp]
+        lib.magi2_moe_build_batch_plan_gpu.argtypes = (
+            [c_vp, c_i, c_i, c_i, c_i, c_i, c_i, c_vp, c_vp, c_vp, c_vp]
+        )
+        lib.magi2_moe_gate_up_swiglu_fwht_i8_v2.argtypes = (
+            [c_vp] * 6 + [c_i, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_vp]
+        )
+        lib.magi2_moe_down_i8_grp256.argtypes = (
+            [c_vp] * 6 + [c_i, c_vp, c_vp, c_i, c_i, c_i, c_vp]
+        )
+        lib.magi2_sage_attn_v4_ws_bytes.argtypes = [c_i, c_i, c_i, c_i]
+        lib.magi2_sage_attn_v4_ws_bytes.restype = c_sz
+        lib.magi2_sage_attn_v4_d128.argtypes = (
+            [c_vp] * 6 + [c_sz] + [c_i] * 5 + [c_f, c_f, c_i, c_i, c_vp]
+        )
+        lib.magi2_sage_attn_from_packed_qkv_d128.argtypes = (
+            [c_vp] * 4 + [c_sz] + [c_i] * 6 + [c_f, c_f, c_i, c_i, c_vp]
+        )
+        lib.magi2_cache_quant_bf16_to_i8.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+        lib.magi2_cache_rel_l1_i8.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_vp]
+        lib.magi2_cache_sub_to_i8.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp]
+        lib.magi2_cache_taylor_add_i8_inplace.argtypes = (
+            [c_vp, c_vp, c_vp, c_f, c_vp, c_vp, c_f, c_vp, c_vp, c_f, c_i, c_i, c_vp]
+        )
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Stale libmagi2_sm80.so missing v0.3 symbols; "
+            "rebuild with bash magi2_4gpu/build_sm80_ext.sh"
+        ) from exc
+
     _LIB = lib
     return _LIB
 
@@ -255,6 +349,47 @@ def dual_island_all_to_all_async(recv: Tensor, send: Tensor, slot_id: int) -> bo
     q_bytes = total_bytes // 4
     # Always enqueue (even q_bytes == 0) so C++ records ev_done[slot_id] and waiters never see a stale event.
     lib.magi2_a2a_run_async(
+        h, send.data_ptr(), recv.data_ptr(), q_bytes, _stream_ptr(send.device), int(slot_id)
+    )
+    return True
+
+
+def dual_island_all_to_all_fp8(recv: Tensor, send: Tensor) -> bool:
+    """v0.3 cross-island FP8 E4M3 compressed Dual-Island A2A (q_bytes must be a multiple of 256)."""
+    _validate_a2a_tensors(send, recv)
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None:
+        return False
+    total_bytes = send.numel() * send.element_size()
+    if total_bytes % 4 != 0:
+        return False
+    q_bytes = total_bytes // 4
+    if q_bytes % 256 != 0:
+        return False
+    if q_bytes == 0:
+        return True
+    lib.magi2_a2a_run_fp8(h, send.data_ptr(), recv.data_ptr(), q_bytes, _stream_ptr(send.device))
+    return True
+
+
+def dual_island_all_to_all_async_fp8(recv: Tensor, send: Tensor, slot_id: int) -> bool:
+    """v0.3 async cross-island FP8 E4M3 compressed Dual-Island A2A (slot_id in 0..7)."""
+    _validate_a2a_tensors(send, recv)
+    if not (0 <= int(slot_id) < 8):
+        raise ValueError(f"dual_island_all_to_all_async_fp8 slot_id {slot_id} out of range 0..7")
+    h = _A2A_HANDLE
+    lib = get_lib()
+    if not h or lib is None:
+        return False
+    total_bytes = send.numel() * send.element_size()
+    if total_bytes % 4 != 0:
+        return False
+    q_bytes = total_bytes // 4
+    if q_bytes % 256 != 0:
+        return False
+    # Always enqueue (even q_bytes == 0) so C++ records ev_done[slot_id] and waiters never see a stale event.
+    lib.magi2_a2a_run_async_fp8(
         h, send.data_ptr(), recv.data_ptr(), q_bytes, _stream_ptr(send.device), int(slot_id)
     )
     return True
@@ -1300,3 +1435,578 @@ def sage_attn_d128_cpp(
         float(sm_scale),
         _stream_ptr(q_hnd.device),
     )
+
+
+# =========================================================================
+# v0.3 typed wrappers (Track C1/C2/C3/C4)
+# =========================================================================
+
+def bf16_to_fp8_grp128_cpp(
+    in_bf16: Tensor,
+    out_fp8: Optional[Tensor] = None,
+    out_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Quantize contiguous BF16 [n_grp, 128] -> FP8 E4M3 u8 [n_grp, 128] + fp16 scales [n_grp]."""
+    lib = get_lib()
+    assert lib is not None
+    assert in_bf16.dtype == torch.bfloat16 and in_bf16.is_contiguous(), (
+        "bf16_to_fp8_grp128_cpp requires contiguous bfloat16 input"
+    )
+    assert in_bf16.numel() % 128 == 0, "bf16_to_fp8_grp128_cpp requires numel % 128 == 0"
+    n_grp = int(in_bf16.numel()) // 128
+    if out_fp8 is not None:
+        _require_buf(out_fp8, n_grp * 128, torch.uint8, "out_fp8")
+        o_fp8 = out_fp8.view(-1)[: n_grp * 128].view(n_grp, 128)
+    else:
+        o_fp8 = torch.empty((n_grp, 128), dtype=torch.uint8, device=in_bf16.device)
+    if out_scales is not None:
+        _require_buf(out_scales, n_grp, torch.float16, "out_scales")
+        o_sc = out_scales.view(-1)[:n_grp]
+    else:
+        o_sc = torch.empty((n_grp,), dtype=torch.float16, device=in_bf16.device)
+    lib.magi2_bf16_to_fp8_grp128(
+        in_bf16.data_ptr(), o_fp8.data_ptr(), o_sc.data_ptr(), n_grp, _stream_ptr(in_bf16.device)
+    )
+    return o_fp8, o_sc
+
+
+def fp8_to_bf16_grp128_cpp(
+    in_fp8: Tensor, scales_f16: Tensor, out_bf16: Optional[Tensor] = None
+) -> Tensor:
+    """Dequantize FP8 E4M3 u8 [n_grp, 128] + fp16 scales [n_grp] -> BF16."""
+    lib = get_lib()
+    assert lib is not None
+    assert in_fp8.dtype == torch.uint8 and in_fp8.is_contiguous(), (
+        "fp8_to_bf16_grp128_cpp requires contiguous uint8 input"
+    )
+    assert in_fp8.numel() % 128 == 0, "fp8_to_bf16_grp128_cpp requires numel % 128 == 0"
+    n_grp = int(in_fp8.numel()) // 128
+    assert scales_f16.dtype == torch.float16 and scales_f16.is_contiguous(), (
+        "fp8_to_bf16_grp128_cpp requires contiguous float16 scales"
+    )
+    _require_buf(scales_f16, n_grp, torch.float16, "scales_f16")
+    if out_bf16 is not None:
+        _require_buf(out_bf16, n_grp * 128, torch.bfloat16, "out_bf16")
+        out = out_bf16.view(-1)[: n_grp * 128].view(in_fp8.shape)
+    else:
+        out = torch.empty(in_fp8.shape, dtype=torch.bfloat16, device=in_fp8.device)
+    lib.magi2_fp8_to_bf16_grp128(
+        in_fp8.data_ptr(), scales_f16.data_ptr(), out.data_ptr(), n_grp, _stream_ptr(in_fp8.device)
+    )
+    return out
+
+
+def w4a16_linear_bf16_cpp(
+    x_bf16: Tensor,
+    q: Tensor,
+    sr: Tensor,
+    sc: Tensor,
+    cb: Tensor,
+    rot_size: int = 256,
+    out_buf: Optional[Tensor] = None,
+    x_rot_ws: Optional[Tensor] = None,
+    w_bf16_ws: Optional[Tensor] = None,
+) -> Tensor:
+    """Zero-copy C++ W4A16 rotated BF16 linear: [M,K] @ [N,K]^T -> [M,N] BF16."""
+    lib = get_lib()
+    assert lib is not None
+    ensure_lut_init(x_bf16.device)
+    pool = get_cublas_pool(x_bf16.device)
+    assert pool is not None
+    assert x_bf16.ndim == 2 and x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous(), (
+        "w4a16_linear_bf16_cpp requires contiguous 2D bfloat16 x_bf16"
+    )
+    m, k = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    assert k % 16 == 0, f"w4a16_linear_bf16_cpp requires K%16==0, got K={k}"
+    assert rot_size in (0, 256), f"w4a16_linear_bf16_cpp unsupported rot_size={rot_size}"
+    if rot_size == 256:
+        assert k % 256 == 0, f"w4a16_linear_bf16_cpp rot_size=256 requires K%256==0, got K={k}"
+    assert q.is_contiguous() and sr.is_contiguous() and sc.is_contiguous() and cb.is_contiguous(), (
+        "w4a16_linear_bf16_cpp requires contiguous q/sr/sc/cb"
+    )
+    n = int(q.shape[0])
+    assert int(q.shape[1]) == k // 2, f"w4a16_linear_bf16_cpp q.shape[1]={q.shape[1]} != K/2={k // 2}"
+    assert int(sr.shape[1]) == k // 16, f"w4a16_linear_bf16_cpp sr.shape[1]={sr.shape[1]} != K/16={k // 16}"
+    assert sc.numel() >= n and cb.numel() >= 16
+    if rot_size == 256:
+        if x_rot_ws is not None:
+            _require_buf(x_rot_ws, m * k, torch.bfloat16, "x_rot_ws")
+            x_rot = x_rot_ws.view(-1)[: m * k].view(m, k)
+        else:
+            x_rot = torch.empty((m, k), dtype=torch.bfloat16, device=x_bf16.device)
+        x_rot_ptr = x_rot.data_ptr()
+    else:
+        x_rot_ptr = 0
+    if w_bf16_ws is not None:
+        _require_buf(w_bf16_ws, n * k, torch.bfloat16, "w_bf16_ws")
+        w_bf16 = w_bf16_ws.view(-1)[: n * k].view(n, k)
+    else:
+        w_bf16 = torch.empty((n, k), dtype=torch.bfloat16, device=x_bf16.device)
+    if out_buf is not None:
+        _require_buf(out_buf, m * n, torch.bfloat16, "out_buf")
+        out = out_buf.view(-1)[: m * n].view(m, n)
+    else:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_bf16.device)
+    lib.magi2_w4a16_linear_bf16(
+        pool,
+        x_bf16.data_ptr(),
+        q.data_ptr(),
+        sr.data_ptr(),
+        sc.data_ptr(),
+        cb.data_ptr(),
+        x_rot_ptr,
+        w_bf16.data_ptr(),
+        out.data_ptr(),
+        m,
+        n,
+        k,
+        int(rot_size),
+        _stream_ptr(x_bf16.device),
+    )
+    return out
+
+
+def moe_build_batch_plan_gpu_cpp(
+    counts_gpu: Tensor,
+    base: int,
+    lo: int,
+    hi: int,
+    bm: int,
+    s_off: int,
+    s_end: int,
+    e_ids_out: Tensor,
+    tile_table_out: Tensor,
+    num_tiles_out: Tensor,
+) -> None:
+    """GPU-side counting-sort batch plan builder for v0.3 fused INT8 v2 MoE."""
+    lib = get_lib()
+    assert lib is not None
+    assert counts_gpu.dtype == torch.int32 and counts_gpu.is_contiguous(), (
+        "moe_build_batch_plan_gpu_cpp requires contiguous int32 counts_gpu"
+    )
+    _require_buf(counts_gpu, 256, torch.int32, "counts_gpu")
+    _require_buf(e_ids_out, hi - lo, torch.int32, "e_ids_out")
+    _require_buf(tile_table_out, 3, torch.int32, "tile_table_out")
+    _require_buf(num_tiles_out, 1, torch.int32, "num_tiles_out")
+    lib.magi2_moe_build_batch_plan_gpu(
+        counts_gpu.data_ptr(),
+        int(base),
+        int(lo),
+        int(hi),
+        int(bm),
+        int(s_off),
+        int(s_end),
+        e_ids_out.data_ptr(),
+        tile_table_out.data_ptr(),
+        num_tiles_out.data_ptr(),
+        _stream_ptr(counts_gpu.device),
+    )
+
+
+def moe_gate_up_swiglu_fwht_i8_v2_cpp(
+    x_i8: Tensor,
+    x_scales: Tensor,
+    w_gu_i8: Tensor,
+    w_gu_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    max_tiles: Optional[int] = None,
+    num_tiles_gpu: Optional[Tensor] = None,
+    out_h_i8: Optional[Tensor] = None,
+    out_h_scales_grp256: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Single-pass fused Gate+Up+SwiGLU7+FWHT256 -> INT8 + per-256-block FP32 scales."""
+    lib = get_lib()
+    assert lib is not None
+    m, d_in = int(x_i8.shape[0]), int(x_i8.shape[1])
+    d_exp = int(w_gu_i8.shape[1]) // 2
+    assert d_in >= 128 and d_in % 64 == 0 and d_exp >= 256 and d_exp % 256 == 0, (
+        f"moe_gate_up_swiglu_fwht_i8_v2_cpp requires d_in>=128,d_in%64==0,d_exp>=256,d_exp%256==0; "
+        f"got d_in={d_in}, d_exp={d_exp}"
+    )
+    assert tile_table.dtype == torch.int32 and tile_table.is_contiguous(), (
+        "tile_table must be contiguous int32"
+    )
+    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    assert x_scales.dtype == torch.float32 and x_scales.is_contiguous(), (
+        "x_scales must be contiguous float32"
+    )
+    if max_tiles is None:
+        max_tiles = int(tile_table.shape[0])
+    if out_h_i8 is not None:
+        _require_buf(out_h_i8, m * d_exp, torch.int8, "out_h_i8")
+        h_i8 = out_h_i8.view(-1)[: m * d_exp].view(m, d_exp)
+    else:
+        h_i8 = torch.empty((m, d_exp), dtype=torch.int8, device=x_i8.device)
+    n_grp = d_exp // 256
+    if out_h_scales_grp256 is not None:
+        _require_buf(out_h_scales_grp256, m * n_grp, torch.float32, "out_h_scales_grp256")
+        h_sc = out_h_scales_grp256.view(-1)[: m * n_grp].view(m, n_grp)
+    else:
+        h_sc = torch.empty((m, n_grp), dtype=torch.float32, device=x_i8.device)
+    if int(max_tiles) > 0 and m > 0:
+        nt_ptr = num_tiles_gpu.data_ptr() if num_tiles_gpu is not None else 0
+        lib.magi2_moe_gate_up_swiglu_fwht_i8_v2(
+            x_i8.data_ptr(),
+            x_scales.data_ptr(),
+            w_gu_i8.data_ptr(),
+            w_gu_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            int(max_tiles),
+            nt_ptr,
+            h_i8.data_ptr(),
+            h_sc.data_ptr(),
+            m,
+            d_in,
+            d_exp,
+            _stream_ptr(x_i8.device),
+        )
+    return h_i8, h_sc
+
+
+def moe_down_i8_grp256_cpp(
+    h_i8: Tensor,
+    h_scales_grp256: Tensor,
+    w_dn_i8: Tensor,
+    w_dn_sc: Tensor,
+    e_ids: Tensor,
+    tile_table: Tensor,
+    max_tiles: Optional[int] = None,
+    num_tiles_gpu: Optional[Tensor] = None,
+    out_bf16: Optional[Tensor] = None,
+) -> Tensor:
+    """Grouped W_down consuming per-256-block H scales -> BF16."""
+    lib = get_lib()
+    assert lib is not None
+    m, d_exp = int(h_i8.shape[0]), int(h_i8.shape[1])
+    d_out = int(w_dn_i8.shape[1])
+    assert d_exp >= 256 and d_exp % 256 == 0 and d_out >= 128 and d_out % 128 == 0, (
+        f"moe_down_i8_grp256_cpp requires d_exp>=256,d_exp%256==0,d_out>=128,d_out%128==0; "
+        f"got d_exp={d_exp}, d_out={d_out}"
+    )
+    assert tile_table.dtype == torch.int32 and tile_table.is_contiguous(), (
+        "tile_table must be contiguous int32"
+    )
+    assert e_ids.dtype == torch.int32 and e_ids.is_contiguous(), "e_ids must be contiguous int32"
+    _require_buf(h_scales_grp256, m * (d_exp // 256), torch.float32, "h_scales_grp256")
+    if out_bf16 is not None:
+        _require_buf(out_bf16, m * d_out, torch.bfloat16, "out_bf16")
+        out = out_bf16.view(-1)[: m * d_out].view(m, d_out)
+    else:
+        out = torch.empty((m, d_out), dtype=torch.bfloat16, device=h_i8.device)
+    if max_tiles is None:
+        max_tiles = int(tile_table.shape[0])
+    if int(max_tiles) > 0 and m > 0:
+        nt_ptr = num_tiles_gpu.data_ptr() if num_tiles_gpu is not None else 0
+        lib.magi2_moe_down_i8_grp256(
+            h_i8.data_ptr(),
+            h_scales_grp256.data_ptr(),
+            w_dn_i8.data_ptr(),
+            w_dn_sc.data_ptr(),
+            e_ids.data_ptr(),
+            tile_table.data_ptr(),
+            int(max_tiles),
+            nt_ptr,
+            out.data_ptr(),
+            m,
+            d_out,
+            d_exp,
+            _stream_ptr(h_i8.device),
+        )
+    return out
+
+
+def sage_attn_v4_ws_bytes(valid: int, hq: int, hkv: int, enable_sparse: bool = False) -> int:
+    lib = get_lib()
+    if lib is None:
+        return 0
+    return int(
+        lib.magi2_sage_attn_v4_ws_bytes(int(valid), int(hq), int(hkv), 1 if enable_sparse else 0)
+    )
+
+
+def sage_attn_v4_d128_cpp(
+    q_hnd: Tensor,
+    k_hnd: Tensor,
+    v_hnd: Tensor,
+    sinks_f32: Tensor,
+    out_shd: Tensor,
+    ws: Tensor,
+    out_h_lo: int = 0,
+    sm_scale: Optional[float] = None,
+    sparse_top_p: float = 1.0,
+    sparse_local_radius: int = 16,
+    sparse_protected_tail: int = 0,
+) -> Tensor:
+    """v0.3 SageAttention-2 v4 HND entry (dense or native block-sparse)."""
+    lib = get_lib()
+    assert lib is not None
+    hq, valid, d = (int(q_hnd.shape[i]) for i in range(3))
+    hkv = int(k_hnd.shape[0])
+    assert d == 128
+    out_h_tot = int(out_shd.shape[1])
+    if valid == 0 or hq == 0 or hkv == 0:
+        return out_shd
+    assert hq >= hkv and (hq % hkv) == 0, (
+        f"sage_attn_v4_d128_cpp requires hq>=hkv and hq%hkv==0, got hq={hq}, hkv={hkv}"
+    )
+    assert out_h_lo >= 0 and out_h_lo + hq <= out_h_tot, (
+        f"sage_attn_v4_d128_cpp out_h slice [{out_h_lo},{out_h_lo + hq}) exceeds out_h_tot={out_h_tot}"
+    )
+    assert out_shd.shape[0] >= valid, f"out_shd rows {out_shd.shape[0]} < valid {valid}"
+    sinks = sinks_f32.float().contiguous()
+    if sm_scale is None:
+        sm_scale = 128.0 ** -0.5
+    ws_bytes = int(ws.numel()) * int(ws.element_size())
+    lib.magi2_sage_attn_v4_d128(
+        q_hnd.data_ptr(),
+        k_hnd.data_ptr(),
+        v_hnd.data_ptr(),
+        sinks.data_ptr(),
+        out_shd.data_ptr(),
+        ws.data_ptr(),
+        ws_bytes,
+        valid,
+        hq,
+        hkv,
+        int(out_h_lo),
+        out_h_tot,
+        float(sm_scale),
+        float(sparse_top_p),
+        int(sparse_local_radius),
+        int(sparse_protected_tail),
+        _stream_ptr(q_hnd.device),
+    )
+    return out_shd
+
+
+def sage_attn_from_packed_qkv_d128_cpp(
+    recv_qkv: Tensor,
+    sinks_f32: Tensor,
+    out_shd: Tensor,
+    ws: Tensor,
+    valid: int,
+    q_cnt: int,
+    kv_cnt: int,
+    kv_shared_reuse: bool = False,
+    out_h_lo: int = 0,
+    sm_scale: Optional[float] = None,
+    sparse_top_p: float = 1.0,
+    sparse_local_radius: int = 16,
+    sparse_protected_tail: int = 0,
+) -> Tensor:
+    """v0.3 zero-copy packed-QKV SageAttention-2 v4 entry."""
+    lib = get_lib()
+    assert lib is not None
+    assert recv_qkv.is_contiguous() and out_shd.is_contiguous(), (
+        "sage_attn_from_packed_qkv_d128_cpp requires contiguous recv_qkv and out_shd"
+    )
+    assert int(recv_qkv.shape[2]) == 128 and int(out_shd.shape[2]) == 128
+    out_h_tot = int(out_shd.shape[1])
+    if valid <= 0 or q_cnt <= 0:
+        return out_shd
+    assert out_h_lo >= 0 and out_h_lo + q_cnt <= out_h_tot, (
+        f"sage_attn_from_packed_qkv_d128_cpp out_h slice [{out_h_lo},{out_h_lo + q_cnt}) "
+        f"exceeds out_h_tot={out_h_tot}"
+    )
+    assert int(recv_qkv.shape[0]) >= valid and int(out_shd.shape[0]) >= valid
+    sinks = sinks_f32.float().contiguous()
+    if sm_scale is None:
+        sm_scale = 128.0 ** -0.5
+    ws_bytes = int(ws.numel()) * int(ws.element_size())
+    lib.magi2_sage_attn_from_packed_qkv_d128(
+        recv_qkv.data_ptr(),
+        sinks.data_ptr(),
+        out_shd.data_ptr(),
+        ws.data_ptr(),
+        ws_bytes,
+        int(valid),
+        int(q_cnt),
+        int(kv_cnt),
+        1 if kv_shared_reuse else 0,
+        int(out_h_lo),
+        out_h_tot,
+        float(sm_scale),
+        float(sparse_top_p),
+        int(sparse_local_radius),
+        int(sparse_protected_tail),
+        _stream_ptr(recv_qkv.device),
+    )
+    return out_shd
+
+
+def cache_quant_bf16_to_i8_cpp(
+    in_bf16: Tensor,
+    out_i8: Optional[Tensor] = None,
+    out_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Row-wise INT8 quantization of BF16 cache tensor [rows, D] (D%8==0)."""
+    lib = get_lib()
+    assert lib is not None
+    assert in_bf16.dtype == torch.bfloat16 and in_bf16.is_contiguous(), (
+        "cache_quant_bf16_to_i8_cpp requires contiguous bfloat16 input"
+    )
+    rows, d = int(in_bf16.shape[0]), int(in_bf16.shape[1])
+    assert d % 8 == 0, f"cache_quant_bf16_to_i8_cpp requires D%8==0, got D={d}"
+    if out_i8 is not None:
+        _require_buf(out_i8, rows * d, torch.int8, "out_i8")
+        o_i8 = out_i8.view(-1)[: rows * d].view(rows, d)
+    else:
+        o_i8 = torch.empty((rows, d), dtype=torch.int8, device=in_bf16.device)
+    if out_scales is not None:
+        _require_buf(out_scales, rows, torch.float32, "out_scales")
+        o_sc = out_scales.view(-1)[:rows]
+    else:
+        o_sc = torch.empty((rows,), dtype=torch.float32, device=in_bf16.device)
+    lib.magi2_cache_quant_bf16_to_i8(
+        in_bf16.data_ptr(), o_i8.data_ptr(), o_sc.data_ptr(), rows, d, _stream_ptr(in_bf16.device)
+    )
+    return o_i8, o_sc
+
+
+def cache_rel_l1_i8_cpp(
+    cur_bf16: Tensor,
+    prev_i8: Tensor,
+    prev_scales: Tensor,
+    r0: int,
+    r1: int,
+    out_num_den: Optional[Tensor] = None,
+) -> Tensor:
+    """Single-pass GPU relative L1 over rows [r0, r1) -> [2] float64 (num, den)."""
+    lib = get_lib()
+    assert lib is not None
+    assert cur_bf16.dtype == torch.bfloat16 and cur_bf16.is_contiguous(), (
+        "cache_rel_l1_i8_cpp requires contiguous bfloat16 cur_bf16"
+    )
+    rows, d = int(cur_bf16.shape[0]), int(cur_bf16.shape[1])
+    assert d % 8 == 0, f"cache_rel_l1_i8_cpp requires D%8==0, got D={d}"
+    assert prev_i8.dtype == torch.int8 and prev_i8.is_contiguous(), (
+        "cache_rel_l1_i8_cpp requires contiguous int8 prev_i8"
+    )
+    assert prev_scales.dtype == torch.float32 and prev_scales.is_contiguous(), (
+        "cache_rel_l1_i8_cpp requires contiguous float32 prev_scales"
+    )
+    _require_buf(prev_i8, rows * d, torch.int8, "prev_i8")
+    _require_buf(prev_scales, rows, torch.float32, "prev_scales")
+    if out_num_den is not None:
+        _require_buf(out_num_den, 2, torch.float64, "out_num_den")
+        out = out_num_den.view(-1)[:2]
+    else:
+        out = torch.empty((2,), dtype=torch.float64, device=cur_bf16.device)
+    lib.magi2_cache_rel_l1_i8(
+        cur_bf16.data_ptr(),
+        prev_i8.data_ptr(),
+        prev_scales.data_ptr(),
+        out.data_ptr(),
+        int(r0),
+        int(r1),
+        d,
+        _stream_ptr(cur_bf16.device),
+    )
+    return out
+
+
+def cache_sub_to_i8_cpp(
+    res_bf16: Tensor,
+    h2_i8: Tensor,
+    h2_scales: Tensor,
+    out_r_i8: Optional[Tensor] = None,
+    out_r_scales: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Row-wise INT8 quantization of (res_bf16 - dequant(h2_i8)) -> residual INT8 + scales."""
+    lib = get_lib()
+    assert lib is not None
+    assert res_bf16.dtype == torch.bfloat16 and res_bf16.is_contiguous(), (
+        "cache_sub_to_i8_cpp requires contiguous bfloat16 res_bf16"
+    )
+    rows, d = int(res_bf16.shape[0]), int(res_bf16.shape[1])
+    assert d % 8 == 0, f"cache_sub_to_i8_cpp requires D%8==0, got D={d}"
+    assert h2_i8.dtype == torch.int8 and h2_i8.is_contiguous(), (
+        "cache_sub_to_i8_cpp requires contiguous int8 h2_i8"
+    )
+    assert h2_scales.dtype == torch.float32 and h2_scales.is_contiguous(), (
+        "cache_sub_to_i8_cpp requires contiguous float32 h2_scales"
+    )
+    _require_buf(h2_i8, rows * d, torch.int8, "h2_i8")
+    _require_buf(h2_scales, rows, torch.float32, "h2_scales")
+    if out_r_i8 is not None:
+        _require_buf(out_r_i8, rows * d, torch.int8, "out_r_i8")
+        o_i8 = out_r_i8.view(-1)[: rows * d].view(rows, d)
+    else:
+        o_i8 = torch.empty((rows, d), dtype=torch.int8, device=res_bf16.device)
+    if out_r_scales is not None:
+        _require_buf(out_r_scales, rows, torch.float32, "out_r_scales")
+        o_sc = out_r_scales.view(-1)[:rows]
+    else:
+        o_sc = torch.empty((rows,), dtype=torch.float32, device=res_bf16.device)
+    lib.magi2_cache_sub_to_i8(
+        res_bf16.data_ptr(),
+        h2_i8.data_ptr(),
+        h2_scales.data_ptr(),
+        o_i8.data_ptr(),
+        o_sc.data_ptr(),
+        rows,
+        d,
+        _stream_ptr(res_bf16.device),
+    )
+    return o_i8, o_sc
+
+
+def cache_taylor_add_i8_inplace_cpp(
+    x_inout_bf16: Tensor,
+    r0_i8: Tensor,
+    r0_sc: Tensor,
+    w0: float = 1.0,
+    r1_i8: Optional[Tensor] = None,
+    r1_sc: Optional[Tensor] = None,
+    w1: float = 0.0,
+    r2_i8: Optional[Tensor] = None,
+    r2_sc: Optional[Tensor] = None,
+    w2: float = 0.0,
+) -> Tensor:
+    """In-place X_bf16 += w0*R0 + w1*R1 + w2*R2 (R1/R2 optional)."""
+    lib = get_lib()
+    assert lib is not None
+    assert x_inout_bf16.dtype == torch.bfloat16 and x_inout_bf16.is_contiguous(), (
+        "cache_taylor_add_i8_inplace_cpp requires contiguous bfloat16 x_inout_bf16"
+    )
+    rows, d = int(x_inout_bf16.shape[0]), int(x_inout_bf16.shape[1])
+    assert d % 8 == 0, f"cache_taylor_add_i8_inplace_cpp requires D%8==0, got D={d}"
+    assert r0_i8.dtype == torch.int8 and r0_i8.is_contiguous(), (
+        "cache_taylor_add_i8_inplace_cpp requires contiguous int8 r0_i8"
+    )
+    assert r0_sc.dtype == torch.float32 and r0_sc.is_contiguous(), (
+        "cache_taylor_add_i8_inplace_cpp requires contiguous float32 r0_sc"
+    )
+    _require_buf(r0_i8, rows * d, torch.int8, "r0_i8")
+    _require_buf(r0_sc, rows, torch.float32, "r0_sc")
+    r1_ptr = r1_sc_ptr = r2_ptr = r2_sc_ptr = 0
+    if r1_i8 is not None:
+        assert r1_sc is not None, "r1_sc required when r1_i8 is provided"
+        _require_buf(r1_i8, rows * d, torch.int8, "r1_i8")
+        _require_buf(r1_sc, rows, torch.float32, "r1_sc")
+        assert r1_i8.is_contiguous() and r1_sc.is_contiguous()
+        r1_ptr, r1_sc_ptr = r1_i8.data_ptr(), r1_sc.data_ptr()
+    if r2_i8 is not None:
+        assert r2_sc is not None, "r2_sc required when r2_i8 is provided"
+        _require_buf(r2_i8, rows * d, torch.int8, "r2_i8")
+        _require_buf(r2_sc, rows, torch.float32, "r2_sc")
+        assert r2_i8.is_contiguous() and r2_sc.is_contiguous()
+        r2_ptr, r2_sc_ptr = r2_i8.data_ptr(), r2_sc.data_ptr()
+    lib.magi2_cache_taylor_add_i8_inplace(
+        x_inout_bf16.data_ptr(),
+        r0_i8.data_ptr(),
+        r0_sc.data_ptr(),
+        float(w0),
+        r1_ptr,
+        r1_sc_ptr,
+        float(w1),
+        r2_ptr,
+        r2_sc_ptr,
+        float(w2),
+        rows,
+        d,
+        _stream_ptr(x_inout_bf16.device),
+    )
+    return x_inout_bf16

@@ -980,13 +980,16 @@ __global__ void __launch_bounds__(256, 4) k_sm80_fwht256_strided(
 
 struct MoeCublasPool {
   static constexpr int kStreams = 4;
-  static constexpr size_t kWsPerStream = 4u << 20;  // 4 MiB/stream = 16 MiB total
-  static constexpr size_t kAuxWsBytes = 2u << 20;   // 2 MiB dedicated aux workspace
+  static constexpr size_t kWsPerStream = 4u << 20;   // 4 MiB/stream = 16 MiB total
+  static constexpr size_t kAuxWsBytes = 2u << 20;    // 2 MiB dedicated aux workspace (aux_s linear_g)
+  static constexpr size_t kW4a16WsBytes = 32u << 20; // 32 MiB dedicated workspace (main_s dense W4A16)
   int dev = 0;
   cudaStream_t st[kStreams]{};
   cublasHandle_t handle[kStreams]{};
   cublasHandle_t aux_handle = nullptr;
+  cublasHandle_t w4a16_handle = nullptr;
   uint8_t* aux_ws = nullptr;
+  uint8_t* w4a16_ws = nullptr;
   cudaEvent_t ev_start = nullptr;
   cudaEvent_t ev_done[kStreams]{};
   uint8_t* workspace = nullptr;
@@ -996,6 +999,7 @@ struct MoeCublasPool {
     DeviceGuard dg(dev);
     CK_CUDA(cudaMalloc(&workspace, kStreams * kWsPerStream));
     CK_CUDA(cudaMalloc(&aux_ws, kAuxWsBytes));
+    CK_CUDA(cudaMalloc(&w4a16_ws, kW4a16WsBytes));
     CK_CUDA(cudaEventCreateWithFlags(&ev_start, cudaEventDisableTiming));
     for (int s = 0; s < kStreams; ++s) {
       CK_CUDA(cudaStreamCreateWithFlags(&st[s], cudaStreamNonBlocking));
@@ -1007,6 +1011,8 @@ struct MoeCublasPool {
     }
     CK_CUBLAS(cublasCreate(&aux_handle));
     CK_CUBLAS(cublasSetWorkspace(aux_handle, aux_ws, kAuxWsBytes));
+    CK_CUBLAS(cublasCreate(&w4a16_handle));
+    CK_CUBLAS(cublasSetWorkspace(w4a16_handle, w4a16_ws, kW4a16WsBytes));
   }
 
   void run_grouped(const uint16_t* X, const uint16_t* W, uint16_t* Y,
@@ -1083,7 +1089,9 @@ struct MoeCublasPool {
     }
     if (ev_start) { cudaEventDestroy(ev_start); ev_start = nullptr; }
     if (aux_handle) { cublasDestroy(aux_handle); aux_handle = nullptr; }
+    if (w4a16_handle) { cublasDestroy(w4a16_handle); w4a16_handle = nullptr; }
     if (aux_ws) { cudaFree(aux_ws); aux_ws = nullptr; }
+    if (w4a16_ws) { cudaFree(w4a16_ws); w4a16_ws = nullptr; }
     if (workspace) { cudaFree(workspace); workspace = nullptr; }
   }
 };
@@ -2922,9 +2930,9 @@ void magi2_w4a16_linear_bf16(void* pool_h, const void* X_bf16, const void* Q, co
   CK_LAUNCH();
 
   auto* p = static_cast<MoeCublasPool*>(pool_h);
-  CK_CUBLAS(cublasSetStream(p->aux_handle, st));
+  CK_CUBLAS(cublasSetStream(p->w4a16_handle, st));
   const float alpha = 1.0f, beta = 0.0f;
-  CK_CUBLAS(cublasGemmEx(p->aux_handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+  CK_CUBLAS(cublasGemmEx(p->w4a16_handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                          W_bf16_ws, CUDA_R_16BF, K, x_ptr, CUDA_R_16BF, K, &beta,
                          Out_bf16, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
