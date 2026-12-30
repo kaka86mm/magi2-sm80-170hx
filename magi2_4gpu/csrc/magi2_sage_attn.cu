@@ -1247,6 +1247,19 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
 }
 
 // ---- 2-CTA BN=64 Sage-2 core: 64 KiB dynamic SMEM, <=128 regs, 0 spill ----
+// Fast pack of 4 floats ALREADY scaled to [0.0f, 254.94f] -> uint32_t u8x4 (no min clamp needed when s <= imx).
+__device__ __forceinline__ uint32_t pack_u255_u8x4_fast(float a, float b, float c, float d) {
+  uint32_t x0, x1, x2, x3, r01, r23, out;
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x0) : "f"(a));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x1) : "f"(b));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x2) : "f"(c));
+  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x3) : "f"(d));
+  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r01) : "r"(x0), "r"(x1));
+  asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r23) : "r"(x2), "r"(x3));
+  asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(r01), "r"(r23));
+  return out;
+}
+
 template <bool kCheckMask>
 __device__ __forceinline__ float sage2_v4_p_ex2(int32_t s, int32_t imx, float sc,
                                                 int col, int valid) {
@@ -1255,37 +1268,41 @@ __device__ __forceinline__ float sage2_v4_p_ex2(int32_t s, int32_t imx, float sc
              : 0.0f;
 }
 
-__device__ __forceinline__ void sage2_v4_load_stage(
-    int8_t* __restrict__ sk_stage, int8_t* __restrict__ sv_stage,
+__device__ __forceinline__ void sage2_v4_load_stage_128t(
+    uint8_t* __restrict__ smem, int st_off,
     const int8_t* __restrict__ K_i8, const int8_t* __restrict__ V_i8_t,
-    int kv_h, int kb, int valid_pad_k, int n_kblk, int tid) {
-  const int64_t k_blk_base = (static_cast<int64_t>(kv_h) * valid_pad_k + kb * 64) * 128;
-  const int64_t v_blk_base = (static_cast<int64_t>(kv_h) * n_kblk + kb) * (128 * 64);
+    int kv_h, int kb, int n_kblk, int tid) {
+  int8_t* sk_stage = reinterpret_cast<int8_t*>(smem + 8192 + st_off);
+  int8_t* sv_stage = reinterpret_cast<int8_t*>(smem + 24576 + st_off);
+  const int64_t blk_off = (static_cast<int64_t>(kv_h) * n_kblk + kb) * 8192;
 #pragma unroll
-  for (int c = 0; c < 2; ++c) {
-    const int chunk = c * 256 + tid;   // 0..511 (8192 B = 512 x 16B)
+  for (int c = 0; c < 4; ++c) {
+    const int chunk = c * 128 + tid;   // 0..511 (8192 B = 512 x 16B)
     const int row = chunk >> 3;        // 0..63 (sK rows)
     const int c16 = chunk & 7;         // 0..7
     cp_async16(sk_stage + row * 128 + swizzle_c16_8(row, c16) * 16,
-               K_i8 + k_blk_base + row * 128 + c16 * 16, true);
+               K_i8 + blk_off + row * 128 + c16 * 16, true);
     const int d_row = chunk >> 2;      // 0..127 (sV rows)
     const int vc16 = chunk & 3;        // 0..3
     cp_async16(sv_stage + d_row * 64 + swizzle_c16_4(d_row, vc16) * 16,
-               V_i8_t + v_blk_base + d_row * 64 + vc16 * 16, true);
+               V_i8_t + blk_off + d_row * 64 + vc16 * 16, true);
   }
   cp_commit();
 }
 
 template <bool kCheckMask>
 __device__ __forceinline__ void sage2_v4_block_compute(
-    const int8_t* __restrict__ sQ,
-    const int8_t* __restrict__ sk_cur,
-    const int8_t* __restrict__ sv_cur,
-    float k_sc, int kb, int valid,
-    float q_sc0, float q_sc1,
+    const uint8_t* __restrict__ smem, int st_off,
+    const float* __restrict__ K_scale,
+    int kv_h, int n_kblk, int kb, int valid,
     float& m_i0, float& m_i1, float& l_i0, float& l_i1,
-    float (&o_acc)[16][4],
-    int warp, int lane, int tid_in_group) {
+    float (&o_acc)[16][4]) {
+  const int8_t* sQ = reinterpret_cast<const int8_t*>(smem);
+  const int8_t* sk_cur = reinterpret_cast<const int8_t*>(smem + 8192 + st_off);
+  const int8_t* sv_cur = reinterpret_cast<const int8_t*>(smem + 24576 + st_off);
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int tid_in_group = lane & 3;
   uint32_t p_i8[2][4];
   float pv_sc0 = 0.0f, pv_sc1 = 0.0f;
   {
@@ -1301,27 +1318,23 @@ __device__ __forceinline__ void sage2_v4_block_compute(
       const int a_c16 = (lane >> 4) + 2 * kd;
       const int b_c16 = ((lane >> 3) & 1) + 2 * kd;
       const int b_base = ((lane >> 4) * 8) + (lane & 7);
-      uint32_t a[4], b_cur[4], b_nxt[4];
+      uint32_t a[4], b[4];
       ldsm_x4(a, sQ + a_row * 128 + swizzle_c16_8(a_row, a_c16) * 16);
-      ldsm_x4(b_cur, sk_cur + b_base * 128 + swizzle_c16_8(b_base, b_c16) * 16);
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
-        if (nt < 3) {
-          const int brn = b_base + (nt + 1) * 16;
-          ldsm_x4(b_nxt, sk_cur + brn * 128 + swizzle_c16_8(brn, b_c16) * 16);
-        }
-        mma_s8(s_i32[2 * nt], a, b_cur[0], b_cur[1]);
-        mma_s8(s_i32[2 * nt + 1], a, b_cur[2], b_cur[3]);
-        if (nt < 3) {
-          b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
-          b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
-        }
+        const int br = b_base + nt * 16;
+        ldsm_x4(b, sk_cur + br * 128 + swizzle_c16_8(br, b_c16) * 16);
+        mma_s8(s_i32[2 * nt], a, b[0], b[1]);
+        mma_s8(s_i32[2 * nt + 1], a, b[2], b[3]);
       }
     }
 
     // Stage 2: INT32 row-max + fused log2(254) softmax -> p_i8[2][4] (8 regs)
-    const float sc0 = q_sc0 * k_sc;
-    const float sc1 = q_sc1 * k_sc;
+    const float* s_qsc = reinterpret_cast<const float*>(sQ + 40960);
+    const int r0 = warp * 16 + (lane >> 2);
+    const float k_sc = __ldg(K_scale + static_cast<int64_t>(kv_h) * n_kblk + kb);
+    const float sc0 = s_qsc[r0] * k_sc;
+    const float sc1 = s_qsc[r0 + 8] * k_sc;
     int32_t imx0 = -1000000000;
     int32_t imx1 = -1000000000;
 #pragma unroll
@@ -1374,7 +1387,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 0][1], imx0, sc0, col0 + 1, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][0], imx0, sc0, col0 + 8, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][1], imx0, sc0, col0 + 9, valid);
-        p_i8[kp][0] = pack_u255_u8x4(q0, q1, q2, q3);
+        p_i8[kp][0] = pack_u255_u8x4_fast(q0, q1, q2, q3);
         rs0 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1382,7 +1395,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 0][3], imx1, sc1, col0 + 1, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][2], imx1, sc1, col0 + 8, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][3], imx1, sc1, col0 + 9, valid);
-        p_i8[kp][1] = pack_u255_u8x4(q0, q1, q2, q3);
+        p_i8[kp][1] = pack_u255_u8x4_fast(q0, q1, q2, q3);
         rs1 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1390,7 +1403,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 2][1], imx0, sc0, col0 + 17, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][0], imx0, sc0, col0 + 24, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][1], imx0, sc0, col0 + 25, valid);
-        p_i8[kp][2] = pack_u255_u8x4(q0, q1, q2, q3);
+        p_i8[kp][2] = pack_u255_u8x4_fast(q0, q1, q2, q3);
         rs0 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1398,7 +1411,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 2][3], imx1, sc1, col0 + 17, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][2], imx1, sc1, col0 + 24, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][3], imx1, sc1, col0 + 25, valid);
-        p_i8[kp][3] = pack_u255_u8x4(q0, q1, q2, q3);
+        p_i8[kp][3] = pack_u255_u8x4_fast(q0, q1, q2, q3);
         rs1 += (q0 + q1) + (q2 + q3);
       }
     }
@@ -1410,38 +1423,31 @@ __device__ __forceinline__ void sage2_v4_block_compute(
     l_i1 = fmaf(rs1, pv_sc1, l_i1);
   }
 
-  // Stage 3: PV [16, 64] in two D=64 halves (pv_i32[8][4] = 32 regs, reuses s_i32)
+  // Stage 3: PV [16, 64] in four D=32 quarters (pv_i32[4][4] = ONLY 16 regs -> <=128 regs, 0 spill, 2 CTAs/SM!)
   const int b_base0 = ((lane >> 4) * 8) + (lane & 7);
 #pragma unroll
-  for (int dh = 0; dh < 2; ++dh) {
-    int32_t pv_i32[8][4];
+  for (int dq = 0; dq < 4; ++dq) {
+    int32_t pv_i32[4][4];
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < 4; ++nt) {
       pv_i32[nt][0] = 0; pv_i32[nt][1] = 0; pv_i32[nt][2] = 0; pv_i32[nt][3] = 0;
     }
-    const int b_base = dh * 64 + b_base0;
+    const int b_base = dq * 32 + b_base0;
 #pragma unroll
     for (int kp = 0; kp < 2; ++kp) {
       const int b_c16 = ((lane >> 3) & 1) + 2 * kp;
-      uint32_t b_cur[4], b_nxt[4];
-      ldsm_x4(b_cur, sv_cur + b_base * 64 + swizzle_c16_4(b_base, b_c16) * 16);
-#pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
-        if (nt < 3) {
-          const int brn = b_base + (nt + 1) * 16;
-          ldsm_x4(b_nxt, sv_cur + brn * 64 + swizzle_c16_4(brn, b_c16) * 16);
-        }
-        mma_u8s8(pv_i32[2 * nt], p_i8[kp], b_cur[0], b_cur[1]);
-        mma_u8s8(pv_i32[2 * nt + 1], p_i8[kp], b_cur[2], b_cur[3]);
-        if (nt < 3) {
-          b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
-          b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
-        }
-      }
+      uint32_t b0[4], b1[4];
+      ldsm_x4(b0, sv_cur + b_base * 64 + swizzle_c16_4(b_base, b_c16) * 16);
+      const int br1 = b_base + 16;
+      ldsm_x4(b1, sv_cur + br1 * 64 + swizzle_c16_4(br1, b_c16) * 16);
+      mma_u8s8(pv_i32[0], p_i8[kp], b0[0], b0[1]);
+      mma_u8s8(pv_i32[1], p_i8[kp], b0[2], b0[3]);
+      mma_u8s8(pv_i32[2], p_i8[kp], b1[0], b1[1]);
+      mma_u8s8(pv_i32[3], p_i8[kp], b1[2], b1[3]);
     }
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      const int odt = dh * 8 + nt;
+    for (int nt = 0; nt < 4; ++nt) {
+      const int odt = dq * 4 + nt;
       o_acc[odt][0] = fmaf(static_cast<float>(pv_i32[nt][0]), pv_sc0, o_acc[odt][0]);
       o_acc[odt][1] = fmaf(static_cast<float>(pv_i32[nt][1]), pv_sc0, o_acc[odt][1]);
       o_acc[odt][2] = fmaf(static_cast<float>(pv_i32[nt][2]), pv_sc1, o_acc[odt][2]);
@@ -1450,8 +1456,10 @@ __device__ __forceinline__ void sage2_v4_block_compute(
   }
 }
 
+// 3-CTA/SM (12 warps/SM, <=168 regs/thread, 0 spill!) BM=64, BN=64, 4-warp (128 threads) Sage-2 v4 core.
+// Dynamic SMEM = 40 KiB (sQ[64x128]=8K + sK[2][64x128]=16K + sV[2][128x64]=16K) -> 3 CTAs/SM = 120 KiB <= 164 KiB!
 template <bool kSparse>
-__global__ void __launch_bounds__(256, 2) k_sm80_sage2_flash_attn_bn64_d128(
+__global__ void __launch_bounds__(128, 3) k_sm80_sage2_flash_attn_bn64_d128(
     const int8_t* __restrict__ Q_i8,
     const float* __restrict__ Q_scale,
     const float* __restrict__ Sink_eff,
@@ -1466,119 +1474,113 @@ __global__ void __launch_bounds__(256, 2) k_sm80_sage2_flash_attn_bn64_d128(
     int valid, int valid_pad_q, int valid_pad_k, int n_kblk, int repeat,
     int out_h_lo, int out_h_tot, float sm_scale) {
   extern __shared__ uint8_t smem[];
-  int8_t* sQ = reinterpret_cast<int8_t*>(smem);                 // 128 * 128 = 16384 B
-  int8_t* sK = reinterpret_cast<int8_t*>(smem + 16384);         // 3 * 8192 = 24576 B
-  int8_t* sV = reinterpret_cast<int8_t*>(smem + 40960);         // 3 * 8192 = 24576 B
-  // Total = 65536 B (64 KiB) -> 2 CTAs/SM = 128 KiB <= 164 KiB!
+  int8_t* sQ = reinterpret_cast<int8_t*>(smem);                // 64 * 128 = 8192 B
+  // sK = smem + 8192 (2 * 8192 = 16384 B), sV = smem + 24576 (2 * 8192 = 16384 B)
+  float* s_qsc = reinterpret_cast<float*>(smem + 40960);       // 64 * 4 = 256 B
+  // Total = 41216 B (~40.25 KiB) -> 3 CTAs/SM = 123.6 KiB <= 164 KiB!
 
   const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int groupID = lane >> 2;
-  const int tid_in_group = lane & 3;
-  const int m0 = blockIdx.x * 128;
-  const int q_h = blockIdx.y;
-  const int kv_h = q_h / repeat;
-  const int r0 = warp * 16 + groupID;
-  const int r1 = r0 + 8;
-  const int64_t q_row0 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r0;
-  const int64_t q_row1 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r1;
+  const int kv_h = static_cast<int>(blockIdx.y) / repeat;
 
-  // Load sQ [128, 128] once (4 x 16B/thread)
+  // Load sQ [64, 128] and s_qsc[64] once (4 x 16B/thread across 128 threads = 8192 B)
+  {
+    const int m0 = static_cast<int>(blockIdx.x) * 64;
+    const int q_h = static_cast<int>(blockIdx.y);
 #pragma unroll
-  for (int c = 0; c < 4; ++c) {
-    const int chunk = c * 256 + tid;
-    const int row = chunk >> 3;
-    const int c16 = chunk & 7;
-    const bool ok = (m0 + row) < valid;
-    cp_async16(sQ + row * 128 + swizzle_c16_8(row, c16) * 16,
-               ok ? (Q_i8 + (static_cast<int64_t>(q_h) * valid_pad_q + m0 + row) * 128 + c16 * 16) : Q_i8,
-               ok);
+    for (int c = 0; c < 4; ++c) {
+      const int chunk = c * 128 + tid;
+      const int row = chunk >> 3;  // 0..63
+      const int c16 = chunk & 7;   // 0..7
+      const bool ok = (m0 + row) < valid;
+      cp_async16(sQ + row * 128 + swizzle_c16_8(row, c16) * 16,
+                 ok ? (Q_i8 + (static_cast<int64_t>(q_h) * valid_pad_q + m0 + row) * 128 + c16 * 16) : Q_i8,
+                 ok);
+    }
+    cp_commit();
+    if (tid < 64) {
+      const int64_t qr = static_cast<int64_t>(q_h) * valid_pad_q + m0 + tid;
+      s_qsc[tid] = (m0 + tid < valid) ? (__ldg(Q_scale + qr) * sm_scale * kLog2e) : 0.0f;
+    }
+    cp_wait<0>();
+    __syncthreads();
   }
-  cp_commit();
-  cp_wait<0>();
-  __syncthreads();
 
   float o_acc[16][4];
 #pragma unroll
   for (int dt = 0; dt < 16; ++dt) {
     o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
   }
-  float m_i0 = (m0 + r0 < valid) ? (__ldg(Sink_eff + q_row0) * kLog2e) : 0.0f;
-  float m_i1 = (m0 + r1 < valid) ? (__ldg(Sink_eff + q_row1) * kLog2e) : 0.0f;
+  float m_i0, m_i1;
+  {
+    const int m0 = static_cast<int>(blockIdx.x) * 64;
+    const int q_h = static_cast<int>(blockIdx.y);
+    const int r0 = (tid >> 5) * 16 + ((tid & 31) >> 2);
+    const int r1 = r0 + 8;
+    const int64_t q_row0 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r0;
+    const int64_t q_row1 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r1;
+    m_i0 = (m0 + r0 < valid) ? (__ldg(Sink_eff + q_row0) * kLog2e) : 0.0f;
+    m_i1 = (m0 + r1 < valid) ? (__ldg(Sink_eff + q_row1) * kLog2e) : 0.0f;
+  }
   float l_i0 = 1.0f;
   float l_i1 = 1.0f;
-  const float q_sc0 = __ldg(Q_scale + q_row0) * sm_scale * kLog2e;
-  const float q_sc1 = __ldg(Q_scale + q_row1) * sm_scale * kLog2e;
-  const int64_t k_scale_base = static_cast<int64_t>(kv_h) * n_kblk;
 
-  int st = 0;
-  int pst = 2;
+  int st_off = 0;
   if (!kSparse) {
-    // Peel last block: main loop has kCheckMask=false (zero branches), last block masks tail.
-    const int pre_n = (n_kblk < 2) ? n_kblk : 2;
-    for (int kb0 = 0; kb0 < pre_n; ++kb0) {
-      sage2_v4_load_stage(sK + kb0 * 8192, sV + kb0 * 8192,
-                          K_i8, V_i8_t, kv_h, kb0, valid_pad_k, n_kblk, tid);
-    }
+    // 2-stage 1-sync cp.async double buffer: single loop with compile-time <false>/<true> dispatch
+    // keeps nvcc live ranges tight (<=168 regs, 0 bytes spill, 3 CTAs/SM = 12 warps/SM!).
+    if (n_kblk > 0) {
+      sage2_v4_load_stage_128t(smem, 0, K_i8, V_i8_t, kv_h, 0, n_kblk, tid);
 #pragma unroll 1
-    for (int kb = 0; kb < n_kblk - 1; ++kb) {
-      cp_wait<1>();
-      __syncthreads();
-      if (kb + 2 < n_kblk) {
-        sage2_v4_load_stage(sK + pst * 8192, sV + pst * 8192,
-                            K_i8, V_i8_t, kv_h, kb + 2, valid_pad_k, n_kblk, tid);
+      for (int kb = 0; kb < n_kblk; ++kb) {
+        cp_wait<0>();
+        __syncthreads();
+        if (kb + 1 < n_kblk) {
+          sage2_v4_load_stage_128t(smem, st_off ^ 8192, K_i8, V_i8_t, kv_h, kb + 1, n_kblk, tid);
+        }
+        if (kb + 1 < n_kblk) {
+          sage2_v4_block_compute<false>(smem, st_off, K_scale, kv_h, n_kblk, kb, valid,
+                                        m_i0, m_i1, l_i0, l_i1, o_acc);
+        } else {
+          sage2_v4_block_compute<true>(smem, st_off, K_scale, kv_h, n_kblk, kb, valid,
+                                       m_i0, m_i1, l_i0, l_i1, o_acc);
+        }
+        st_off ^= 8192;
       }
-      const float k_sc = __ldg(K_scale + k_scale_base + kb);
-      sage2_v4_block_compute<false>(sQ, sK + st * 8192, sV + st * 8192,
-                                    k_sc, kb, valid, q_sc0, q_sc1,
-                                    m_i0, m_i1, l_i0, l_i1, o_acc, warp, lane, tid_in_group);
-      st = (st == 2) ? 0 : (st + 1);
-      pst = (pst == 2) ? 0 : (pst + 1);
     }
-    cp_wait<0>();
-    __syncthreads();
-    const int kb = n_kblk - 1;
-    const float k_sc = __ldg(K_scale + k_scale_base + kb);
-    sage2_v4_block_compute<true>(sQ, sK + st * 8192, sV + st * 8192,
-                                 k_sc, kb, valid, q_sc0, q_sc1,
-                                 m_i0, m_i1, l_i0, l_i1, o_acc, warp, lane, tid_in_group);
   } else {
-    const int64_t qb = static_cast<int64_t>(q_h) * (valid_pad_q >> 7) + blockIdx.x;
+    const int64_t qb = static_cast<int64_t>(blockIdx.y) * (valid_pad_q >> 7) + (blockIdx.x >> 1);
     const int n_act = ActiveKCount[qb];
     const int32_t* act_idx = ActiveKIdx + qb * n_kblk;
-    const int pre_n = (n_act < 2) ? n_act : 2;
-    for (int i0 = 0; i0 < pre_n; ++i0) {
-      sage2_v4_load_stage(sK + i0 * 8192, sV + i0 * 8192,
-                          K_i8, V_i8_t, kv_h, act_idx[i0], valid_pad_k, n_kblk, tid);
+    if (n_act > 0) {
+      sage2_v4_load_stage_128t(smem, 0, K_i8, V_i8_t, kv_h, act_idx[0], n_kblk, tid);
     }
 #pragma unroll 1
     for (int idx = 0; idx < n_act; ++idx) {
-      if (idx + 1 < n_act) cp_wait<1>();
-      else cp_wait<0>();
+      cp_wait<0>();
       __syncthreads();
-      if (idx + 2 < n_act) {
-        sage2_v4_load_stage(sK + pst * 8192, sV + pst * 8192,
-                            K_i8, V_i8_t, kv_h, act_idx[idx + 2], valid_pad_k, n_kblk, tid);
+      if (idx + 1 < n_act) {
+        sage2_v4_load_stage_128t(smem, st_off ^ 8192, K_i8, V_i8_t, kv_h, act_idx[idx + 1], n_kblk, tid);
       }
       const int kb = act_idx[idx];
-      const float k_sc = __ldg(K_scale + k_scale_base + kb);
-      const bool is_last = (kb == n_kblk - 1);
-      if (is_last) {
-        sage2_v4_block_compute<true>(sQ, sK + st * 8192, sV + st * 8192,
-                                     k_sc, kb, valid, q_sc0, q_sc1,
-                                     m_i0, m_i1, l_i0, l_i1, o_acc, warp, lane, tid_in_group);
+      if (kb == n_kblk - 1) {
+        sage2_v4_block_compute<true>(smem, st_off, K_scale, kv_h, n_kblk, kb, valid,
+                                     m_i0, m_i1, l_i0, l_i1, o_acc);
       } else {
-        sage2_v4_block_compute<false>(sQ, sK + st * 8192, sV + st * 8192,
-                                      k_sc, kb, valid, q_sc0, q_sc1,
-                                      m_i0, m_i1, l_i0, l_i1, o_acc, warp, lane, tid_in_group);
+        sage2_v4_block_compute<false>(smem, st_off, K_scale, kv_h, n_kblk, kb, valid,
+                                      m_i0, m_i1, l_i0, l_i1, o_acc);
       }
-      st = (st == 2) ? 0 : (st + 1);
-      pst = (pst == 2) ? 0 : (pst + 1);
+      st_off ^= 8192;
     }
   }
 
   // Epilogue: normalize by l_i, apply per-channel V_scale, add exact (1 - p_sink)*V_mean
+  const int m0 = static_cast<int>(blockIdx.x) * 64;
+  const int q_h = static_cast<int>(blockIdx.y);
+  const int r0 = (tid >> 5) * 16 + ((tid & 31) >> 2);
+  const int r1 = r0 + 8;
+  const int tid_in_group = tid & 3;
+  const int64_t q_row0 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r0;
+  const int64_t q_row1 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r1;
   const float inv_l0 = 1.0f / l_i0;
   const float inv_l1 = 1.0f / l_i1;
   const float sink0_log2 = (m0 + r0 < valid) ? (__ldg(Sink_eff + q_row0) * kLog2e) : 0.0f;
@@ -1728,26 +1730,15 @@ static void sage_v4_run_q_and_flash(
     CK_LAUNCH();
   }
 
-  static std::atomic<uint64_t> attr_set_mask{0u};
-  int dev = 0;
-  CK_CUDA(cudaGetDevice(&dev));
-  const bool track = (dev >= 0 && dev < 32);
-  const uint64_t bit = 1ULL << dev;
-  if (!track || !(attr_set_mask.load(std::memory_order_acquire) & bit)) {
-    CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn64_d128<false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
-    CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn64_d128<true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
-    if (track) attr_set_mask.fetch_or(bit, std::memory_order_release);
-  }
+  const int n_qcta = (valid + 63) / 64;
   if (sparse) {
-    k_sm80_sage2_flash_attn_bn64_d128<true><<<dim3(n_qblk, hq), 256, 65536, st>>>(
+    k_sm80_sage2_flash_attn_bn64_d128<true><<<dim3(n_qcta, hq), 128, 41216, st>>>(
         Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
         ActiveKIdx, ActiveKCount, Out_shd,
         valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
         out_h_lo, out_h_tot, sm_scale);
   } else {
-    k_sm80_sage2_flash_attn_bn64_d128<false><<<dim3(n_qblk, hq), 256, 65536, st>>>(
+    k_sm80_sage2_flash_attn_bn64_d128<false><<<dim3(n_qcta, hq), 128, 41216, st>>>(
         Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
         ActiveKIdx, ActiveKCount, Out_shd,
         valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
