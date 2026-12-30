@@ -2496,7 +2496,7 @@ def main():
     dn_q_39b = torch.randint(0, 256, (E_39b, D_out_39b, D_exp_39b // 2), dtype=torch.uint8, device=dev)
     dn_sr_39b = torch.randn((E_39b, D_out_39b, D_exp_39b // 16), device=dev).abs().clamp(0.1, 4.0).to(torch.float8_e4m3fn)
     dn_sc_39b = torch.randn((E_39b, D_out_39b), dtype=torch.float32, device=dev) * 0.02
-    counts_39b = [int(14 + (e * 7) % 9) for e in range(E_39b)]
+    counts_39b = [int(12 + (e * 7) % 9) for e in range(E_39b)]
     counts_39b[-1] += M_39b - sum(counts_39b)
     assert sum(counts_39b) == M_39b and all(c >= 0 for c in counts_39b)
     tab_39b = build_tile_table_bm64_fast(counts_39b, dev, bm=128)
