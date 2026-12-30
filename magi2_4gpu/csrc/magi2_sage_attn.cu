@@ -1247,13 +1247,14 @@ __global__ void __launch_bounds__(256) k_sm80_sage_v4_build_block_mask(
 }
 
 // ---- 2-CTA BN=64 Sage-2 core: 64 KiB dynamic SMEM, <=128 regs, 0 spill ----
-// Fast pack of 4 floats ALREADY scaled to [0.0f, 254.94f] -> uint32_t u8x4 (no min clamp needed when s <= imx).
-__device__ __forceinline__ uint32_t pack_u255_u8x4_fast(float a, float b, float c, float d) {
-  uint32_t x0, x1, x2, x3, r01, r23, out;
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x0) : "f"(a));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x1) : "f"(b));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x2) : "f"(c));
-  asm("cvt.rni.u32.f32 %0, %1;" : "=r"(x3) : "f"(d));
+// Magic IEEE-754 float-to-uint8 round-to-nearest-even for a,b,c,d in [0.0f, 254.0f]:
+// Uses 16-wide FP32 FADD instead of 4-wide XU F2I (cvt.rni.u32.f32)!
+__device__ __forceinline__ uint32_t pack_u255_u8x4_magic(float a, float b, float c, float d) {
+  const uint32_t x0 = __float_as_uint(__fadd_rn(a, 12582912.0f));
+  const uint32_t x1 = __float_as_uint(__fadd_rn(b, 12582912.0f));
+  const uint32_t x2 = __float_as_uint(__fadd_rn(c, 12582912.0f));
+  const uint32_t x3 = __float_as_uint(__fadd_rn(d, 12582912.0f));
+  uint32_t r01, r23, out;
   asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r01) : "r"(x0), "r"(x1));
   asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(r23) : "r"(x2), "r"(x3));
   asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(r01), "r"(r23));
@@ -1387,7 +1388,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 0][1], imx0, sc0, col0 + 1, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][0], imx0, sc0, col0 + 8, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][1], imx0, sc0, col0 + 9, valid);
-        p_i8[kp][0] = pack_u255_u8x4_fast(q0, q1, q2, q3);
+        p_i8[kp][0] = pack_u255_u8x4_magic(q0, q1, q2, q3);
         rs0 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1395,7 +1396,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 0][3], imx1, sc1, col0 + 1, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][2], imx1, sc1, col0 + 8, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 1][3], imx1, sc1, col0 + 9, valid);
-        p_i8[kp][1] = pack_u255_u8x4_fast(q0, q1, q2, q3);
+        p_i8[kp][1] = pack_u255_u8x4_magic(q0, q1, q2, q3);
         rs1 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1403,7 +1404,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 2][1], imx0, sc0, col0 + 17, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][0], imx0, sc0, col0 + 24, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][1], imx0, sc0, col0 + 25, valid);
-        p_i8[kp][2] = pack_u255_u8x4_fast(q0, q1, q2, q3);
+        p_i8[kp][2] = pack_u255_u8x4_magic(q0, q1, q2, q3);
         rs0 += (q0 + q1) + (q2 + q3);
       }
       {
@@ -1411,7 +1412,7 @@ __device__ __forceinline__ void sage2_v4_block_compute(
         const float q1 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 2][3], imx1, sc1, col0 + 17, valid);
         const float q2 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][2], imx1, sc1, col0 + 24, valid);
         const float q3 = sage2_v4_p_ex2<kCheckMask>(s_i32[b0 + 3][3], imx1, sc1, col0 + 25, valid);
-        p_i8[kp][3] = pack_u255_u8x4_fast(q0, q1, q2, q3);
+        p_i8[kp][3] = pack_u255_u8x4_magic(q0, q1, q2, q3);
         rs1 += (q0 + q1) + (q2 + q3);
       }
     }
@@ -1618,6 +1619,378 @@ __global__ void __launch_bounds__(128, 3) k_sm80_sage2_flash_attn_bn64_d128(
   }
 }
 
+// =========================================================================
+// 2-CTA/SM BM=64, BN=128, Q-in-Registers Dense Sage-2 v4 Core (64 KiB SMEM, 0 spill!)
+// 128 threads (4 warps), 2 CTAs/SM = 8 warps/SM, <=255 regs/thread:
+//   - Q [16, 128] stays permanently in q_reg[4][4] (16 regs) -> 0 ldsm(Q) in K-loop!
+//   - BN=128 halves __syncthreads(), o_acc I2F+FMA updates, and alpha rescalings vs BN=64!
+//   - Keeps exact per-64-key K_scale accuracy & SageV4WsLayout compatibility!
+// =========================================================================
+template <bool kCheckMask>
+__device__ __forceinline__ float sage2_bn128_p_ex2(int32_t s, int32_t imx, float sc, float off,
+                                                   int col, int valid) {
+  return (!kCheckMask || (col < valid))
+             ? ex2_approx_f32(fmaf(static_cast<float>(s - imx), sc, off))
+             : 0.0f;
+}
+
+__device__ __forceinline__ void sage2_bn128_load_stage(
+    uint8_t* __restrict__ smem, int st_off,
+    const int8_t* __restrict__ K_i8, const int8_t* __restrict__ V_i8_t,
+    int kv_h, int kb0, int n_kblk, int tid) {
+  int8_t* sk_stage = reinterpret_cast<int8_t*>(smem + st_off);
+  int8_t* sv_stage = reinterpret_cast<int8_t*>(smem + 32768 + st_off);
+  const int64_t blk_off0 = (static_cast<int64_t>(kv_h) * n_kblk + kb0) * 8192;
+  const bool ok1 = (kb0 + 1) < n_kblk;
+  const int64_t blk_off1 = ok1 ? ((static_cast<int64_t>(kv_h) * n_kblk + kb0 + 1) * 8192) : 0;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int chunk = c * 128 + tid;
+    const int row = chunk >> 3;      // 0..63
+    const int c16 = chunk & 7;       // 0..7
+    const int sw8 = swizzle_c16_8(row, c16) * 16;
+    cp_async16(sk_stage + row * 128 + sw8,
+               K_i8 + blk_off0 + row * 128 + c16 * 16, true);
+    cp_async16(sk_stage + (64 + row) * 128 + sw8,
+               ok1 ? (K_i8 + blk_off1 + row * 128 + c16 * 16) : K_i8, ok1);
+    const int d_row = chunk >> 2;    // 0..127
+    const int vc16 = chunk & 3;      // 0..3
+    const int sw4 = swizzle_c16_4(d_row, vc16) * 16;
+    cp_async16(sv_stage + d_row * 64 + sw4,
+               V_i8_t + blk_off0 + d_row * 64 + vc16 * 16, true);
+    cp_async16(sv_stage + 8192 + d_row * 64 + sw4,
+               ok1 ? (V_i8_t + blk_off1 + d_row * 64 + vc16 * 16) : V_i8_t, ok1);
+  }
+  cp_commit();
+}
+
+// Helper to compute one word of p_i8[kp][word_idx] (4 EX2 + magic FADD pack)
+template <bool kCheckMask>
+__device__ __forceinline__ uint32_t sage2_bn128_pack_word(
+    const int32_t (&s_i32)[16][4], int b_idx, int row_hi,
+    int32_t imx, float sc, float off, int col_base, int valid, float& rs) {
+  const int j0 = row_hi ? 2 : 0;
+  const float q0 = sage2_bn128_p_ex2<kCheckMask>(s_i32[b_idx + 0][j0 + 0], imx, sc, off, col_base + 0, valid);
+  const float q1 = sage2_bn128_p_ex2<kCheckMask>(s_i32[b_idx + 0][j0 + 1], imx, sc, off, col_base + 1, valid);
+  const float q2 = sage2_bn128_p_ex2<kCheckMask>(s_i32[b_idx + 1][j0 + 0], imx, sc, off, col_base + 8, valid);
+  const float q3 = sage2_bn128_p_ex2<kCheckMask>(s_i32[b_idx + 1][j0 + 1], imx, sc, off, col_base + 9, valid);
+  rs += (q0 + q1) + (q2 + q3);
+  return pack_u255_u8x4_magic(q0, q1, q2, q3);
+}
+
+template <bool kCheckMask>
+__device__ __forceinline__ void sage2_bn128_block_compute(
+    const uint32_t (&q_reg)[4][4],
+    const uint8_t* __restrict__ smem, int st_off,
+    const float* __restrict__ K_scale,
+    int kv_h, int n_kblk, int kb0, int valid,
+    float q_sc0, float q_sc1,
+    float& m_i0, float& m_i1, float& l_i0, float& l_i1,
+    float (&o_acc)[16][4]) {
+  const int8_t* sk_cur = reinterpret_cast<const int8_t*>(smem + st_off);
+  const int8_t* sv_cur = reinterpret_cast<const int8_t*>(smem + 32768 + st_off);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int tid_in_group = lane & 3;
+  const int b_base0 = ((lane >> 4) * 8) + (lane & 7);
+
+  // Stage 1: QK^T [16, 128] using register-resident q_reg[4][4] (ZERO ldsm(Q)!)
+  int32_t s_i32[16][4];
+#pragma unroll
+  for (int ti = 0; ti < 16; ++ti) {
+    s_i32[ti][0] = 0; s_i32[ti][1] = 0; s_i32[ti][2] = 0; s_i32[ti][3] = 0;
+  }
+#pragma unroll
+  for (int kd = 0; kd < 4; ++kd) {
+    const int b_c16 = ((lane >> 3) & 1) + 2 * kd;
+    uint32_t b_cur[4], b_nxt[4];
+    ldsm_x4(b_cur, sk_cur + b_base0 * 128 + swizzle_c16_8(b_base0, b_c16) * 16);
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      if (nt < 7) {
+        const int brn = b_base0 + (nt + 1) * 16;
+        ldsm_x4(b_nxt, sk_cur + brn * 128 + swizzle_c16_8(brn, b_c16) * 16);
+      }
+      mma_s8(s_i32[2 * nt], q_reg[kd], b_cur[0], b_cur[1]);
+      mma_s8(s_i32[2 * nt + 1], q_reg[kd], b_cur[2], b_cur[3]);
+      if (nt < 7) {
+        b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1];
+        b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
+      }
+    }
+  }
+
+  // Stage 2a: Dual-scale (per-64-key K_scale) row-max & o_acc rescale
+  const bool has_hi = (!kCheckMask) || ((kb0 + 1) < n_kblk);
+  const int64_t ks_base = static_cast<int64_t>(kv_h) * n_kblk + kb0;
+  const float k_sc_lo = __ldg(K_scale + ks_base);
+  const float k_sc_hi = has_hi ? __ldg(K_scale + ks_base + 1) : 0.0f;
+  const float sc0_lo = q_sc0 * k_sc_lo;
+  const float sc1_lo = q_sc1 * k_sc_lo;
+  const float sc0_hi = q_sc0 * k_sc_hi;
+  const float sc1_hi = q_sc1 * k_sc_hi;
+
+  int32_t imx0_lo = -1000000000, imx1_lo = -1000000000;
+  int32_t imx0_hi = -1000000000, imx1_hi = -1000000000;
+#pragma unroll
+  for (int ti = 0; ti < 16; ++ti) {
+    if (kCheckMask) {
+      const int col = kb0 * 64 + ti * 8 + 2 * tid_in_group;
+      if (col >= valid) {
+        s_i32[ti][0] = -1000000000;
+        s_i32[ti][2] = -1000000000;
+      }
+      if (col + 1 >= valid) {
+        s_i32[ti][1] = -1000000000;
+        s_i32[ti][3] = -1000000000;
+      }
+    }
+    if (ti < 8) {
+      imx0_lo = max(imx0_lo, max(s_i32[ti][0], s_i32[ti][1]));
+      imx1_lo = max(imx1_lo, max(s_i32[ti][2], s_i32[ti][3]));
+    } else {
+      imx0_hi = max(imx0_hi, max(s_i32[ti][0], s_i32[ti][1]));
+      imx1_hi = max(imx1_hi, max(s_i32[ti][2], s_i32[ti][3]));
+    }
+  }
+  imx0_lo = max(imx0_lo, __shfl_xor_sync(0xffffffffu, imx0_lo, 1));
+  imx0_lo = max(imx0_lo, __shfl_xor_sync(0xffffffffu, imx0_lo, 2));
+  imx1_lo = max(imx1_lo, __shfl_xor_sync(0xffffffffu, imx1_lo, 1));
+  imx1_lo = max(imx1_lo, __shfl_xor_sync(0xffffffffu, imx1_lo, 2));
+  imx0_hi = max(imx0_hi, __shfl_xor_sync(0xffffffffu, imx0_hi, 1));
+  imx0_hi = max(imx0_hi, __shfl_xor_sync(0xffffffffu, imx0_hi, 2));
+  imx1_hi = max(imx1_hi, __shfl_xor_sync(0xffffffffu, imx1_hi, 1));
+  imx1_hi = max(imx1_hi, __shfl_xor_sync(0xffffffffu, imx1_hi, 2));
+
+  const float mx0_lo = (imx0_lo > -1000000000) ? (static_cast<float>(imx0_lo) * sc0_lo) : -1e30f;
+  const float mx1_lo = (imx1_lo > -1000000000) ? (static_cast<float>(imx1_lo) * sc1_lo) : -1e30f;
+  const float mx0_hi = (has_hi && imx0_hi > -1000000000) ? (static_cast<float>(imx0_hi) * sc0_hi) : -1e30f;
+  const float mx1_hi = (has_hi && imx1_hi > -1000000000) ? (static_cast<float>(imx1_hi) * sc1_hi) : -1e30f;
+  const float mx0 = fmaxf(mx0_lo, mx0_hi);
+  const float mx1 = fmaxf(mx1_lo, mx1_hi);
+  const float m_new0 = fmaxf(m_i0, mx0);
+  const float m_new1 = fmaxf(m_i1, mx1);
+  if (__any_sync(0xffffffffu, (m_new0 > m_i0) || (m_new1 > m_i1))) {
+    const float alpha0 = ex2_approx_f32(m_i0 - m_new0);
+    const float alpha1 = ex2_approx_f32(m_i1 - m_new1);
+    l_i0 *= alpha0;
+    l_i1 *= alpha1;
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+      o_acc[dt][0] *= alpha0; o_acc[dt][1] *= alpha0;
+      o_acc[dt][2] *= alpha1; o_acc[dt][3] *= alpha1;
+    }
+  }
+  const float pv_sc0 = ex2_approx_f32(mx0 - m_new0) * kInvP254;
+  const float pv_sc1 = ex2_approx_f32(mx1 - m_new1) * kInvP254;
+  m_i0 = m_new0;
+  m_i1 = m_new1;
+
+  const float off0_lo = kLog2_254 + (mx0_lo - mx0);
+  const float off1_lo = kLog2_254 + (mx1_lo - mx1);
+  const float off0_hi = kLog2_254 + (mx0_hi - mx0);
+  const float off1_hi = kLog2_254 + (mx1_hi - mx1);
+
+  // Stage 2b + Stage 3 SOFTWARE-PIPELINED:
+  //   - Precompute p_cur for kp=0;
+  //   - Inside nt=0..7 of kp=0..2: interleave 4 EX2+FADD (p_nxt[nt>>1]) right between PV mma_u8s8!
+  //   - Inside nt=0..7 of kp=3: interleave I2F(pv_i32)+FMA(o_acc) immediately after each pair of mma_u8s8!
+  int32_t pv_i32[16][4];
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    pv_i32[nt][0] = 0; pv_i32[nt][1] = 0; pv_i32[nt][2] = 0; pv_i32[nt][3] = 0;
+  }
+  float rs0 = 0.0f, rs1 = 0.0f;
+  uint32_t p_cur[4];
+  {
+    const int col0 = kb0 * 64 + 2 * tid_in_group;
+    p_cur[0] = sage2_bn128_pack_word<kCheckMask>(s_i32, 0, 0, imx0_lo, sc0_lo, off0_lo, col0 + 0, valid, rs0);
+    p_cur[1] = sage2_bn128_pack_word<kCheckMask>(s_i32, 0, 1, imx1_lo, sc1_lo, off1_lo, col0 + 0, valid, rs1);
+    p_cur[2] = sage2_bn128_pack_word<kCheckMask>(s_i32, 2, 0, imx0_lo, sc0_lo, off0_lo, col0 + 16, valid, rs0);
+    p_cur[3] = sage2_bn128_pack_word<kCheckMask>(s_i32, 2, 1, imx1_lo, sc1_lo, off1_lo, col0 + 16, valid, rs1);
+  }
+
+#pragma unroll
+  for (int kp = 0; kp < 4; ++kp) {
+    const int8_t* sv_half = sv_cur + (kp >> 1) * 8192;
+    const int b_c16 = ((lane >> 3) & 1) + 2 * (kp & 1);
+    const int nkp = kp + 1;
+    const int nb0 = nkp * 4;
+    const int ncol0 = kb0 * 64 + nb0 * 8 + 2 * tid_in_group;
+    const int32_t nim0 = (nkp < 2) ? imx0_lo : imx0_hi;
+    const int32_t nim1 = (nkp < 2) ? imx1_lo : imx1_hi;
+    const float nsc0 = (nkp < 2) ? sc0_lo : sc0_hi;
+    const float nsc1 = (nkp < 2) ? sc1_lo : sc1_hi;
+    const float nof0 = (nkp < 2) ? off0_lo : off0_hi;
+    const float nof1 = (nkp < 2) ? off1_lo : off1_hi;
+    uint32_t p_nxt[4];
+    uint32_t b_cur[4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int br = b_base0 + nt * 16;
+      ldsm_x4(b_cur, sv_half + br * 64 + swizzle_c16_4(br, b_c16) * 16);
+      mma_u8s8(pv_i32[2 * nt], p_cur, b_cur[0], b_cur[1]);
+      mma_u8s8(pv_i32[2 * nt + 1], p_cur, b_cur[2], b_cur[3]);
+      if (kp < 3) {
+        if (nt == 1) {
+          p_nxt[0] = sage2_bn128_pack_word<kCheckMask>(s_i32, nb0 + 0, 0, nim0, nsc0, nof0, ncol0 + 0, valid, rs0);
+        } else if (nt == 3) {
+          p_nxt[1] = sage2_bn128_pack_word<kCheckMask>(s_i32, nb0 + 0, 1, nim1, nsc1, nof1, ncol0 + 0, valid, rs1);
+        } else if (nt == 5) {
+          p_nxt[2] = sage2_bn128_pack_word<kCheckMask>(s_i32, nb0 + 2, 0, nim0, nsc0, nof0, ncol0 + 16, valid, rs0);
+        } else if (nt == 7) {
+          p_nxt[3] = sage2_bn128_pack_word<kCheckMask>(s_i32, nb0 + 2, 1, nim1, nsc1, nof1, ncol0 + 16, valid, rs1);
+        }
+      } else {
+        // Final kp==3: pv_i32[2*nt] and pv_i32[2*nt+1] are DONE -> overlap I2F+FMA directly with PV MMA!
+        const int i0 = 2 * nt;
+        const int i1 = i0 + 1;
+        o_acc[i0][0] = fmaf(static_cast<float>(pv_i32[i0][0]), pv_sc0, o_acc[i0][0]);
+        o_acc[i0][1] = fmaf(static_cast<float>(pv_i32[i0][1]), pv_sc0, o_acc[i0][1]);
+        o_acc[i0][2] = fmaf(static_cast<float>(pv_i32[i0][2]), pv_sc1, o_acc[i0][2]);
+        o_acc[i0][3] = fmaf(static_cast<float>(pv_i32[i0][3]), pv_sc1, o_acc[i0][3]);
+        o_acc[i1][0] = fmaf(static_cast<float>(pv_i32[i1][0]), pv_sc0, o_acc[i1][0]);
+        o_acc[i1][1] = fmaf(static_cast<float>(pv_i32[i1][1]), pv_sc0, o_acc[i1][1]);
+        o_acc[i1][2] = fmaf(static_cast<float>(pv_i32[i1][2]), pv_sc1, o_acc[i1][2]);
+        o_acc[i1][3] = fmaf(static_cast<float>(pv_i32[i1][3]), pv_sc1, o_acc[i1][3]);
+      }
+    }
+    if (kp < 3) {
+      p_cur[0] = p_nxt[0]; p_cur[1] = p_nxt[1]; p_cur[2] = p_nxt[2]; p_cur[3] = p_nxt[3];
+    }
+  }
+  rs0 += __shfl_xor_sync(0xffffffffu, rs0, 1);
+  rs0 += __shfl_xor_sync(0xffffffffu, rs0, 2);
+  rs1 += __shfl_xor_sync(0xffffffffu, rs1, 1);
+  rs1 += __shfl_xor_sync(0xffffffffu, rs1, 2);
+  l_i0 = fmaf(rs0, pv_sc0, l_i0);
+  l_i1 = fmaf(rs1, pv_sc1, l_i1);
+}
+
+__global__ void __launch_bounds__(128, 2) k_sm80_sage2_flash_attn_bn128_2cta_d128(
+    const int8_t* __restrict__ Q_i8,
+    const float* __restrict__ Q_scale,
+    const float* __restrict__ Sink_eff,
+    const int8_t* __restrict__ K_i8,
+    const float* __restrict__ K_scale,
+    const int8_t* __restrict__ V_i8_t,
+    const float* __restrict__ V_mean,
+    const float* __restrict__ V_scale,
+    uint16_t* __restrict__ Out_shd,
+    int valid, int valid_pad_q, int n_kblk, int repeat,
+    int out_h_lo, int out_h_tot, float sm_scale) {
+  extern __shared__ uint8_t smem[];  // 65536 B (64 KiB): sK[2][16K] + sV[2][16K] -> 2 CTAs/SM = 128 KiB!
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int m0 = static_cast<int>(blockIdx.x) * 64;
+  const int q_h = static_cast<int>(blockIdx.y);
+  const int kv_h = q_h / repeat;
+
+  // Load Q [64, 128] into smem[0..8191], then permanently into q_reg[4][4] (16 regs/thread)
+  int8_t* sQ_tmp = reinterpret_cast<int8_t*>(smem);
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int chunk = c * 128 + tid;
+    const int row = chunk >> 3;
+    const int c16 = chunk & 7;
+    const bool ok = (m0 + row) < valid;
+    cp_async16(sQ_tmp + row * 128 + swizzle_c16_8(row, c16) * 16,
+               ok ? (Q_i8 + (static_cast<int64_t>(q_h) * valid_pad_q + m0 + row) * 128 + c16 * 16) : Q_i8,
+               ok);
+  }
+  cp_commit();
+  cp_wait<0>();
+  __syncthreads();
+
+  uint32_t q_reg[4][4];
+  {
+    const int a_row = warp * 16 + (lane & 15);
+#pragma unroll
+    for (int kd = 0; kd < 4; ++kd) {
+      const int a_c16 = (lane >> 4) + 2 * kd;
+      ldsm_x4(q_reg[kd], sQ_tmp + a_row * 128 + swizzle_c16_8(a_row, a_c16) * 16);
+    }
+  }
+  __syncthreads();  // sQ_tmp is now dead; full 64 KiB belongs to sK[2] + sV[2]
+
+  float o_acc[16][4];
+#pragma unroll
+  for (int dt = 0; dt < 16; ++dt) {
+    o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
+  }
+  const int r0 = warp * 16 + (lane >> 2);
+  const int r1 = r0 + 8;
+  const int64_t q_row0 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r0;
+  const int64_t q_row1 = static_cast<int64_t>(q_h) * valid_pad_q + m0 + r1;
+  float m_i0 = (m0 + r0 < valid) ? (__ldg(Sink_eff + q_row0) * kLog2e) : 0.0f;
+  float m_i1 = (m0 + r1 < valid) ? (__ldg(Sink_eff + q_row1) * kLog2e) : 0.0f;
+  const float q_sc0 = (m0 + r0 < valid) ? (__ldg(Q_scale + q_row0) * sm_scale * kLog2e) : 0.0f;
+  const float q_sc1 = (m0 + r1 < valid) ? (__ldg(Q_scale + q_row1) * sm_scale * kLog2e) : 0.0f;
+  float l_i0 = 1.0f;
+  float l_i1 = 1.0f;
+
+  const int n_kblk128 = (n_kblk + 1) >> 1;
+  int st_off = 0;
+  if (n_kblk128 > 0) {
+    sage2_bn128_load_stage(smem, 0, K_i8, V_i8_t, kv_h, 0, n_kblk, tid);
+#pragma unroll 1
+    for (int kb128 = 0; kb128 < n_kblk128; ++kb128) {
+      cp_wait<0>();
+      __syncthreads();
+      if (kb128 + 1 < n_kblk128) {
+        sage2_bn128_load_stage(smem, st_off ^ 16384, K_i8, V_i8_t, kv_h, (kb128 + 1) * 2, n_kblk, tid);
+      }
+      if (kb128 + 1 < n_kblk128) {
+        sage2_bn128_block_compute<false>(q_reg, smem, st_off, K_scale, kv_h, n_kblk, kb128 * 2, valid,
+                                         q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
+      } else {
+        sage2_bn128_block_compute<true>(q_reg, smem, st_off, K_scale, kv_h, n_kblk, kb128 * 2, valid,
+                                        q_sc0, q_sc1, m_i0, m_i1, l_i0, l_i1, o_acc);
+      }
+      st_off ^= 16384;
+    }
+  }
+
+  // Epilogue: normalize by l_i, apply per-channel V_scale, add exact (1 - p_sink)*V_mean
+  const int tid_in_group = lane & 3;
+  const float inv_l0 = 1.0f / l_i0;
+  const float inv_l1 = 1.0f / l_i1;
+  const float sink0_log2 = (m0 + r0 < valid) ? (__ldg(Sink_eff + q_row0) * kLog2e) : 0.0f;
+  const float sink1_log2 = (m0 + r1 < valid) ? (__ldg(Sink_eff + q_row1) * kLog2e) : 0.0f;
+  const float w_vm0 = 1.0f - exp2f(sink0_log2 - m_i0) * inv_l0;
+  const float w_vm1 = 1.0f - exp2f(sink1_log2 - m_i1) * inv_l1;
+  const float* vm_ptr = V_mean + kv_h * 128;
+  const float* vs_ptr = V_scale + kv_h * 128;
+  const int64_t out_base0 = (static_cast<int64_t>(m0 + r0) * out_h_tot + (out_h_lo + q_h)) * 128;
+  const int64_t out_base1 = (static_cast<int64_t>(m0 + r1) * out_h_tot + (out_h_lo + q_h)) * 128;
+  const bool ok_r0 = (m0 + r0) < valid;
+  const bool ok_r1 = (m0 + r1) < valid;
+
+#pragma unroll
+  for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int idx = 2 * dt + t;
+      const int col = dt * 16 + t * 8 + 2 * tid_in_group;
+      const float vs0 = __ldg(vs_ptr + col);
+      const float vs1 = __ldg(vs_ptr + col + 1);
+      const float vm0 = __ldg(vm_ptr + col);
+      const float vm1 = __ldg(vm_ptr + col + 1);
+      if (ok_r0) {
+        *reinterpret_cast<uint32_t*>(Out_shd + out_base0 + col) = pack_bf16x2_rn(
+            fmaf(o_acc[idx][0] * inv_l0, vs0, w_vm0 * vm0),
+            fmaf(o_acc[idx][1] * inv_l0, vs1, w_vm0 * vm1));
+      }
+      if (ok_r1) {
+        *reinterpret_cast<uint32_t*>(Out_shd + out_base1 + col) = pack_bf16x2_rn(
+            fmaf(o_acc[idx][2] * inv_l1, vs0, w_vm1 * vm0),
+            fmaf(o_acc[idx][3] * inv_l1, vs1, w_vm1 * vm1));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1738,11 +2111,18 @@ static void sage_v4_run_q_and_flash(
         valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
         out_h_lo, out_h_tot, sm_scale);
   } else {
-    k_sm80_sage2_flash_attn_bn64_d128<false><<<dim3(n_qcta, hq), 128, 41216, st>>>(
-        Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale,
-        ActiveKIdx, ActiveKCount, Out_shd,
-        valid, valid_pad_q, valid_pad_k, n_kblk, repeat,
-        out_h_lo, out_h_tot, sm_scale);
+    static std::atomic<uint32_t> attr_v4_bn128_mask{0u};
+    int dev = 0;
+    CK_CUDA(cudaGetDevice(&dev));
+    const bool track = (dev >= 0 && dev < 32);
+    if (!track || !(attr_v4_bn128_mask.load(std::memory_order_acquire) & (1u << dev))) {
+      CK_CUDA(cudaFuncSetAttribute(k_sm80_sage2_flash_attn_bn128_2cta_d128,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+      if (track) attr_v4_bn128_mask.fetch_or(1u << dev, std::memory_order_release);
+    }
+    k_sm80_sage2_flash_attn_bn128_2cta_d128<<<dim3(n_qcta, hq), 128, 65536, st>>>(
+        Q_i8, Q_scale, Sink_eff, K_i8, K_scale, V_i8_t, V_mean, V_scale, Out_shd,
+        valid, valid_pad_q, n_kblk, repeat, out_h_lo, out_h_tot, sm_scale);
   }
   CK_LAUNCH();
 }
