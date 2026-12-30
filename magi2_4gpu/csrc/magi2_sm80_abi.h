@@ -34,6 +34,16 @@ void magi2_bf16_to_fp8_grp128(const void* In_bf16, void* Out_fp8, void* Scales_f
                               int64_t n_groups, void* stream);
 void magi2_fp8_to_bf16_grp128(const void* In_fp8, const void* Scales_f16, void* Out_bf16,
                               int64_t n_groups, void* stream);
+// v0.5 Track E1: Cross-island INT8 grp128 compressed DualIslandA2A (intra-island NV12 stays exact BF16;
+// cross-island 2 quarters packed per-128-elem group to INT8 + fp16 scale -> ~1.97x less PCIe bytes,
+// 7-bit mantissa = 16x finer quantization than FP8 E4M3). q_bytes MUST be a multiple of 256.
+void magi2_a2a_run_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes, void* stream);
+void magi2_a2a_run_async_i8(void* handle, const void* send_ptr, void* recv_ptr, size_t q_bytes,
+                            void* caller_stream, int slot_id);
+void magi2_bf16_to_i8_grp128(const void* In_bf16, void* Out_i8, void* Scales_f16,
+                             int64_t n_groups, void* stream);
+void magi2_i8_to_bf16_grp128(const void* In_i8, const void* Scales_f16, void* Out_bf16,
+                             int64_t n_groups, void* stream);
 
 // =========================================================================
 // 2. Persistent 4-Stream cuBLAS Pool (+ dedicated aux handle for 2-part BF16 linear)
@@ -132,6 +142,13 @@ void magi2_h2s_perm_sigmoid_gate(const void* Recv, const void* Perm, const void*
 void magi2_h2s_perm_sigmoid_gate_chunk(const void* Recv_chunk, const void* Perm, const void* Gate,
                                        void* Out, int s, int ws, int h_loc_tot, int h_lo, int h_cnt,
                                        int D, void* stream);
+// v0.5 Track E1: Strided chunked H2S gate separating Gate head stride (gate_h_loc_tot=16) from
+// Out head stride (out_h_loc_tot=12 for chunks 0..2 or 4 for chunk 3) for zero-copy tail-split linear_proj!
+void magi2_h2s_perm_sigmoid_gate_chunk_strided(const void* Recv_chunk, const void* Perm, const void* Gate,
+                                               void* Out, int s, int ws,
+                                               int gate_h_loc_tot, int gate_h_lo,
+                                               int out_h_loc_tot, int out_h_lo,
+                                               int h_cnt, int D, void* stream);
 
 // =========================================================================
 // 6. Exact 3-Part BF16-TC MoE Router + 1-Warp Top-8 Epilogue
@@ -254,6 +271,20 @@ void magi2_moe_down_scatter_i8_64x256_pertok(const void* H_i8, const void* H_sca
                                              const void* Tok_idx_i32_opt, const void* Wts_f32_opt,
                                              void* Out_ptr, int64_t dst_row_stride,
                                              int M, int D_out, int D_exp, void* stream);
+
+// v0.5 Track E2: Champion 3-stage 2-CTA/SM (<=128 regs, 0 spill) MoE Gate/Up+SwiGLU7 -> INT8 staging -> FWHT-256!
+// Halves Tmp_h HBM traffic (~152.6 GB saved/step at 540p) and halves _moe_hrot_scratch VRAM (192 -> 96 MiB).
+// mode == 0: 2-pass BM=128, BN=128 (80 KiB SMEM, per-128-col fp16 scales Tmp_h_sc_f16 [M, D_exp/128]).
+// mode == 1: 1-pass simultaneous Gate+Up BM=128, BN=64+64 (48 KiB SMEM, zero sGate BF16 truncation,
+//            per-64-col fp16 scales Tmp_h_sc_f16 [M, D_exp/64]).
+// Both emit per-token [M] Out_h_i8 [M, D_exp] + Out_h_scales [M] fp32 for champion 64x256 W_down+scatter.
+void magi2_moe_gate_up_swiglu_fwht_i8_v32(const void* Head_x_i8, const void* Head_x_scales,
+                                          const void* Tok_idx_i32_opt,
+                                          const void* W_gu_i8, const void* W_gu_sc,
+                                          const void* E_ids, const void* Tile_table, int num_tiles,
+                                          void* Tmp_h_i8, void* Tmp_h_sc_f16,
+                                          void* Out_h_i8, void* Out_h_scales,
+                                          int M, int D_in, int D_exp, int mode, void* stream);
 
 // =========================================================================
 // 8. Track B2 & v0.3 Track C1/C4a: Zero-Spill SM80 SageAttention-2 (magi2_sage_attn.cu)
