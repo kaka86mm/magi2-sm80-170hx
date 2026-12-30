@@ -935,7 +935,11 @@ def main() -> int:
     ap.add_argument("--no-moe-v32", action="store_true", help="Disable MoE v3.2 INT8 Tmp_h staging (sets MAGI2_MOE_V32=0; default: 0)")
     ap.add_argument(
         "--moe-gu-sim64", action="store_true",
-        help="Use 1-pass simultaneous Gate+Up 64+64 kernel: sim64_bf16 on MoE v3.1 or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+        help="Force 1-pass simultaneous Gate+Up 64+64 kernel: sim64_bf16 on MoE v3.1 (default ON) or sim64_i8 on v3.2 (sets MAGI2_MOE_GU_SIM64=1)",
+    )
+    ap.add_argument(
+        "--no-moe-gu-sim64", action="store_true",
+        help="Disable 1-pass sim64 Gate+Up and revert to 2-pass v3.1 BN=128 (sets MAGI2_MOE_GU_SIM64=0)",
     )
     ap.add_argument(
         "--moe-async-unpack", action="store_true",
@@ -995,7 +999,9 @@ def main() -> int:
         os.environ["MAGI2_SPLIT_OUT"] = "0"
     if args.no_moe_v32:
         os.environ["MAGI2_MOE_V32"] = "0"
-    if args.moe_gu_sim64:
+    if args.no_moe_gu_sim64:
+        os.environ["MAGI2_MOE_GU_SIM64"] = "0"
+    elif args.moe_gu_sim64:
         os.environ["MAGI2_MOE_GU_SIM64"] = "1"
     if args.moe_async_unpack:
         os.environ["MAGI2_MOE_ASYNC_UNPACK"] = "1"
@@ -1066,7 +1072,7 @@ def main() -> int:
     split_out_eff = _v03_flag("sm80_split_out_enabled", _on(os.environ.get("MAGI2_SPLIT_OUT", "1")))
     moe_v32_eff = _v03_flag("sm80_moe_v32_enabled", _on(os.environ.get("MAGI2_MOE_V32", "0"))) and moe_int8_eff
     moe_gu_sim64_eff = (
-        _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "0")))
+        _v03_flag("sm80_moe_gu_sim64_enabled", _on(os.environ.get("MAGI2_MOE_GU_SIM64", "1")))
         and (moe_v31_eff or moe_v32_eff)
     )
     moe_async_unpack_eff = (

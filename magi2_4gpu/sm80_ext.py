@@ -204,8 +204,8 @@ def sm80_moe_v32_enabled() -> bool:
 
 
 def sm80_moe_gu_sim64_enabled() -> bool:
-    """Runtime switch: v0.5 1-pass simultaneous Gate+Up BN=64+64 (v3.1 mode=2 BF16 / v3.2 mode=1 INT8; default OFF)."""
-    return _env_flag("MAGI2_MOE_GU_SIM64", "0")
+    """Runtime switch: v0.5 1-pass simultaneous Gate+Up BN=64+64 (v3.1 mode=2 BF16 / v3.2 mode=1 INT8; default ON)."""
+    return _env_flag("MAGI2_MOE_GU_SIM64", "1")
 
 
 def sm80_moe_async_unpack_enabled() -> bool:
