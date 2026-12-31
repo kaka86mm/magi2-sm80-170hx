@@ -56,12 +56,16 @@ _BITS_BY_FORMAT = {
     "w6a8_int8": 6,
 }
 
-_CACHE_PRESETS: dict[str, tuple[int, int, int, float, int]] = {
-    # mode: (warmup_steps, tail_steps, max_consecutive_skips, h2_rel_l1_threshold, taylor_order)
-    "Fast": (4, 3, 1, 0.065, 0),
-    "Turbo": (3, 2, 2, 0.080, 0),
-    "Taylor": (3, 2, 2, 0.095, 2),
-    "TaylorTurbo": (2, 2, 3, 0.120, 2),
+_CACHE_PRESETS: dict[str, tuple[int, int, int, float, float, float, float, int]] = {
+    # mode: (warmup_steps, tail_steps, max_consec, v_thr, a_thr, v_consec_scale, a_consec_scale, taylor_order)
+    # Fast: conservative 1st-order TaylorSeer; fixes v0.6 720p 0-HIT bug (natural 1-step h2 drift ~0.081-0.088).
+    "Fast": (4, 3, 1, 0.090, 0.105, 1.00, 1.00, 1),
+    # Turbo: 1st-order multi-skip cache with tighter audio consecutive guard.
+    "Turbo": (3, 2, 2, 0.092, 0.108, 1.75, 1.55, 1),
+    # Taylor: balanced 2nd-order TaylorSeer with cumulative multi-step anchor budget.
+    "Taylor": (3, 2, 2, 0.098, 0.112, 1.80, 1.60, 2),
+    # TaylorTurbo: high-throughput 2nd-order TaylorSeer (tail=1, targets 6-7 HITs).
+    "TaylorTurbo": (2, 1, 2, 0.115, 0.125, 1.92, 1.70, 2),
 }
 
 
@@ -433,7 +437,8 @@ class DistributedW4A8Magi2:
         # v0.6 Track F5b cross-step sparse block-mask cache
         self._sage_mask_cache: dict[tuple[int, int], Tensor] = {}
         self._sage_mask_saved_step: dict[tuple[int, int], int] = {}
-        self._sage_mask_key: Optional[tuple] = None
+        self._sage_mask_keys: dict[tuple[int, int], tuple] = {}
+        self._sage_mask_valid: int = -1
         self._a2a_pool: Optional[Tensor] = None
         self._eids_pin_ring: Optional[Tensor] = None
         self._eids_gpu_ring: Optional[Tensor] = None
@@ -493,6 +498,8 @@ class DistributedW4A8Magi2:
         self._step_idx = 0
         self._consec_skips = 0
         self._total_skips = 0
+        self._hit_steps: list[int] = []
+        self._last_step_was_hit: bool = False
         self._skip_moe_this_step = False
         self._cur_h2_cpu: Optional[Tensor] = None
         self._prev_h2_cpu: Optional[Tensor] = None
@@ -967,6 +974,8 @@ class DistributedW4A8Magi2:
         self._step_idx = 0
         self._consec_skips = 0
         self._total_skips = 0
+        self._hit_steps = []
+        self._last_step_was_hit = False
         self._skip_moe_this_step = False
         self._cur_h2_cpu = None
         self._prev_h2_cpu = None
@@ -985,10 +994,12 @@ class DistributedW4A8Magi2:
         self._a2a_attn_v_span = None
         self._a2a_cur_rows = 0
         self._w4a8_last_main_mk = None
+        had_sage_masks = bool(self._sage_mask_cache)
         self._sage_mask_cache.clear()
         self._sage_mask_saved_step.clear()
-        self._sage_mask_key = None
-        cleared_cuda = prefetched_cuda or bool(self._sage_mask_cache) or any(
+        self._sage_mask_keys.clear()
+        self._sage_mask_valid = -1
+        cleared_cuda = prefetched_cuda or had_sage_masks or any(
             isinstance(t, Tensor) and t.is_cuda
             for t in (
                 self._pin_h2_slots[0],
@@ -1013,6 +1024,22 @@ class DistributedW4A8Magi2:
         self._num_den_buf = None
         if cleared_cuda and self.device.type == "cuda":
             torch.cuda.empty_cache()
+
+    def set_cache_mode(self, mode: str) -> None:
+        """v0.7 Track G1: switch First-Block Cache preset dynamically (e.g. per --serve-queue job)."""
+        if mode != "Off" and mode not in _CACHE_PRESETS:
+            raise ValueError(
+                f"Invalid cache_mode {mode!r}; expected 'Off' or one of {sorted(_CACHE_PRESETS)}"
+            )
+        self.cache_mode = mode
+
+    def get_cache_stats(self) -> dict:
+        """v0.7 Track G1: expose per-job cache hits/skips for serve-queue reporting."""
+        return {
+            "cache_mode": self.cache_mode,
+            "total_skips": int(self._total_skips),
+            "hit_steps": list(self._hit_steps),
+        }
 
     def _init_offload_slot_gpu(self) -> None:
         """v0.6 Track F2: pre-allocate ONE persistent GPU offload slot from the first offloaded layer."""
@@ -1242,20 +1269,24 @@ class DistributedW4A8Magi2:
         prot_tail: int,
     ) -> tuple[int, Optional[Tensor]]:
         """v0.6 Track F5b: decide sparse block-mask save/reuse mode and cached packed-mask buffer."""
-        mask_key = (
+        if self._sage_mask_valid != int(ctx.valid):
+            self._sage_mask_cache.clear()
+            self._sage_mask_saved_step.clear()
+            self._sage_mask_keys.clear()
+            self._sage_mask_valid = int(ctx.valid)
+        entry_key = (
             int(ctx.valid),
             round(float(top_p), 5),
             int(loc_rad),
             int(prot_tail),
             int(q_cnt),
         )
-        if self._sage_mask_key != mask_key:
-            self._sage_mask_cache.clear()
-            self._sage_mask_saved_step.clear()
-            self._sage_mask_key = mask_key
         start_s = sm80_ext.sm80_sage_mask_reuse_start()
         interval = sm80_ext.sm80_sage_mask_reuse_interval()
         ckey = (int(layer_idx), int(ci))
+        if self._sage_mask_keys.get(ckey) != entry_key:
+            self._sage_mask_saved_step.pop(ckey, None)
+            self._sage_mask_keys[ckey] = entry_key
         if self._step_idx < start_s:
             return 0, None
         saved_step = self._sage_mask_saved_step.get(ckey, -9999)
@@ -2976,6 +3007,12 @@ class DistributedW4A8Magi2:
             if sparse_on and sm80_ext.sm80_sage_step_schedule_enabled() and self._step_idx >= 4:
                 top_p = min(top_p, 0.88)
                 loc_rad = min(loc_rad, 8)
+            if sparse_on and sm80_ext.sm80_sage_layer_schedule_enabled():
+                # Keep outer layers (<8 and >=34) at full top_p/loc_rad for global motion & audio sync;
+                # tighten middle semantic/texture layers (8..33) to cut active KV blocks by ~20-25%.
+                if 8 <= layer_idx <= 33:
+                    top_p = min(top_p, 0.86)
+                    loc_rad = min(loc_rad, 12)
             prot_tail = max(1024, int(ctx.valid * 0.12)) if sparse_on else 0
 
             use_pipe = (
@@ -4031,7 +4068,13 @@ class DistributedW4A8Magi2:
     def _maybe_skip_moe(self, x_in: Tensor, ctx) -> Optional[Tensor]:
         if self.cache_mode not in _CACHE_PRESETS or self._moe_first is None or self._moe_last is None:
             return None
-        warmup, tail, max_consec, thr, taylor_order = _CACHE_PRESETS[self.cache_mode]
+        warmup, tail, max_consec, v_thr, a_thr, v_cscale, a_cscale, taylor_order = _CACHE_PRESETS[self.cache_mode]
+        ov_c = sm80_ext.sm80_cache_consec_scale()
+        if ov_c > 0.0:
+            v_cscale = ov_c
+        ov_a = sm80_ext.sm80_cache_audio_ratio()
+        if ov_a > 0.0:
+            a_thr = v_thr * ov_a
         step = self._step_idx
         has_prev = (
             (self._use_i8_vram_cache and self._h2_i8_buf is not None and len(self._r_hist_i8) > 0)
@@ -4047,13 +4090,18 @@ class DistributedW4A8Magi2:
             return None
 
         v_delta, a_delta = self._global_modality_rel_l1(x_in, self._prev_h2_cpu, ctx)
-        a_thr = thr * 1.15
-        if v_delta > thr or a_delta > a_thr:
+        if self._consec_skips == 0:
+            eff_v_thr = v_thr
+            eff_a_thr = a_thr
+        else:
+            eff_v_thr = v_thr * (v_cscale ** self._consec_skips)
+            eff_a_thr = a_thr * (a_cscale ** self._consec_skips)
+        if v_delta > eff_v_thr or a_delta > eff_a_thr:
             if (not dist.is_initialized() or dist.get_rank() == 0) and os.environ.get("MAGI2_CACHE_DEBUG", "0") == "1":
                 print(
                     f"[magi2-4gpu]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache MISS "
-                    f"(v_delta={v_delta:.4f} vs {thr:.3f}, a_delta={a_delta:.4f} vs {a_thr:.3f}, "
-                    f"i8_vram={self._use_i8_vram_cache}, hist={len(self._r_hist_i8)})",
+                    f"(v_delta={v_delta:.4f} vs {eff_v_thr:.3f}, a_delta={a_delta:.4f} vs {eff_a_thr:.3f}, "
+                    f"consec={self._consec_skips}, i8_vram={self._use_i8_vram_cache}, hist={len(self._r_hist_i8)})",
                     flush=True,
                 )
             return None
@@ -4061,10 +4109,13 @@ class DistributedW4A8Magi2:
         self._skip_moe_this_step = True
         self._consec_skips += 1
         self._total_skips += 1
+        self._hit_steps.append(step + 1)
+        self._last_step_was_hit = True
         if not dist.is_initialized() or dist.get_rank() == 0:
             print(
                 f"[magi2-4gpu]   Step {step + 1:02d}/{self.total_steps:02d}: First-Block Cache HIT "
-                f"(v_delta={v_delta:.4f}<={thr:.3f}, a_delta={a_delta:.4f}<={a_thr:.3f}, skips={self._total_skips})",
+                f"(v_delta={v_delta:.4f}<={eff_v_thr:.3f}, a_delta={a_delta:.4f}<={eff_a_thr:.3f}, "
+                f"consec={self._consec_skips}, skips={self._total_skips})",
                 flush=True,
             )
         if self._use_i8_vram_cache and self._r_hist_i8:
@@ -4127,16 +4178,23 @@ class DistributedW4A8Magi2:
 
     def _install_layer_hooks(self) -> None:
         total_layers = len(self.model.block.layers)
-        cache_on = self.cache_mode in _CACHE_PRESETS and self._moe_first is not None and self._moe_last is not None
-        warmup, tail, _, _, taylor_order = (
-            _CACHE_PRESETS[self.cache_mode] if cache_on else (0, 0, 0, 0.0, 0)
-        )
 
         for i, layer in enumerate(self.model.block.layers):
             orig_fwd = layer.forward
 
             def _make_wrapped(idx: int, fn: Callable):
                 def _wrapped(*args, **kwargs):
+                    cache_on = (
+                        self.cache_mode in _CACHE_PRESETS
+                        and self._moe_first is not None
+                        and self._moe_last is not None
+                    )
+                    if cache_on:
+                        warmup, tail, _, _, _, _, _, taylor_order = _CACHE_PRESETS[self.cache_mode]
+                    else:
+                        warmup, tail, taylor_order = 0, 0, 0
+                    if idx == 0:
+                        self._last_step_was_hit = False
                     ctx_arg = args[2] if len(args) >= 3 else kwargs.get("ctx")
                     if ctx_arg is not None and (idx == 0 or self._a2a_moe_v_span is None):
                         self._refresh_a2a_video_spans(ctx_arg, int(args[0].shape[0]))
@@ -4146,6 +4204,7 @@ class DistributedW4A8Magi2:
                         skipped = self._maybe_skip_moe(args[0], ctx_arg)
                         if skipped is not None:
                             return skipped
+                        self._last_step_was_hit = False
                         self._consec_skips = 0
                         # Only snapshot h2/residual on steps whose cached residual can actually be checked by a later step.
                         # For TaylorSeer (taylor_order>0), start saving earlier so 2nd-order history is primed by warmup.
@@ -4415,7 +4474,8 @@ class DistributedW4A8Magi2:
         self._a2a_cur_rows = 0
         self._sage_mask_cache.clear()
         self._sage_mask_saved_step.clear()
-        self._sage_mask_key = None
+        self._sage_mask_keys.clear()
+        self._sage_mask_valid = -1
         self._sage_ws = None
         self._a2a_pool = None
         self._eids_pin_ring = None

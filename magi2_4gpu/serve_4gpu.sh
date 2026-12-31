@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${MAGI2_ROOT:-$(dirname "$SCRIPT_DIR")}"
+VENV="${MAGI2_VENV:-$ROOT/venv}"
+
+if [[ -d "$VENV/bin" ]]; then
+  export PATH="$VENV/bin:$PATH"
+fi
+
+export MAGI2_ROOT="$ROOT"
+export MAGI2_MODELS_DIR="${MAGI2_MODELS_DIR:-$ROOT/models/magi2-w4a8}"
+export MAGI2_SERVE_QUEUE="${MAGI2_SERVE_QUEUE:-$ROOT/magi2_queue}"
+export MAGI2_PRESET="${MAGI2_PRESET:-balanced}"
+export MAGI2_IDLE_UNLOAD_SEC="${MAGI2_IDLE_UNLOAD_SEC:-0}"
+export MAGI2_HTTP_HOST="${MAGI2_HTTP_HOST:-127.0.0.1}"
+export MAGI2_HTTP_PORT="${MAGI2_HTTP_PORT:-8765}"
+export MAGI2_HTTP_API_KEY="${MAGI2_HTTP_API_KEY:-}"
+
+# Align CUDA device IDs with physical PCI bus order and keep allocator/NCCL stable.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
+export NCCL_ALGO="${NCCL_ALGO:-^NVLS}"
+export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
+export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
+export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+
+if [[ -f "$SCRIPT_DIR/.pe.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/.pe.env"
+  set +a
+fi
+
+QUEUE_DIR="$MAGI2_SERVE_QUEUE"
+OUT_DIR="${MAGI2_OUTPUT_DIR:-$QUEUE_DIR/out}"
+HOST="$MAGI2_HTTP_HOST"
+PORT="$MAGI2_HTTP_PORT"
+API_KEY="$MAGI2_HTTP_API_KEY"
+MAX_UPLOAD_MB="${MAGI2_MAX_UPLOAD_MB:-25}"
+NPROC="${MAGI2_NPROC:-4}"
+MODELS_DIR="$MAGI2_MODELS_DIR"
+
+PYTHON_BIN="${MAGI2_PYTHON:-$(command -v python3 || true)}"
+if [[ -z "$PYTHON_BIN" && -x "$VENV/bin/python3" ]]; then
+  PYTHON_BIN="$VENV/bin/python3"
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "[magi2-serve] python3 not found" >&2
+  exit 1
+fi
+
+TORCHRUN="${MAGI2_TORCHRUN:-$(command -v torchrun || true)}"
+if [[ -z "$TORCHRUN" && -x "$VENV/bin/torchrun" ]]; then
+  TORCHRUN="$VENV/bin/torchrun"
+fi
+if [[ -z "$TORCHRUN" ]]; then
+  echo "[magi2-serve] torchrun not found" >&2
+  exit 1
+fi
+
+mkdir -p "$QUEUE_DIR" "$OUT_DIR"
+rm -f "$QUEUE_DIR/STOP"
+
+HTTP_PID=""
+TORCH_PID=""
+CLEANED=0
+
+cleanup() {
+  local status="${1:-$?}"
+  if [[ "$CLEANED" == "1" ]]; then
+    return
+  fi
+  CLEANED=1
+  trap - EXIT INT TERM
+  if [[ -n "$TORCH_PID" ]] && kill -0 "$TORCH_PID" 2>/dev/null; then
+    printf 'STOP\n' > "$QUEUE_DIR/STOP" 2>/dev/null || true
+    local waited=0
+    local timeout="${MAGI2_SHUTDOWN_TIMEOUT:-180}"
+    while kill -0 "$TORCH_PID" 2>/dev/null && [[ "$waited" -lt "$timeout" ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$TORCH_PID" 2>/dev/null; then
+      kill -TERM "$TORCH_PID" 2>/dev/null || true
+    fi
+    wait "$TORCH_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$HTTP_PID" ]] && kill -0 "$HTTP_PID" 2>/dev/null; then
+    kill -TERM "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+  fi
+  rm -f "$QUEUE_DIR/STOP" 2>/dev/null || true
+  exit "$status"
+}
+
+trap 'cleanup $?' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+
+HTTP_ARGS=(
+  --queue-dir "$QUEUE_DIR"
+  --output-dir "$OUT_DIR"
+  --host "$HOST"
+  --port "$PORT"
+  --max-upload-mb "$MAX_UPLOAD_MB"
+)
+if [[ -n "$API_KEY" ]]; then
+  HTTP_ARGS+=(--api-key "$API_KEY")
+fi
+if [[ "${MAGI2_ALLOW_LOCAL_PATHS:-0}" == "1" ]]; then
+  HTTP_ARGS+=(--allow-local-paths)
+fi
+
+"$PYTHON_BIN" "$SCRIPT_DIR/serve_http.py" "${HTTP_ARGS[@]}" &
+HTTP_PID=$!
+
+"$TORCHRUN" --standalone --nproc_per_node="$NPROC" \
+  "$SCRIPT_DIR/run_4gpu.py" \
+  --serve-queue "$QUEUE_DIR" \
+  --output "$OUT_DIR" \
+  --models-root "$MODELS_DIR" \
+  "$@" &
+TORCH_PID=$!
+
+RC=0
+set +e
+wait "$TORCH_PID"
+RC=$?
+set -e
+TORCH_PID=""
+exit "$RC"

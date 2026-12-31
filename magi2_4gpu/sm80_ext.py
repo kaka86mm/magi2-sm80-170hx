@@ -273,6 +273,35 @@ def sm80_sage_mask_reuse_start() -> int:
     return max(0, val)
 
 
+# --- v0.7 runtime toggles ---
+
+def sm80_sage_layer_schedule_enabled() -> bool:
+    """v0.7 Track G2 layer-adaptive 2D block-sparse schedule toggle (default OFF)."""
+    return _env_flag("MAGI2_SAGE_LAYER_SCHEDULE", "0")
+
+
+def sm80_cache_consec_scale() -> float:
+    """v0.7 Track G1 env override for consecutive-skip drift threshold multiplier (default 0.0 = preset)."""
+    try:
+        val = float(os.environ.get("MAGI2_CACHE_CONSEC_SCALE", "0.0").strip())
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(val, 4.0)
+
+
+def sm80_cache_audio_ratio() -> float:
+    """v0.7 Track G1 env override for audio drift threshold as v_thr ratio (default 0.0 = preset)."""
+    try:
+        val = float(os.environ.get("MAGI2_CACHE_AUDIO_RATIO", "0.0").strip())
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(val, 3.0)
+
+
 def get_lib() -> Optional[ctypes.CDLL]:
     global _LIB
     if not sm80_cpp_enabled():

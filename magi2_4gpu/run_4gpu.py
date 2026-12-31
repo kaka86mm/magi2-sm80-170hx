@@ -21,8 +21,9 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 # Ensure CUDA device IDs match physical PCI bus order (aligns NV12 islands {0,1} on NUMA 0 & {2,3} on NUMA 1)
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -37,6 +38,7 @@ if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
 from magi2_4gpu import sm80_ext
+from magi2_4gpu.cond_cache import ConditionCache
 from magi2_4gpu.pe_client import (
     DEFAULT_TIMEOUT_S,
     ResilientPromptEnhancer,
@@ -51,6 +53,285 @@ PRESET_SIZES: dict[str, dict[str, tuple[int, int]]] = {
     "540p": {"16:9": (896, 512), "9:16": (512, 896), "4:3": (832, 624), "3:4": (624, 832), "1:1": (720, 720), "21:9": (1120, 480)},
     "720p": {"16:9": (1280, 720), "9:16": (720, 1280), "4:3": (1120, 832), "3:4": (832, 1120), "1:1": (960, 960), "21:9": (1472, 640)},
 }
+
+# v0.7 frozen cross-worker preset table (Worker 1 / Worker 3 contract).
+PRESETS: dict[str, dict[str, Any]] = {
+    "quality": {
+        "sage_sparse": False,
+        "a2a_fp8_mixed": "off",
+        "sage_mask_reuse": False,
+        "sage_layer_schedule": False,
+        "sage_dense_steps": 2,
+        "cache_mode": "Off",
+    },
+    "balanced": {
+        "sage_sparse": True,
+        "sage_top_p": 0.92,
+        "a2a_fp8_mixed": "h2s",
+        "sage_mask_reuse": True,
+        "sage_layer_schedule": False,
+        "sage_dense_steps": 2,
+        "cache_mode": "Taylor",
+    },
+    "fast": {
+        "sage_sparse": True,
+        "sage_top_p": 0.92,
+        "a2a_fp8_mixed": "h2s",
+        "sage_mask_reuse": True,
+        "sage_layer_schedule": True,
+        "sage_dense_steps": 1,
+        "cache_mode": "Taylor",
+    },
+    "turbo": {
+        "sage_sparse": True,
+        "sage_top_p": 0.92,
+        "a2a_fp8_mixed": "all",
+        "sage_mask_reuse": True,
+        "sage_layer_schedule": True,
+        "sage_dense_steps": 1,
+        "cache_mode": "TaylorTurbo",
+    },
+    "draft": {
+        "resolution": "540p",
+        "steps": 12,
+        "sage_sparse": True,
+        "sage_top_p": 0.92,
+        "a2a_fp8_mixed": "all",
+        "sage_mask_reuse": True,
+        "sage_layer_schedule": True,
+        "sage_dense_steps": 1,
+        "cache_mode": "TaylorTurbo",
+    },
+}
+
+_PRESET_CLI_DESTS: dict[str, str] = {
+    "--preset": "preset",
+    "--cache-mode": "cache_mode",
+    "--sage-sparse": "sage_sparse",
+    "--sage-top-p": "sage_top_p",
+    "--sage-dense-steps": "sage_dense_steps",
+    "--a2a-fp8-mixed": "a2a_fp8_mixed",
+    "--no-a2a-fp8-mixed": "a2a_fp8_mixed",
+    "--sage-mask-reuse": "sage_mask_reuse",
+    "--sage-layer-schedule": "sage_layer_schedule",
+    "--no-sage-layer-schedule": "sage_layer_schedule",
+    "--resolution": "resolution",
+    "--steps": "steps",
+}
+
+
+def _explicit_cli_dests(argv: Optional[list[str]] = None) -> set[str]:
+    """Return argparse dests explicitly present on the command line (supports abbreviations)."""
+    if argv is None:
+        argv = sys.argv[1:]
+    explicit: set[str] = set()
+    for tok in argv:
+        if not tok.startswith("--"):
+            continue
+        opt = tok.split("=", 1)[0]
+        if opt in _PRESET_CLI_DESTS:
+            explicit.add(_PRESET_CLI_DESTS[opt])
+            continue
+        matches = {dest for o, dest in _PRESET_CLI_DESTS.items() if o.startswith(opt)}
+        if len(matches) == 1:
+            explicit.add(next(iter(matches)))
+    return explicit
+
+
+def apply_preset_to_args(args, argv: Optional[list[str]] = None):
+    """Apply a named preset to args; explicit CLI flags always take precedence."""
+    preset = getattr(args, "preset", None)
+    if preset not in PRESETS:
+        return args
+    explicit = _explicit_cli_dests(argv)
+    cfg = dict(PRESETS[preset])
+    if preset == "quality" and "cache_mode" not in explicit:
+        cfg["cache_mode"] = "Fast" if getattr(args, "resolution", "540p") == "720p" else "Off"
+    for key, value in cfg.items():
+        if key in explicit:
+            continue
+        setattr(args, key, value)
+        if key == "sage_layer_schedule":
+            args.no_sage_layer_schedule = not bool(value)
+    if "sage_layer_schedule" in explicit:
+        args.no_sage_layer_schedule = not bool(getattr(args, "sage_layer_schedule", False))
+    return args
+
+
+class JobCancelledError(Exception):
+    """Raised cleanly on all ranks when a serve-queue cancel sentinel is seen."""
+
+
+def _atomic_write_json(path: Path, obj: dict) -> Path:
+    """Atomically write JSON via <path>.tmp -> os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def _new_job_status(
+    job_id: str,
+    item: dict,
+    job: dict,
+    args,
+    preset: str,
+    cache_mode: str,
+    created_at: float,
+) -> dict:
+    return {
+        "job_id": job_id,
+        "name": str(job.get("name") or item.get("name") or job_id),
+        "state": "queued",
+        "preset": preset,
+        "cache_mode": cache_mode,
+        "resolution": str(item.get("resolution") or getattr(args, "resolution", "540p")),
+        "width": int(job["width"]),
+        "height": int(job["height"]),
+        "steps": int(job["steps"]),
+        "step": 0,
+        "step_s": 0.0,
+        "eta_s": 0.0,
+        "is_hit": False,
+        "hit_count": 0,
+        "hit_steps": [],
+        "peak_vram_gib": 0.0,
+        "cond_cache_hit": False,
+        "denoise_s": 0.0,
+        "decode_s": 0.0,
+        "wall_s": 0.0,
+        "output_file": "",
+        "meta_file": "",
+        "error": "",
+        "created_at": float(created_at),
+        "updated_at": float(created_at),
+    }
+
+
+def _write_job_meta(
+    out_p: Path,
+    *,
+    job: dict,
+    args,
+    preset: str = "",
+    cache_mode: str = "",
+    denoise_s: float = 0.0,
+    decode_s: float = 0.0,
+    wall_s: float = 0.0,
+    peak_vram_gib: float = 0.0,
+    cache_hits: int = 0,
+    hit_steps: Optional[list[int]] = None,
+    cond_cache_hit: bool = False,
+    job_id: str = "",
+    created_at: float = 0.0,
+) -> Path:
+    """Atomically write <output>.meta.json sidecar (v0.7 Track G4)."""
+    out_p = Path(out_p)
+    meta_p = Path(f"{out_p}.meta.json")
+    meta = {
+        "version": "v0.7.0",
+        "job_id": job_id or str(job.get("job_id") or out_p.stem),
+        "name": str(job.get("name") or out_p.stem),
+        "preset": preset or str(getattr(args, "preset", None) or "custom"),
+        "cache_mode": cache_mode or str(getattr(args, "cache_mode", "Off")),
+        "resolution": str(job.get("resolution") or getattr(args, "resolution", "540p")),
+        "width": int(job["width"]),
+        "height": int(job["height"]),
+        "fps": float(job["fps"]),
+        "seconds": float(job["seconds"]),
+        "steps": int(job["steps"]),
+        "seed": int(job["seed"]),
+        "denoise_s": round(float(denoise_s), 3),
+        "decode_s": round(float(decode_s), 3),
+        "wall_s": round(float(wall_s), 3),
+        "peak_vram_gib": round(float(peak_vram_gib), 3),
+        "cache_hits": int(cache_hits),
+        "hit_steps": list(hit_steps or []),
+        "cond_cache_hit": bool(cond_cache_hit),
+        "output": str(out_p),
+        "created_at": float(created_at),
+    }
+    return _atomic_write_json(meta_p, meta)
+
+
+_JOB_OVERRIDE_ENV_KEYS = (
+    "MAGI2_SAGE_SPARSE",
+    "MAGI2_SAGE_TOP_P",
+    "MAGI2_A2A_FP8_MIXED",
+    "MAGI2_SAGE_MASK_REUSE",
+    "MAGI2_SAGE_LAYER_SCHEDULE",
+)
+
+
+def _set_holder_cache_mode(holder, mode: str) -> None:
+    if holder is None:
+        return
+    setter = getattr(holder, "set_cache_mode", None)
+    if callable(setter):
+        try:
+            setter(mode)
+        except Exception:
+            pass
+    setattr(holder, "cache_mode", mode)
+
+
+@contextmanager
+def _apply_job_runtime_overrides(holder, item: dict, base_args):
+    """Apply per-job preset/flag overrides and restore env + holder.cache_mode in finally."""
+    saved_env = {k: os.environ.get(k) for k in _JOB_OVERRIDE_ENV_KEYS}
+    saved_cache_mode = getattr(holder, "cache_mode", None) if holder is not None else None
+    eff: dict[str, Any] = {
+        "preset": str(getattr(base_args, "preset", None) or "custom"),
+        "cache_mode": str(getattr(base_args, "cache_mode", "Off")),
+        "sage_dense_steps": int(getattr(base_args, "sage_dense_steps", 2)),
+        "resolution": str(item.get("resolution") or getattr(base_args, "resolution", "540p")),
+    }
+    try:
+        merged: dict[str, Any] = {}
+        preset = item.get("preset")
+        if preset in PRESETS:
+            merged.update(PRESETS[preset])
+            eff["preset"] = str(preset)
+        for k in (
+            "cache_mode", "sage_sparse", "sage_top_p", "sage_dense_steps",
+            "a2a_fp8_mixed", "sage_mask_reuse", "sage_layer_schedule",
+        ):
+            if k in item and item[k] is not None:
+                merged[k] = item[k]
+        if "sage_sparse" in merged:
+            os.environ["MAGI2_SAGE_SPARSE"] = "1" if _env_bool(merged["sage_sparse"]) else "0"
+        if "sage_top_p" in merged:
+            os.environ["MAGI2_SAGE_TOP_P"] = str(merged["sage_top_p"])
+        if "a2a_fp8_mixed" in merged:
+            os.environ["MAGI2_A2A_FP8_MIXED"] = str(merged["a2a_fp8_mixed"])
+        if "sage_mask_reuse" in merged:
+            os.environ["MAGI2_SAGE_MASK_REUSE"] = "1" if _env_bool(merged["sage_mask_reuse"]) else "0"
+        if "sage_layer_schedule" in merged:
+            os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "1" if _env_bool(merged["sage_layer_schedule"]) else "0"
+        if "sage_dense_steps" in merged:
+            eff["sage_dense_steps"] = int(merged["sage_dense_steps"])
+        if "cache_mode" in merged:
+            eff["cache_mode"] = str(merged["cache_mode"])
+            _set_holder_cache_mode(holder, eff["cache_mode"])
+        yield eff
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if saved_cache_mode is not None:
+            _set_holder_cache_mode(holder, saved_cache_mode)
+
+
+def _env_bool(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
 
 
 def _pin_rank_to_local_numa(local_rank: int) -> None:
@@ -583,8 +864,14 @@ def _encode_all_conditions_rank0(
     pe_reasoning_effort: str = "",
     pe_timeout: float = DEFAULT_TIMEOUT_S,
     save_enhanced_prompt: bool = False,
+    cond_cache: Optional[ConditionCache] = None,
 ) -> list[dict]:
-    """Encode all jobs' text/image/ref conditions on Rank 0 BEFORE loading DiT (loads Qwen & VAEs once)."""
+    """Encode all jobs' text/image/ref conditions on Rank 0 BEFORE loading DiT (loads Qwen & VAEs once).
+
+    With ``cond_cache``, each encoder is loaded ONLY when at least one job misses its
+    content-addressed cache entry, and every returned cond carries ``_cond_cache_hit``.
+    """
+    t_cc = time.time()
     from PIL import Image
     from inference.model.ear_vae import AudioVAE
     from inference.model.vae2_2 import get_vae2_2
@@ -610,9 +897,19 @@ def _encode_all_conditions_rank0(
     warned_no_pe_key = False
 
     parsed_jobs = []
-    need_vae = False
-    need_audio_vae = False
-    for job in jobs:
+    text_keys: list[Optional[str]] = [None] * len(jobs)
+    image_keys: list[Optional[str]] = [None] * len(jobs)
+    ref_image_keys: list[list[Optional[str]]] = [[] for _ in jobs]
+    ref_video_keys: list[list[Optional[str]]] = [[] for _ in jobs]
+    ref_audio_keys: list[list[Optional[str]]] = [[] for _ in jobs]
+    text_feats: list[Optional[torch.Tensor]] = [None] * len(jobs)
+    first_frames: list[Optional[torch.Tensor]] = [None] * len(jobs)
+    ref_images_all: list[list[Optional[torch.Tensor]]] = [[] for _ in jobs]
+    ref_videos_all: list[list[Optional[torch.Tensor]]] = [[] for _ in jobs]
+    ref_audios_all: list[list[Optional[torch.Tensor]]] = [[] for _ in jobs]
+    all_cached: list[bool] = [False] * len(jobs)
+    cc = cond_cache
+    for idx, job in enumerate(jobs):
         groups = parse_groups(job["reference_groups"])
         images, videos, audios, parents = split_groups(groups)
         prompt_norm, was_json = pfmt_mod.maybe_render_enhancer_json(job["prompt"])
@@ -654,77 +951,127 @@ def _encode_all_conditions_rank0(
                     md_path = out_p.with_suffix(".enhanced.md")
                     md_path.write_text(prompt_norm, encoding="utf-8")
                     print(f"[magi2-4gpu]   [{job['name']}] Saved enhanced prompt -> {md_path}", flush=True)
-        if job["image"] or images or videos:
-            need_vae = True
-        if audios:
-            need_audio_vae = True
-        parsed_jobs.append((job, prompt_norm, groups, images, videos, audios, parents))
+        own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
+        if cc is not None:
+            text_keys[idx] = cc.text_key(qwen_w4a8_path, prompt_norm, groups)
+            text_feats[idx] = cc.get("text", text_keys[idx])
+            if job["image"]:
+                image_keys[idx] = cc.image_key(vae_path, job["image"], job["height"], job["width"])
+                first_frames[idx] = cc.get("image", image_keys[idx])
+            ref_image_keys[idx] = [cc.ref_media_key(vae_path, p, "ref_image") for p in images]
+            ref_video_keys[idx] = [cc.ref_media_key(vae_path, p, "ref_video") for p in videos]
+            ref_audio_keys[idx] = [
+                cc.ref_media_key(ear_vae_dir, path, "ref_audio", extra=f"own={int(own)}")
+                for path, own in zip(audios, own_track)
+            ]
+            ref_images_all[idx] = [cc.get("ref_image", k) for k in ref_image_keys[idx]]
+            ref_videos_all[idx] = [cc.get("ref_video", k) for k in ref_video_keys[idx]]
+            ref_audios_all[idx] = [cc.get("ref_audio", k) for k in ref_audio_keys[idx]]
+            all_cached[idx] = (
+                text_feats[idx] is not None
+                and (not job["image"] or first_frames[idx] is not None)
+                and all(x is not None for x in ref_images_all[idx] + ref_videos_all[idx] + ref_audios_all[idx])
+            )
+        else:
+            ref_images_all[idx] = [None] * len(images)
+            ref_videos_all[idx] = [None] * len(videos)
+            ref_audios_all[idx] = [None] * len(audios)
+        parsed_jobs.append((job, prompt_norm, groups, images, videos, audios, parents, own_track))
 
-    # 1. Text encode all jobs in ONE Qwen3.5-27B W4A8 load
-    # Keep resident (~16.6 GiB on 79.3 GiB GPU0) for multi-clip batches to avoid re-reading 16 GiB/prompt
-    t0 = time.time()
-    print(f"[magi2-4gpu] Rank 0 encoding {len(jobs)} prompt(s) with W4A8 Qwen3.5-27B...", flush=True)
-    te = qwen_mod.W4A8JointTextEncoder(
-        qwen_w4a8_path=qwen_w4a8_path,
-        tokenizer_dir=tokenizer_dir,
-        device=device,
-        stream_layers=(len(jobs) == 1),
+    need_text = any(t is None for t in text_feats)
+    need_vae = any(
+        (pj[0]["image"] and first_frames[idx] is None)
+        or any(x is None for x in ref_images_all[idx] + ref_videos_all[idx])
+        for idx, pj in enumerate(parsed_jobs)
     )
-    text_feats: list[torch.Tensor] = []
-    try:
-        for job, prompt_norm, groups, *_ in parsed_jobs:
-            tf = te.encode(prompt_norm, groups).detach().cpu()
-            text_feats.append(tf)
-            print(f"[magi2-4gpu]   [{job['name']}] text {tuple(tf.shape)}", flush=True)
-    finally:
-        te.close()
-        del te
-        gc.collect()
-        torch.cuda.empty_cache()
-    print(f"[magi2-4gpu] Text encoding finished in {time.time() - t0:.1f}s", flush=True)
+    need_audio_vae = any(any(x is None for x in ref_audios_all[idx]) for idx in range(len(jobs)))
 
-    # 2. Visual encode (first frames + reference images/videos) if any job needs it
-    first_frames: list[Optional[torch.Tensor]] = [None] * len(jobs)
-    ref_images_all: list[list[torch.Tensor]] = [[] for _ in jobs]
-    ref_videos_all: list[list[torch.Tensor]] = [[] for _ in jobs]
+    # 1. Text encode missing jobs in ONE Qwen3.5-27B W4A8 load (skipped entirely on full cache hit)
+    if need_text:
+        t0 = time.time()
+        print(f"[magi2-4gpu] Rank 0 encoding {len(jobs)} prompt(s) with W4A8 Qwen3.5-27B...", flush=True)
+        te = qwen_mod.W4A8JointTextEncoder(
+            qwen_w4a8_path=qwen_w4a8_path,
+            tokenizer_dir=tokenizer_dir,
+            device=device,
+            stream_layers=(len(jobs) == 1),
+        )
+        try:
+            for idx, (job, prompt_norm, groups, *_rest) in enumerate(parsed_jobs):
+                if text_feats[idx] is not None:
+                    continue
+                tf = te.encode(prompt_norm, groups).detach().cpu()
+                text_feats[idx] = tf
+                if cc is not None:
+                    cc.put("text", text_keys[idx], tf)
+                print(f"[magi2-4gpu]   [{job['name']}] text {tuple(tf.shape)}", flush=True)
+        finally:
+            te.close()
+            del te
+            gc.collect()
+            torch.cuda.empty_cache()
+        print(f"[magi2-4gpu] Text encoding finished in {time.time() - t0:.1f}s", flush=True)
+
+    # 2. Visual encode (first frames + reference images/videos) only if any job misses
     if need_vae:
         vae = get_vae2_2(str(vae_path), device, weight_dtype=torch.float32)
         try:
-            for idx, (job, _, _, images, videos, _, _) in enumerate(parsed_jobs):
-                if job["image"]:
+            for idx, (job, _, _, images, videos, _, _, _) in enumerate(parsed_jobs):
+                if job["image"] and first_frames[idx] is None:
                     im = resizecrop(load_image(job["image"]), job["height"], job["width"]).resize(
                         (job["width"], job["height"]), Image.Resampling.LANCZOS
                     )
                     pix = torch.from_numpy(np.asarray(im).astype(np.float32) / 255.0).permute(2, 0, 1)
                     pix = (2.0 * pix - 1.0).to(device, torch.bfloat16)
-                    first_frames[idx] = vae.encode(pix[None, :, None].float())[0].cpu()
-                for p in images:
-                    ref_images_all[idx].append(vae.encode(_vae_input(prepare_reference_image(p), device))[0].cpu())
-                for p in videos:
-                    ref_videos_all[idx].append(vae.encode(_vae_input(prepare_reference_video(p), device))[0].cpu())
+                    ff = vae.encode(pix[None, :, None].float())[0].cpu()
+                    first_frames[idx] = ff
+                    if cc is not None:
+                        cc.put("image", image_keys[idx], ff)
+                for j, p in enumerate(images):
+                    if ref_images_all[idx][j] is not None:
+                        continue
+                    t = vae.encode(_vae_input(prepare_reference_image(p), device))[0].cpu()
+                    ref_images_all[idx][j] = t
+                    if cc is not None:
+                        cc.put("ref_image", ref_image_keys[idx][j], t)
+                for j, p in enumerate(videos):
+                    if ref_videos_all[idx][j] is not None:
+                        continue
+                    t = vae.encode(_vae_input(prepare_reference_video(p), device))[0].cpu()
+                    ref_videos_all[idx][j] = t
+                    if cc is not None:
+                        cc.put("ref_video", ref_video_keys[idx][j], t)
         finally:
             del vae
             gc.collect()
             torch.cuda.empty_cache()
 
-    # 3. Audio reference encode if any job needs it
-    ref_audios_all: list[list[torch.Tensor]] = [[] for _ in jobs]
+    # 3. Audio reference encode only if any job misses
     if need_audio_vae:
         audio_vae = AudioVAE(str(ear_vae_dir), str(audio_stats_path), device)
         try:
-            for idx, (_, _, _, _, videos, audios, parents) in enumerate(parsed_jobs):
-                own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
-                for path, own in zip(audios, own_track):
-                    ref_audios_all[idx].append(
-                        audio_vae.encode(torch.from_numpy(load_reference_audio(path, own_track=own))).cpu()
-                    )
+            for idx, (_, _, _, _, videos, audios, parents, own_track) in enumerate(parsed_jobs):
+                for j, (path, own) in enumerate(zip(audios, own_track)):
+                    if ref_audios_all[idx][j] is not None:
+                        continue
+                    t = audio_vae.encode(torch.from_numpy(load_reference_audio(path, own_track=own))).cpu()
+                    ref_audios_all[idx][j] = t
+                    if cc is not None:
+                        cc.put("ref_audio", ref_audio_keys[idx][j], t)
         finally:
             del audio_vae
             gc.collect()
             torch.cuda.empty_cache()
 
     conds = []
-    for idx, (_, _, _, _, _, _, parents) in enumerate(parsed_jobs):
+    for idx, (_, _, _, _, _, _, parents, _) in enumerate(parsed_jobs):
+        hit = bool(all_cached[idx]) if cc is not None else False
+        if hit:
+            print(
+                f"[magi2-4gpu] Condition cache HIT ({time.time() - t_cc:.2f}s, skipped Qwen3.5-27B load) "
+                f"[{parsed_jobs[idx][0]['name']}]",
+                flush=True,
+            )
         conds.append(
             {
                 "text": text_feats[idx],
@@ -733,7 +1080,14 @@ def _encode_all_conditions_rank0(
                 "ref_audios": ref_audios_all[idx],
                 "ref_images": ref_images_all[idx],
                 "ref_videos": ref_videos_all[idx],
+                "_cond_cache_hit": hit,
             }
+        )
+    if cc is not None and all(c["_cond_cache_hit"] for c in conds):
+        print(
+            f"[magi2-4gpu] Condition cache HIT ({time.time() - t_cc:.2f}s, skipped Qwen3.5-27B load) | "
+            f"{cc.stats()}",
+            flush=True,
         )
     return conds
 
@@ -804,7 +1158,7 @@ def _resolve_sample_items(items: list[dict], args, out_dir: Path, skip_existing:
     jobs = []
     for idx, it in enumerate(items):
         name = it.get("name") or f"sample_{idx:03d}"
-        out_path = out_dir / f"{name}.mp4"
+        out_path = Path(it["output"]).expanduser().resolve() if it.get("output") else out_dir / f"{name}.mp4"
         if skip_existing and out_path.is_file():
             continue
         prompt = Path(it["prompt_file"]).read_text(encoding="utf-8").strip() if it.get("prompt_file") else it.get("prompt", "")
@@ -824,6 +1178,7 @@ def _resolve_sample_items(items: list[dict], args, out_dir: Path, skip_existing:
                 "steps": int(it.get("steps", args.steps)),
                 "seed": int(it.get("seed", args.seed)),
                 "enhance": bool(it.get("enhance", not args.no_enhance)),
+                "resolution": str(it.get("resolution") or getattr(args, "resolution", "540p")),
                 "output": str(out_path),
             }
         )
@@ -888,8 +1243,19 @@ def _denoise_one_job(
     sample_noise,
     _shift,
     verbose: bool = True,
+    progress_cb: Optional[Callable[[dict], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    sage_dense_steps_override: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
     holder.reset_cache(total_steps=job["steps"])
+    sage_dense_steps = (
+        int(sage_dense_steps_override)
+        if sage_dense_steps_override is not None
+        else int(getattr(args, "sage_dense_steps", 2))
+    )
+    step_times: list[float] = []
+    hit_steps: list[int] = []
+    total_skips = 0
 
     def _to_dev(ts: list[torch.Tensor]) -> list[torch.Tensor]:
         return [t.to(device) for t in ts]
@@ -951,7 +1317,7 @@ def _denoise_one_job(
                 # Hybrid Sol Sparse / Sage H8: keep leading dense_steps in exact Flash H8 to protect speech & layout
                 if args.attention_backend == "Sol Sparse" and i < args.sol_dense_steps:
                     step_attn = "Flash H8"
-                elif args.attention_backend == "Sage H8" and i < args.sage_dense_steps:
+                elif args.attention_backend == "Sage H8" and i < sage_dense_steps:
                     step_attn = "Flash H8"
                 else:
                     step_attn = args.attention_backend
@@ -967,14 +1333,68 @@ def _denoise_one_job(
                 finally:
                     attn_mod.backend.reset(tok)
                 torch.cuda.synchronize(device)
+                step_s = time.time() - ts0
+                pk = torch.cuda.max_memory_allocated(device) / (1024**3)
+                is_hit = bool(getattr(holder, "_last_step_was_hit", False))
+                if is_hit:
+                    hit_steps.append(i + 1)
+                    total_skips += 1
+                step_times.append(step_s)
+                if len(step_times) > 8:
+                    step_times.pop(0)
+                avg_step = sum(step_times) / len(step_times)
+                eta_s = avg_step * (job["steps"] - (i + 1))
                 if parallel.is_main() and verbose:
-                    pk = torch.cuda.max_memory_allocated(device) / (1024**3)
                     print(
-                        f"[magi2-4gpu]   Step {i + 1:02d}/{job['steps']:02d} [{step_attn}] {time.time() - ts0:.2f}s | peak_vram={pk:.2f} GiB",
+                        f"[magi2-4gpu]   Step {i + 1:02d}/{job['steps']:02d} [{step_attn}] {step_s:.2f}s | "
+                        f"peak_vram={pk:.2f} GiB | hit={is_hit} | eta={eta_s:.1f}s",
                         flush=True,
                     )
+                if parallel.is_main() and progress_cb is not None:
+                    stats_fn = getattr(holder, "get_cache_stats", None)
+                    cache_stats = None
+                    if callable(stats_fn):
+                        try:
+                            cache_stats = stats_fn()
+                        except Exception:
+                            cache_stats = None
+                    progress_cb(
+                        {
+                            "state": "denoising",
+                            "step": i + 1,
+                            "step_s": round(step_s, 3),
+                            "eta_s": round(eta_s, 3),
+                            "is_hit": is_hit,
+                            "hit_count": total_skips,
+                            "hit_steps": list(hit_steps),
+                            "peak_vram_gib": round(pk, 3),
+                            "denoise_s": round(time.time() - t_denoise, 3),
+                            "cache_stats": cache_stats,
+                        }
+                    )
+                cancel_now = (
+                    bool(cancel_check())
+                    if (parallel.is_main() and cancel_check is not None)
+                    else False
+                )
+                cancel_now = bool(parallel.broadcast_object(cancel_now))
+                if cancel_now:
+                    raise JobCancelledError("Cancelled by user")
 
         denoise_s = time.time() - t_denoise
+        if parallel.is_main() and total_skips > 0:
+            stats_fn = getattr(holder, "get_cache_stats", None)
+            extra = ""
+            if callable(stats_fn):
+                try:
+                    extra = f" | stats={stats_fn()}"
+                except Exception:
+                    extra = ""
+            print(
+                f"[magi2-4gpu] [{job['name']}] Cache hit summary: {total_skips}/{job['steps']} steps skipped "
+                f"(steps={hit_steps}){extra}",
+                flush=True,
+            )
         video_cpu = video.detach().cpu()
         audio_cpu = audio.detach().cpu()
         del seq, video, audio, refs, first_frame
@@ -1103,9 +1523,19 @@ def main() -> int:
     ap.add_argument("--sage-mask-reuse-start", type=int, default=None, help="First step index allowed to reuse masks (sets MAGI2_SAGE_MASK_REUSE_START)")
     ap.add_argument("--parallel-single-decode", action="store_true", help="Force 4-GPU spatial-strip Stage 4 video decode for single clip")
     ap.add_argument("--no-parallel-single-decode", action="store_true", help="Disable auto 4-GPU spatial-strip single-clip decode")
-    ap.add_argument("--serve-queue", default="", help="Persistent daemon queue directory (pending/*.json, done/, failed/, STOP sentinel)")
+    ap.add_argument("--serve-queue", default="", help="Persistent daemon queue directory (pending/*.json, done/, failed/, status/, cancel/, STOP sentinel)")
     ap.add_argument("--output", default="")
+    # v0.7 Track G3/G4/G5 flags
+    ap.add_argument("--preset", default=None, choices=list(PRESETS), help="Named quality/speed preset (explicit CLI flags always win)")
+    ap.add_argument("--sage-layer-schedule", action="store_true", help="Enable layer-adaptive Sage sparsity (sets MAGI2_SAGE_LAYER_SCHEDULE=1)")
+    ap.add_argument("--no-sage-layer-schedule", action="store_true", help="Disable layer-adaptive Sage sparsity (sets MAGI2_SAGE_LAYER_SCHEDULE=0)")
+    ap.add_argument("--cond-cache-dir", default=os.environ.get("MAGI2_COND_CACHE_DIR", ""), help="Condition cache directory (default: env MAGI2_COND_CACHE_DIR or auto)")
+    ap.add_argument("--no-cond-cache", action="store_true", help="Disable CPU/disk condition tensor cache")
+    ap.add_argument("--save-meta", action="store_true", help="Write <output>.meta.json sidecar (auto-enabled in --serve-queue)")
+    ap.add_argument("--idle-unload-sec", type=int, default=0, help="In --serve-queue, release DiT VRAM after N idle seconds")
+    ap.add_argument("--idle-exit-sec", type=int, default=0, help="In --serve-queue, exit cleanly to 0 MiB after N idle seconds")
     args = ap.parse_args()
+    apply_preset_to_args(args)
     try:
         _resolve_ffmpeg_preset()
     except ValueError as exc:
@@ -1121,6 +1551,8 @@ def main() -> int:
     # v0.3 env synchronization BEFORE DiT load
     if args.sage_sparse:
         os.environ["MAGI2_SAGE_SPARSE"] = "1"
+    elif args.preset in PRESETS:
+        os.environ["MAGI2_SAGE_SPARSE"] = "0"
     if args.sage_top_p is not None:
         os.environ["MAGI2_SAGE_TOP_P"] = str(args.sage_top_p)
     if args.sage_local_radius is not None:
@@ -1184,6 +1616,13 @@ def main() -> int:
         os.environ["MAGI2_W4A8_CPP"] = "1"
     if args.sage_mask_reuse:
         os.environ["MAGI2_SAGE_MASK_REUSE"] = "1"
+    elif args.preset in PRESETS:
+        os.environ["MAGI2_SAGE_MASK_REUSE"] = "0"
+    # v0.7 layer-adaptive Sage schedule (synchronized to env BEFORE DiT load)
+    if args.sage_layer_schedule and not args.no_sage_layer_schedule:
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "1"
+    elif args.no_sage_layer_schedule or args.preset in PRESETS:
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "0"
     if args.sage_mask_reuse_interval is not None:
         os.environ["MAGI2_SAGE_MASK_REUSE_INTERVAL"] = str(args.sage_mask_reuse_interval)
     if args.sage_mask_reuse_start is not None:
@@ -1346,6 +1785,9 @@ def main() -> int:
             f"sim64={moe_gu_sim64_eff} async_unpack={moe_async_unpack_eff} step_sched={sage_step_sched_eff} | "
             f"v0.6: a2a_fp8_mixed={a2a_fp8_mixed_eff} single_slot={single_slot_offload_eff} "
             f"moe_w4={moe_w4_fused_eff} w4a8_cpp={w4a8_cpp_eff} mask_reuse={sage_mask_reuse_eff} | "
+            f"v0.7: preset={args.preset or 'custom'} "
+            f"layer_sched={_on(os.environ.get('MAGI2_SAGE_LAYER_SCHEDULE', '0'))} "
+            f"cond_cache={'off' if args.no_cond_cache else (args.cond_cache_dir or 'auto')} | "
             f"serve_queue={args.serve_queue or 'off'} | pe={pe_desc}",
             flush=True,
         )
@@ -1356,6 +1798,14 @@ def main() -> int:
     ec = cfg.evaluation_config
 
     t_total = time.time()
+    if args.no_cond_cache:
+        cond_cache = None
+    else:
+        cc_dir = Path(args.cond_cache_dir).expanduser().resolve() if args.cond_cache_dir else (
+            Path(args.serve_queue).expanduser().resolve() / ".cond_cache" if serve_mode else None
+        )
+        cond_cache = ConditionCache(cc_dir)
+
     # Stage 1: Rank 0 encodes ALL jobs before DiT load (serve mode encodes per request)
     conds = None
     if not serve_mode:
@@ -1375,6 +1825,7 @@ def main() -> int:
                 pe_reasoning_effort=args.pe_reasoning_effort,
                 pe_timeout=args.pe_timeout,
                 save_enhanced_prompt=args.save_enhanced_prompt,
+                cond_cache=cond_cache,
             )
         conds = parallel.broadcast_object(conds)
 
@@ -1444,10 +1895,11 @@ def main() -> int:
         serve_pending = serve_root / "pending"
         serve_done = serve_root / "done"
         serve_failed = serve_root / "failed"
+        serve_status = serve_root / "status"
+        serve_cancel = serve_root / "cancel"
         if parallel.is_main():
-            serve_pending.mkdir(parents=True, exist_ok=True)
-            serve_done.mkdir(parents=True, exist_ok=True)
-            serve_failed.mkdir(parents=True, exist_ok=True)
+            for d in (serve_pending, serve_done, serve_failed, serve_status, serve_cancel):
+                d.mkdir(parents=True, exist_ok=True)
         parallel.barrier()
         out_dir = Path(args.output).expanduser().resolve()
         if parallel.is_main():
@@ -1463,9 +1915,36 @@ def main() -> int:
             except (ValueError, OSError):
                 pass
 
+        def _write_worker_status(state: str, active_job: Optional[str], cur_holder) -> None:
+            if not parallel.is_main():
+                return
+            try:
+                vram_mib = int(torch.cuda.memory_allocated(device) / (1024 ** 2)) if cur_holder is not None else 0
+            except Exception:
+                vram_mib = 0
+            resident_layers = int(getattr(cur_holder, "resident_moe_layers", 0)) if cur_holder is not None else 0
+            _atomic_write_json(
+                serve_status / "_worker.json",
+                {
+                    "state": state,
+                    "active_job": active_job,
+                    "updated_at": time.time(),
+                    "vram_mib": vram_mib,
+                    "resident_layers": resident_layers,
+                    "cond_cache": cond_cache.stats() if cond_cache is not None else {},
+                    "pid": int(os.getpid()),
+                },
+            )
+
+        _write_worker_status("loading", None, holder)
+        _write_worker_status("ready", None, holder)
+        idle_since = time.time()
+        last_hb = time.time()
         if parallel.is_main():
             print(
-                f"[magi2-serve] DiT resident; watching {serve_pending} (STOP sentinel or SIGTERM/SIGINT to exit)",
+                f"[magi2-serve] DiT resident; watching {serve_pending} "
+                f"(STOP sentinel or SIGTERM/SIGINT to exit; idle_unload={args.idle_unload_sec}s, "
+                f"idle_exit={args.idle_exit_sec}s)",
                 flush=True,
             )
         while True:
@@ -1494,11 +1973,33 @@ def main() -> int:
                                 pass
                             payload = {"kind": "error", "msg": f"bad json {p.name}: {exc}"}
                     else:
-                        payload = "WAIT"
+                        idle_elapsed = time.time() - idle_since
+                        if args.idle_exit_sec > 0 and idle_elapsed >= args.idle_exit_sec:
+                            payload = "STOP"
+                        elif args.idle_unload_sec > 0 and holder is not None and idle_elapsed >= args.idle_unload_sec:
+                            payload = "IDLE_UNLOAD"
+                        else:
+                            payload = "WAIT"
             payload = parallel.broadcast_object(payload)
             if payload == "STOP":
                 break
+            if payload == "IDLE_UNLOAD":
+                if holder is not None:
+                    holder.release()
+                    del holder
+                holder = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                _write_worker_status("sleeping", None, None)
+                if parallel.is_main():
+                    print("[magi2-serve] Idle unload: DiT released, VRAM freed", flush=True)
+                idle_since = time.time()
+                last_hb = time.time()
+                continue
             if payload == "WAIT":
+                if parallel.is_main() and time.time() - last_hb >= 2.0:
+                    _write_worker_status("sleeping" if holder is None else "ready", None, holder)
+                    last_hb = time.time()
                 time.sleep(0.25)
                 continue
             if isinstance(payload, dict) and payload.get("kind") == "error":
@@ -1508,16 +2009,49 @@ def main() -> int:
 
             p = Path(payload["path"])
             item = payload["item"]
+            job_id = str(item.get("job_id") or p.stem)
             job_ok = False
             err_msg = ""
             conds_one = cond = video_cpu = audio_cpu = None
+            status: dict = {}
+            progress: dict = {"hit_steps": [], "peak_vram_gib": 0.0, "denoise_s": 0.0}
+            t_job = time.time()
+            eff: dict[str, Any] = {}
             try:
-                job = _resolve_sample_items([item], args, out_dir)[0]
-                enc_err = None
-                conds_one = None
-                if parallel.is_main():
-                    try:
-                        conds_one = _encode_all_conditions_rank0(
+                if holder is None:
+                    if parallel.is_main():
+                        print("[magi2-serve] Reloading DiT after idle unload...", flush=True)
+                    holder = DistributedW4A8Magi2.load(
+                        cfg.arch_config,
+                        sharded_dir=args.sharded_dir,
+                        comfy_dir=args.comfy_dir,
+                        device=device,
+                        resident_moe_layers=res_layers,
+                        experts_per_batch=epb,
+                        token_chunk=args.token_chunk,
+                        linear_mode=args.linear_mode,
+                        cache_mode=args.cache_mode,
+                        total_steps=args.steps,
+                        moe_int8=moe_int8_arg,
+                    )
+                with _apply_job_runtime_overrides(holder, item, args) as eff:
+                    job = _resolve_sample_items([item], args, out_dir)[0]
+                    job["job_id"] = job_id
+                    job["resolution"] = eff["resolution"]
+                    if parallel.is_main():
+                        status = _new_job_status(
+                            job_id, item, job, args, eff["preset"], eff["cache_mode"], t_job
+                        )
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
+                        status["state"] = "encoding"
+                        status["updated_at"] = time.time()
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
+                        _write_worker_status("busy", job_id, holder)
+                    enc_err = None
+                    conds_one = None
+                    if parallel.is_main():
+                        try:
+                            conds_one = _encode_all_conditions_rank0(
                             [job],
                             qwen_w4a8_path=Path(args.qwen_w4a8),
                             tokenizer_dir=models_root / "text_encoder",
@@ -1532,42 +2066,65 @@ def main() -> int:
                             pe_reasoning_effort=args.pe_reasoning_effort,
                             pe_timeout=args.pe_timeout,
                             save_enhanced_prompt=args.save_enhanced_prompt,
+                            cond_cache=cond_cache,
                         )
-                    except Exception as exc:
-                        enc_err = f"encode failed: {type(exc).__name__}: {exc}"
-                enc_err = parallel.broadcast_object(enc_err)
-                if enc_err is not None:
-                    raise RuntimeError(enc_err)
-                conds_one = parallel.broadcast_object(conds_one)
-                cond = conds_one[0]
-                T, A = latent_lengths(job["seconds"], job["fps"], ec.vae_stride[0])
-                grid = (T, job["height"] // ec.vae_stride[1], job["width"] // ec.vae_stride[2])
-                est_valid = (
-                    grid[0] * grid[1] * grid[2]
-                    + A
-                    + cond["text"].shape[0]
-                    + sum(a.shape[0] for a in cond["ref_audios"])
-                    + sum(i.shape[1] * i.shape[2] * i.shape[3] for i in cond["ref_images"])
-                    + sum(v.shape[1] * v.shape[2] * v.shape[3] for v in cond["ref_videos"])
-                )
-                video_cpu, audio_cpu, denoise_s = _denoise_one_job(
-                    holder=holder,
-                    job=job,
-                    cond=cond,
-                    T=T,
-                    A=A,
-                    grid=grid,
-                    ec=ec,
-                    args=args,
-                    device=device,
-                    parallel=parallel,
-                    attn_mod=attn_mod,
-                    Sequence=Sequence,
-                    References=References,
-                    sample_noise=sample_noise,
-                    _shift=_shift,
-                    verbose=True,
-                )
+                        except Exception as exc:
+                            enc_err = f"encode failed: {type(exc).__name__}: {exc}"
+                    enc_err = parallel.broadcast_object(enc_err)
+                    if enc_err is not None:
+                        raise RuntimeError(enc_err)
+                    conds_one = parallel.broadcast_object(conds_one)
+                    cond = conds_one[0]
+                    if parallel.is_main():
+                        status["cond_cache_hit"] = bool(cond.get("_cond_cache_hit", False))
+                        status["updated_at"] = time.time()
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
+                    T, A = latent_lengths(job["seconds"], job["fps"], ec.vae_stride[0])
+                    grid = (T, job["height"] // ec.vae_stride[1], job["width"] // ec.vae_stride[2])
+                    est_valid = (
+                        grid[0] * grid[1] * grid[2]
+                        + A
+                        + cond["text"].shape[0]
+                        + sum(a.shape[0] for a in cond["ref_audios"])
+                        + sum(i.shape[1] * i.shape[2] * i.shape[3] for i in cond["ref_images"])
+                        + sum(v.shape[1] * v.shape[2] * v.shape[3] for v in cond["ref_videos"])
+                    )
+
+                    def _on_progress(info: dict) -> None:
+                        progress.update(info)
+                        if not parallel.is_main() or not status:
+                            return
+                        status.update(info)
+                        status["updated_at"] = time.time()
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
+
+                    video_cpu, audio_cpu, denoise_s = _denoise_one_job(
+                        holder=holder,
+                        job=job,
+                        cond=cond,
+                        T=T,
+                        A=A,
+                        grid=grid,
+                        ec=ec,
+                        args=args,
+                        device=device,
+                        parallel=parallel,
+                        attn_mod=attn_mod,
+                        Sequence=Sequence,
+                        References=References,
+                        sample_noise=sample_noise,
+                        _shift=_shift,
+                        verbose=True,
+                        progress_cb=_on_progress,
+                        cancel_check=lambda: (serve_cancel / job_id).exists(),
+                        sage_dense_steps_override=eff["sage_dense_steps"],
+                    )
+                    if parallel.is_main():
+                        status["state"] = "decoding"
+                        status["denoise_s"] = round(denoise_s, 3)
+                        status["updated_at"] = time.time()
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
+                    t_decode = time.time()
                 out_p = Path(job["output"]).expanduser().resolve()
                 H_lat = int(grid[1])
                 if args.no_parallel_single_decode or H_lat < 4 * ws:
@@ -1682,7 +2239,8 @@ def main() -> int:
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 if parallel.is_main():
-                    print(f"[magi2-serve] JOB FAILED [{p.name}]: {err_msg}", flush=True)
+                    tag = "CANCELLED" if isinstance(exc, JobCancelledError) else "JOB FAILED"
+                    print(f"[magi2-serve] {tag} [{p.name}]: {err_msg}", flush=True)
             finally:
                 conds_one = cond = video_cpu = audio_cpu = None
                 gc.collect()
@@ -1690,6 +2248,44 @@ def main() -> int:
 
             if parallel.is_main():
                 try:
+                    (serve_cancel / job_id).unlink(missing_ok=True)
+                    decode_s = time.time() - t_decode if job_ok else 0.0
+                    wall_s = time.time() - t_job
+                    meta_file = ""
+                    if job_ok:
+                        meta_file = str(
+                            _write_job_meta(
+                                out_p,
+                                job=job,
+                                args=args,
+                                preset=eff.get("preset", ""),
+                                cache_mode=eff.get("cache_mode", ""),
+                                denoise_s=denoise_s if "denoise_s" in locals() else 0.0,
+                                decode_s=decode_s,
+                                wall_s=wall_s,
+                                peak_vram_gib=float(progress.get("peak_vram_gib", 0.0)),
+                                cache_hits=int(progress.get("hit_count", len(progress.get("hit_steps", [])))),
+                                hit_steps=progress.get("hit_steps", []),
+                                cond_cache_hit=bool(status.get("cond_cache_hit", False)),
+                                job_id=job_id,
+                                created_at=t_job,
+                            )
+                        )
+                    if status:
+                        status.update(
+                            {
+                                "state": "done" if job_ok else (
+                                    "cancelled" if err_msg.startswith("JobCancelledError:") else "failed"
+                                ),
+                                "decode_s": round(decode_s, 3),
+                                "wall_s": round(wall_s, 3),
+                                "output_file": str(out_p) if job_ok else "",
+                                "meta_file": meta_file,
+                                "error": "" if job_ok else err_msg,
+                                "updated_at": time.time(),
+                            }
+                        )
+                        _atomic_write_json(serve_status / f"{job_id}.json", status)
                     if job_ok:
                         if p.exists():
                             p.replace(serve_done / p.name)
@@ -1707,11 +2303,16 @@ def main() -> int:
                                 p.replace(serve_failed / p.name)
                 except OSError:
                     pass
+            idle_since = time.time()
+            last_hb = time.time()
+            _write_worker_status("ready", None, holder)
             parallel.barrier()
 
         # Clean shutdown: release resident DiT and tear down PG
-        holder.release()
-        del holder
+        _write_worker_status("stopped", None, None)
+        if holder is not None:
+            holder.release()
+            del holder
         gc.collect()
         torch.cuda.empty_cache()
         parallel.barrier()
@@ -1733,7 +2334,10 @@ def main() -> int:
     decoded_inputs: list[tuple[dict, torch.Tensor, torch.Tensor, float]] = []
     my_decoded_inputs: list[tuple[dict, torch.Tensor, torch.Tensor, float]] = []
     single_clip_payload = None
+    progress_map: dict[str, dict] = {}
     for j_idx, (job, cond, (T, A, grid)) in enumerate(zip(jobs, conds, job_grids)):
+        pstate: dict = {"hit_steps": [], "hit_count": 0, "peak_vram_gib": 0.0}
+        progress_map[job["name"]] = pstate
         video_cpu, audio_cpu, denoise_s = _denoise_one_job(
             holder=holder,
             job=job,
@@ -1751,6 +2355,7 @@ def main() -> int:
             sample_noise=sample_noise,
             _shift=_shift,
             verbose=True,
+            progress_cb=pstate.update,
         )
         if parallel_decode:
             if j_idx % ws == parallel.rank():
@@ -1820,6 +2425,21 @@ def main() -> int:
                 _blend_and_save_single_clip(
                     job, audio_cpu, ws, device, models_root, out_p, denoise_s, strip_tag, strip_dir
                 )
+                if args.save_meta:
+                    ps = progress_map.get(job["name"], {})
+                    _write_job_meta(
+                        out_p,
+                        job=job,
+                        args=args,
+                        denoise_s=denoise_s,
+                        decode_s=time.time() - t_dec,
+                        wall_s=time.time() - t_total,
+                        peak_vram_gib=float(ps.get("peak_vram_gib", 0.0)),
+                        cache_hits=int(ps.get("hit_count", len(ps.get("hit_steps", [])))),
+                        hit_steps=ps.get("hit_steps", []),
+                        cond_cache_hit=bool(conds[0].get("_cond_cache_hit", False)) if conds else False,
+                        created_at=t_total,
+                    )
                 print(
                     f"[magi2-4gpu] Rank 0 finished 1 clip(s) | decode={time.time() - t_dec:.1f}s | "
                     f"wall_total={time.time() - t_total:.1f}s",
@@ -1861,6 +2481,21 @@ def main() -> int:
                 wav = audio_vae.decode(audio_cpu.to(device)).T.float().cpu().numpy()
                 out_p = Path(job["output"]).expanduser().resolve()
                 _save_mp4(frames_u8, wav, job["fps"], sr, out_p)
+                if args.save_meta:
+                    ps = progress_map.get(job["name"], {})
+                    _write_job_meta(
+                        out_p,
+                        job=job,
+                        args=args,
+                        denoise_s=denoise_s,
+                        decode_s=time.time() - t_dec,
+                        wall_s=time.time() - t_total,
+                        peak_vram_gib=float(ps.get("peak_vram_gib", 0.0)),
+                        cache_hits=int(ps.get("hit_count", len(ps.get("hit_steps", [])))),
+                        hit_steps=ps.get("hit_steps", []),
+                        cond_cache_hit=bool(conds[jobs.index(job)].get("_cond_cache_hit", False)) if conds else False,
+                        created_at=t_total,
+                    )
                 print(
                     f"[magi2-4gpu] DONE [{job['name']}] -> {out_p} | denoise={denoise_s:.1f}s | "
                     f"frames={frames_u8.shape} | audio={wav.shape}@{sr}Hz",

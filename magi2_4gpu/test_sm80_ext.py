@@ -3437,8 +3437,251 @@ def main():
         flush=True,
     )
 
+    # [46] Track G1 calibrated _CACHE_PRESETS & dynamic set_cache_mode
+    from magi2_4gpu import w4a8_ep4
+    _presets_46 = w4a8_ep4._CACHE_PRESETS
+    for _name_46 in ("Fast", "Turbo", "Taylor", "TaylorTurbo"):
+        assert _name_46 in _presets_46, f"[46] missing cache preset {_name_46}"
+        _p_46 = _presets_46[_name_46]
+        assert len(_p_46) == 8, f"[46] {_name_46} must be 8-tuple, got {len(_p_46)}"
+        _w_46, _t_46, _mc_46, _v_thr_46, _a_thr_46, _v_cs_46, _a_cs_46, _to_46 = _p_46
+        assert all(isinstance(x, int) for x in (_w_46, _t_46, _mc_46, _to_46))
+        assert all(isinstance(x, float) for x in (_v_thr_46, _a_thr_46, _v_cs_46, _a_cs_46))
+    assert _presets_46["Fast"][3] >= 0.088, "[46] Fast v_thr must be >= 0.088 (v0.6 720p 0-HIT fix)"
+    assert _presets_46["Fast"][7] == 1, "[46] Fast must use 1st-order TaylorSeer"
+    for _name_46 in ("Taylor", "TaylorTurbo"):
+        assert _presets_46[_name_46][5] > _presets_46[_name_46][6] >= 1.5, (
+            f"[46] {_name_46} must enforce stricter audio consecutive-skip guard"
+        )
+    _dummy_46 = w4a8_ep4.DistributedW4A8Magi2.__new__(w4a8_ep4.DistributedW4A8Magi2)
+    _dummy_46.cache_mode = "Off"
+    _dummy_46._total_skips = 0
+    _dummy_46._hit_steps = []
+    _dummy_46.set_cache_mode("Taylor")
+    assert _dummy_46.cache_mode == "Taylor"
+    assert _dummy_46.get_cache_stats()["cache_mode"] == "Taylor"
+    _dummy_46.set_cache_mode("Off")
+    assert _dummy_46.cache_mode == "Off"
+    try:
+        _dummy_46.set_cache_mode("NotAMode")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("[46] invalid cache_mode must raise ValueError")
+    assert _dummy_46.cache_mode == "Off"
+    print("[46] G1 calibrated _CACHE_PRESETS (8-tuple) + dynamic set_cache_mode/get_cache_stats OK", flush=True)
+
+    # [47] Track G2 per-layer _sage_mask_plan & MAGI2_SAGE_LAYER_SCHEDULE
+    from types import SimpleNamespace
+    _env47_keys = (
+        "MAGI2_SAGE_LAYER_SCHEDULE",
+        "MAGI2_SAGE_MASK_REUSE_START",
+        "MAGI2_SAGE_MASK_REUSE_INTERVAL",
+    )
+    _env47_saved = {k: os.environ.get(k) for k in _env47_keys}
+    try:
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "0"
+        assert sm80_ext.sm80_sage_layer_schedule_enabled() is False
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "1"
+        assert sm80_ext.sm80_sage_layer_schedule_enabled() is True
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "0"
+        os.environ["MAGI2_SAGE_MASK_REUSE_START"] = "2"
+        os.environ["MAGI2_SAGE_MASK_REUSE_INTERVAL"] = "2"
+        _dummy_47 = w4a8_ep4.DistributedW4A8Magi2.__new__(w4a8_ep4.DistributedW4A8Magi2)
+        _dummy_47.device = dev
+        _dummy_47._step_idx = 2
+        _dummy_47._sage_mask_cache = {}
+        _dummy_47._sage_mask_saved_step = {}
+        _dummy_47._sage_mask_keys = {}
+        _dummy_47._sage_mask_valid = -1
+        _ctx_47 = SimpleNamespace(valid=1024)
+        _layers_47 = ((2, 0.92), (12, 0.86))
+        for _step_47, _want_47 in ((2, 1), (3, 2), (4, 1)):
+            _dummy_47._step_idx = _step_47
+            for _li_47, _tp_47 in _layers_47:
+                _mode_47, _buf_47 = _dummy_47._sage_mask_plan(
+                    _ctx_47, _li_47, 0, 24, _tp_47, 16, 0
+                )
+                assert _mode_47 == _want_47, (
+                    f"[47] step={_step_47} layer={_li_47} mask_mode={_mode_47} != {_want_47}"
+                )
+                assert _buf_47 is not None and _buf_47.is_cuda and _buf_47.numel() > 0
+        assert len(_dummy_47._sage_mask_cache) == 2
+        _ctx_47.valid = 2048
+        _dummy_47._step_idx = 4
+        for _li_47, _tp_47 in _layers_47:
+            _mode_47, _buf_47 = _dummy_47._sage_mask_plan(
+                _ctx_47, _li_47, 0, 24, _tp_47, 16, 0
+            )
+            assert _mode_47 == 1, f"[47] ctx.valid change must invalidate (layer={_li_47})"
+            assert _buf_47 is not None and _buf_47.is_cuda and _buf_47.numel() > 0
+        assert _dummy_47._sage_mask_valid == 2048
+    finally:
+        for _k_47, _v_47 in _env47_saved.items():
+            if _v_47 is None:
+                os.environ.pop(_k_47, None)
+            else:
+                os.environ[_k_47] = _v_47
+    print("[47] G2 per-layer _sage_mask_plan (heterogeneous top_p) + layer-schedule toggle OK", flush=True)
+
+    # [48] Track G3 ConditionCache round-trip, corruption recovery & disk LRU
+    from magi2_4gpu.cond_cache import ConditionCache
+    with tempfile.TemporaryDirectory() as _td_48:
+        _root_48 = Path(_td_48)
+        _model_48 = _root_48 / "dummy_model.safetensors"
+        _model_48.write_bytes(b"dummy-model-v0.7")
+        _png_48 = _root_48 / "dummy.png"
+        _png_48.write_bytes(b"\x89PNG\r\n\x1a\n" + b"v07-condition-cache-payload")
+        _cache_dir_48 = str(_root_48 / "cache")
+        _cc_48 = ConditionCache(_cache_dir_48, max_disk_gb=1.0)
+        _tk_48 = _cc_48.text_key(str(_model_48), "a cinematic test prompt", [])
+        _ik_48 = _cc_48.image_key(str(_model_48), str(_png_48), 512, 896)
+        assert isinstance(_tk_48, str) and len(_tk_48) == 64
+        assert isinstance(_ik_48, str) and len(_ik_48) == 64
+        assert _tk_48 != _ik_48
+        assert _cc_48.get("text", _tk_48) is None and _cc_48.get("image", _ik_48) is None
+        _payload_48 = {
+            "text_emb": torch.arange(16, dtype=torch.float32).reshape(2, 8),
+            "first_frame": torch.ones((1, 3, 4, 4), dtype=torch.bfloat16),
+        }
+        _cc_48.put("text", _tk_48, _payload_48)
+        _hit_mem_48 = _cc_48.get("text", _tk_48)
+        assert _hit_mem_48 is not None and torch.equal(_hit_mem_48["text_emb"], _payload_48["text_emb"])
+        assert torch.equal(_hit_mem_48["first_frame"], _payload_48["first_frame"])
+        _cc_disk_48 = ConditionCache(_cache_dir_48, max_disk_gb=1.0)
+        _hit_disk_48 = _cc_disk_48.get("text", _tk_48)
+        assert _hit_disk_48 is not None and torch.equal(_hit_disk_48["text_emb"], _payload_48["text_emb"])
+        assert torch.equal(_hit_disk_48["first_frame"], _payload_48["first_frame"])
+        _png_48.write_bytes(b"\x89PNG\r\n\x1a\n" + b"MUTATED-condition-cache-payload")
+        assert _cc_48.image_key(str(_model_48), str(_png_48), 512, 896) != _ik_48, (
+            "[48] image_key must be content-addressed"
+        )
+        _pt_files_48 = sorted(Path(_cache_dir_48).rglob("*.pt"))
+        assert _pt_files_48, "[48] put() must persist a .pt file on disk"
+        _pt_files_48[0].write_bytes(b"corrupted-not-a-torch-file")
+        _cc_fresh_48 = ConditionCache(_cache_dir_48, max_disk_gb=1.0)
+        assert _cc_fresh_48.get("text", _tk_48) is None, "[48] corrupt .pt must return None"
+        assert not _pt_files_48[0].exists(), "[48] corrupt .pt must be cleaned up"
+        _cc_lru_48 = ConditionCache(str(_root_48 / "lru"), max_disk_gb=1e-5)
+        for _i_48 in range(4):
+            _cc_lru_48.put("text", f"lru_key_{_i_48}", {"t": torch.full((4096,), float(_i_48))})
+        assert _cc_lru_48.stats()["disk_entries"] < 4, (
+            "[48] tiny max_disk_gb must trigger disk LRU eviction"
+        )
+    print("[48] G3 ConditionCache memory/disk round-trip, content-addressed invalidation, corruption recovery & LRU OK", flush=True)
+
+    # [49] Track G4 --preset resolution & CLI override precedence
+    import argparse as _argparse_49
+    import copy as _copy_49
+    from magi2_4gpu.run_4gpu import PRESETS, apply_preset_to_args
+    assert set(PRESETS) >= {"quality", "balanced", "fast", "turbo", "draft"}
+    _base_49 = _argparse_49.Namespace(
+        preset="balanced", resolution="540p", steps=16, fps=12.5, seconds=5.0,
+        aspect_ratio="16:9", seed=42, cache_mode="Off", sage_sparse=False,
+        sage_top_p=None, a2a_fp8_mixed="0", sage_mask_reuse=False,
+        sage_layer_schedule=False, sage_dense_steps=2,
+    )
+    _bal_49 = apply_preset_to_args(_copy_49.deepcopy(_base_49), [])
+    assert _bal_49.sage_sparse is True
+    assert _bal_49.a2a_fp8_mixed == "h2s"
+    assert _bal_49.sage_mask_reuse is True
+    assert _bal_49.cache_mode == "Taylor"
+    _draft_49 = _copy_49.deepcopy(_base_49)
+    _draft_49.preset = "draft"
+    apply_preset_to_args(_draft_49, [])
+    assert _draft_49.resolution == "540p" and _draft_49.steps == 12
+    assert _draft_49.cache_mode == "TaylorTurbo"
+    for _p_49 in ("quality", "balanced", "fast", "turbo", "draft"):
+        _a_49 = _copy_49.deepcopy(_base_49)
+        _a_49.preset = _p_49
+        apply_preset_to_args(_a_49, [])
+        assert _a_49.cache_mode in ("Off", "Fast", "Turbo", "Taylor", "TaylorTurbo")
+    _ov_49 = _copy_49.deepcopy(_base_49)
+    _ov_49.cache_mode = "Off"
+    _ov_49.resolution = "720p"
+    apply_preset_to_args(
+        _ov_49, ["--preset", "balanced", "--cache-mode", "Off", "--resolution", "720p"]
+    )
+    assert _ov_49.cache_mode == "Off" and _ov_49.resolution == "720p"
+    print("[49] G4 --preset resolution (5 presets) + explicit CLI override precedence OK", flush=True)
+
+    # [50] Track G5 serve_http.py loopback API, upload validation, cancel & Range 206
+    import json as _json_50
+    import threading as _threading_50
+    import urllib.error as _urllib_error_50
+    import urllib.request as _urllib_request_50
+    from magi2_4gpu.serve_http import create_server
+    with tempfile.TemporaryDirectory() as _td_50:
+        _srv_50 = create_server(_td_50, host="127.0.0.1", port=0, api_key="test_secret_token")
+        _base_url_50 = f"http://127.0.0.1:{_srv_50.server_address[1]}"
+        _thr_50 = _threading_50.Thread(
+            target=_srv_50.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        _thr_50.start()
+
+        def _req_50(path, *, method="GET", data=None, headers=None, expect=None):
+            _hdrs_50 = dict(headers or {})
+            _hdrs_50.setdefault("X-API-Key", "test_secret_token")
+            _r_50 = _urllib_request_50.Request(
+                _base_url_50 + path, data=data, headers=_hdrs_50, method=method
+            )
+            try:
+                with _urllib_request_50.urlopen(_r_50, timeout=5) as _resp_50:
+                    _code_50, _body_50, _h_50 = _resp_50.status, _resp_50.read(), _resp_50.headers
+            except _urllib_error_50.HTTPError as _e_50:
+                _code_50, _body_50, _h_50 = _e_50.code, _e_50.read(), _e_50.headers
+            if expect is not None:
+                assert _code_50 == expect, (
+                    f"[50] {method} {path}: HTTP {_code_50} != {expect} ({_body_50[:200]})"
+                )
+            return _code_50, _body_50, _h_50
+
+        try:
+            _c_50, _b_50, _ = _req_50("/", headers={"X-API-Key": ""}, expect=200)
+            assert b"MAGI-2" in _b_50
+            _req_50("/api/health", headers={"X-API-Key": ""}, expect=401)
+            _c_50, _b_50, _ = _req_50("/api/health", expect=200)
+            assert _json_50.loads(_b_50)["ok"] is True
+            _req_50("/api/uploads", method="POST", data=b"not-an-image", expect=415)
+            _c_50, _b_50, _ = _req_50(
+                "/api/uploads", method="POST",
+                data=b"\x89PNG\r\n\x1a\n" + b"dummy-png-payload", expect=200,
+            )
+            _uid_50 = _json_50.loads(_b_50)["upload_id"]
+            assert isinstance(_uid_50, str) and _uid_50.endswith(".png")
+            _job_body_50 = _json_50.dumps({
+                "prompt": "a cinematic test clip", "preset": "balanced", "upload_id": _uid_50
+            }).encode("utf-8")
+            _c_50, _b_50, _ = _req_50(
+                "/api/jobs", method="POST", data=_job_body_50,
+                headers={"Content-Type": "application/json"}, expect=202,
+            )
+            _jid_50 = _json_50.loads(_b_50)["job_id"]
+            assert (_srv_50.pending_dir / f"{_jid_50}.json").is_file()
+            assert (_srv_50.status_dir / f"{_jid_50}.json").is_file()
+            _c_50, _b_50, _ = _req_50(f"/api/jobs/{_jid_50}", expect=200)
+            assert _json_50.loads(_b_50)["state"] == "queued"
+            _c_50, _b_50, _ = _req_50(f"/api/jobs/{_jid_50}/cancel", method="POST", data=b"", expect=200)
+            assert _json_50.loads(_b_50)["ok"] is True
+            assert not (_srv_50.pending_dir / f"{_jid_50}.json").exists()
+            _c_50, _b_50, _ = _req_50(f"/api/jobs/{_jid_50}", expect=200)
+            assert _json_50.loads(_b_50)["state"] == "cancelled"
+            (_srv_50.output_dir / "sample.mp4").write_bytes(bytes(range(64)))
+            _c_50, _b_50, _h_50 = _req_50(
+                "/api/outputs/sample.mp4", headers={"Range": "bytes=0-15"}, expect=206
+            )
+            assert len(_b_50) == 16 and _b_50 == bytes(range(16))
+            assert _h_50.get("Content-Range") == "bytes 0-15/64"
+            _c_50, _, _ = _req_50("/api/outputs/../secret.mp4")
+            assert _c_50 in (400, 404), f"[50] traversal must be rejected, got {_c_50}"
+        finally:
+            _srv_50.shutdown()
+            _srv_50.server_close()
+            _thr_50.join(timeout=5)
+    print("[50] G5 serve_http loopback API, upload validation, cancel & Range 206 OK", flush=True)
+
     sm80_ext.shutdown_sm80_ext()
-    print("\nALL 45/45 TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
+    print("\nALL 50/50 TIER-1 SM80 C++ KERNEL TESTS PASSED!", flush=True)
 
 
 if __name__ == "__main__":

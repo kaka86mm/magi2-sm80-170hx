@@ -116,6 +116,15 @@ def main() -> int:
         "--resident-moe-layers", type=int, default=36,
         help="Resident MoE layers (36 default; use 34 to benchmark single-slot offload at 720p)",
     )
+    # v0.7 feature flags (synchronized to env BEFORE loading DiT)
+    ap.add_argument(
+        "--sage-layer-schedule", action="store_true",
+        help="Enable Track G2 layer-adaptive 2D block-sparse schedule (sets MAGI2_SAGE_LAYER_SCHEDULE=1)",
+    )
+    ap.add_argument(
+        "--no-sage-layer-schedule", action="store_true",
+        help="Disable Track G2 layer-adaptive 2D block-sparse schedule (sets MAGI2_SAGE_LAYER_SCHEDULE=0)",
+    )
     args = ap.parse_args()
     if args.no_pipe_a2a:
         os.environ["MAGI2_PIPE_A2A"] = "0"
@@ -197,6 +206,11 @@ def main() -> int:
         os.environ["MAGI2_SAGE_MASK_REUSE_INTERVAL"] = str(args.sage_mask_reuse_interval)
     if args.sage_mask_reuse_start is not None:
         os.environ["MAGI2_SAGE_MASK_REUSE_START"] = str(args.sage_mask_reuse_start)
+    # v0.7 env synchronization BEFORE DiT load
+    if args.no_sage_layer_schedule:
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "0"
+    elif args.sage_layer_schedule:
+        os.environ["MAGI2_SAGE_LAYER_SCHEDULE"] = "1"
 
     magi2_dir = str(Path(args.magi2_dir).expanduser().resolve())
     comfy_dir = str(Path(args.comfy_dir).expanduser().resolve())
@@ -274,6 +288,7 @@ def main() -> int:
     )
     w4a8_cpp = _v02_flag("sm80_w4a8_cpp_enabled", False)
     sage_mask_reuse = _v02_flag("sm80_sage_mask_reuse_enabled", False) and sage_sparse
+    sage_layer_sched = _v02_flag("sm80_sage_layer_schedule_enabled", False) and sage_sparse
 
     if is_main:
         print(
@@ -290,7 +305,8 @@ def main() -> int:
             f"sim64={moe_gu_sim64} async_unpack={moe_async_unpack} step_sched={sage_step_sched} | "
             f"v0.6: a2a_fp8_mixed={a2a_fp8_mixed} single_slot={single_slot_offload} "
             f"moe_w4={moe_w4_fused} w4a8_cpp={w4a8_cpp} mask_reuse={sage_mask_reuse} "
-            f"res_layers={args.resident_moe_layers} ===",
+            f"res_layers={args.resident_moe_layers} | "
+            f"v0.7: layer_sched={sage_layer_sched} ===",
             flush=True,
         )
 
