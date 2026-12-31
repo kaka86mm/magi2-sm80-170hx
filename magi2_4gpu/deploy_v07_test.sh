@@ -5,6 +5,10 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_HOST="${MAGI2_REMOTE_HOST:?Set MAGI2_REMOTE_HOST=user@host}"
 REMOTE_DIR="${MAGI2_REMOTE_DIR:?Set MAGI2_REMOTE_DIR=/path/to/magi2-workspace}"
+if [[ "$REMOTE_DIR" =~ [[:space:]] ]]; then
+  echo "[deploy_v07_test] MAGI2_REMOTE_DIR must not contain whitespace: $REMOTE_DIR" >&2
+  exit 2
+fi
 VENV_ACTIVATE="${MAGI2_VENV_ACTIVATE:-$REMOTE_DIR/venv/bin/activate}"
 MODELS_DIR="${MAGI2_MODELS_DIR:-$REMOTE_DIR/models/magi2-w4a8}"
 PARITY_REF="${MAGI2_V07_PARITY_REF:-$REMOTE_DIR/v07_parity_ref.pt}"
@@ -23,16 +27,17 @@ printf -v Q_PARITY_REF '%q' "$PARITY_REF"
 # Step 1: Sync source (exclude build artifacts, compiled shared objects & local credentials)
 # rsync flags compatible with both macOS openrsync and Linux rsync.
 rsync -avz --exclude='__pycache__' --exclude='csrc/build_obj' --exclude='*.so' --exclude='*.o' \
-  --exclude='.pe.env' --exclude='.git' --exclude='.gitignore' --exclude='run_1gpu_baseline.sh' \
+  --exclude='.pe.env' --exclude='*.env' --exclude='magi2_queue/' --exclude='*.mp4' --exclude='*.pt' \
+  --exclude='.git' --exclude='.gitignore' --exclude='run_1gpu_baseline.sh' \
   "$DIR/" "$REMOTE_HOST:$REMOTE_DIR/magi2_4gpu/"
 
 _remote() {
   local cmd
   printf -v cmd \
-    'set -eo pipefail; source %q; cd %q; export MAGI2_ROOT=%q; export MAGI2_MODELS_DIR=%q; export PYTHONPATH=%q${PYTHONPATH:+:$PYTHONPATH}; export CUDA_DEVICE_ORDER=PCI_BUS_ID; export PYTORCH_ALLOC_CONF=expandable_segments:True; export "NCCL_ALGO=^NVLS" NCCL_NVLS_ENABLE=0 NCCL_CUMEM_ENABLE=0 NCCL_P2P_LEVEL=SYS; %s' \
+    'set -eo pipefail; source %q; cd %q; export MAGI2_ROOT=%q; export MAGI2_MODELS_DIR=%q; export PYTHONPATH=%q"${PYTHONPATH:+:$PYTHONPATH}"; export CUDA_DEVICE_ORDER=PCI_BUS_ID; export PYTORCH_ALLOC_CONF=expandable_segments:True; export "NCCL_ALGO=^NVLS" NCCL_NVLS_ENABLE=0 NCCL_CUMEM_ENABLE=0 NCCL_P2P_LEVEL=SYS; %s' \
     "$VENV_ACTIVATE" "$REMOTE_DIR" "$REMOTE_DIR" "$MODELS_DIR" "$REMOTE_DIR" "$*"
   printf -v qcmd '%q' "$cmd"
-  ssh "$REMOTE_HOST" "bash -lc $qcmd"
+  ssh -- "$REMOTE_HOST" "bash -lc $qcmd"
 }
 
 # Step 2: Remote compile (strict zero-spill gate across all .cu files)

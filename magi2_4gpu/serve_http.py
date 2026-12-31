@@ -9,12 +9,14 @@ SSE job progress streams, upload validation, and Range-capable output serving.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hmac
 import json
 import mimetypes
 import os
 import re
 import signal
+import sys
 import threading
 import time
 import urllib.parse
@@ -22,8 +24,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(mp4|json|md)$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|json|md)$")
 UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{16,64}\.(png|jpg|webp)$")
 
 TERMINAL_STATES = {"done", "cancelled", "failed"}
@@ -31,19 +33,25 @@ VALID_PRESETS = {"quality", "balanced", "fast", "turbo", "draft"}
 VALID_RESOLUTIONS = {"352p", "480p", "540p", "720p"}
 VALID_ASPECT_RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1", "21:9"}
 
+# Aligned with run_4gpu.py PRESETS (v0.7 frozen cross-worker contract).
 PRESET_DEFAULTS = {
-    "quality": {"resolution": "720p", "steps": 50, "fps": 12.5},
-    "balanced": {"resolution": "720p", "steps": 30, "fps": 12.5},
+    "quality": {"resolution": "720p", "steps": 16, "fps": 12.5},
+    "balanced": {"resolution": "720p", "steps": 16, "fps": 12.5},
     "fast": {"resolution": "540p", "steps": 16, "fps": 12.5},
-    "turbo": {"resolution": "540p", "steps": 8, "fps": 12.5},
-    "draft": {"resolution": "352p", "steps": 4, "fps": 12.5},
+    "turbo": {"resolution": "540p", "steps": 16, "fps": 12.5},
+    "draft": {"resolution": "540p", "steps": 12, "fps": 12.5},
 }
 
 MAX_JOB_BODY_BYTES = 1024 * 1024
+MAX_PENDING_JOBS = 256
+MAX_SSE_CLIENTS = 64
+UPLOAD_CHUNK_BYTES = 64 * 1024
 STREAM_CHUNK_BYTES = 256 * 1024
 SSE_POLL_SECONDS = 0.25
 SSE_PING_SECONDS = 15.0
 WORKER_STALE_SECONDS = 15.0
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+PATH_LIKE_KEYS = ("output_file", "meta_file", "cache_dir", "output", "image", "audio_stats_path", "path")
 
 
 def _atomic_write_json(path: Path, obj) -> None:
@@ -105,27 +113,60 @@ def _to_epoch(value):
         return float(text)
     except ValueError:
         pass
-    tz_offset = 0.0
-    if text.endswith("Z") or text.endswith("z"):
-        text = text[:-1]
-    else:
-        m = re.search(r"([+-])(\d{2}):?(\d{2})$", text)
-        if m and "T" in text:
-            sign = 1 if m.group(1) == "+" else -1
-            tz_offset = sign * (int(m.group(2)) * 3600 + int(m.group(3)) * 60)
-            text = text[: m.start()]
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S",
-    ):
-        try:
-            parsed = time.strptime(text, fmt)
-            return time.mktime(parsed) - time.timezone + tz_offset
-        except ValueError:
-            continue
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _safe_output_name(name):
+    if isinstance(name, str) and ".." not in name and OUTPUT_NAME_RE.fullmatch(name):
+        return name
     return None
+
+
+def _sanitize_status_for_http(d):
+    """Strip absolute server filesystem paths before exposing status over HTTP."""
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    for key in PATH_LIKE_KEYS:
+        val = out.get(key)
+        if isinstance(val, str) and (val.startswith(("/", "~")) or "/" in val or "\\" in val):
+            out.pop(key, None)
+    cc = out.get("cond_cache")
+    if isinstance(cc, dict) and "cache_dir" in cc:
+        cc = dict(cc)
+        cc.pop("cache_dir", None)
+        out["cond_cache"] = cc
+    filename = _safe_output_name(out.get("filename"))
+    if filename is None:
+        for key in ("output", "output_file", "meta_file"):
+            raw = d.get(key)
+            if isinstance(raw, str):
+                cand = _safe_output_name(os.path.basename(raw))
+                if cand is not None:
+                    filename = cand
+                    break
+    if filename is not None:
+        out["filename"] = filename
+        out["output_url"] = f"/api/outputs/{filename}"
+        if filename.endswith((".json", ".md")):
+            out["meta_url"] = f"/api/outputs/{filename}"
+        else:
+            meta = out.get("meta_url")
+            if not (isinstance(meta, str) and meta.startswith("/api/outputs/")
+                    and _safe_output_name(meta[len("/api/outputs/"):])):
+                out.pop("meta_url", None)
+    else:
+        out.pop("filename", None)
+        out.pop("output_url", None)
+        out.pop("meta_url", None)
+    return out
 
 
 def _detect_image_ext(data: bytes):
@@ -163,6 +204,10 @@ def _parse_range_header(value: str, size: int):
     start_s, end_s = spec.split("-", 1)
     start_s = start_s.strip()
     end_s = end_s.strip()
+    if start_s and not (start_s.isascii() and start_s.isdigit()):
+        return "invalid"
+    if end_s and not (end_s.isascii() and end_s.isdigit()):
+        return "invalid"
     try:
         if start_s == "":
             if end_s == "":
@@ -194,15 +239,39 @@ class Magi2HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+        self.shutdown_event = threading.Event()
+
+    def shutdown(self):
+        self.shutdown_event.set()
+        return super().shutdown()
+
+    def server_close(self):
+        self.shutdown_event.set()
+        return super().server_close()
+
 
 class Magi2Handler(BaseHTTPRequestHandler):
     server_version = "MAGI2Studio/0.7"
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        self.timeout = 30.0
+        super().setup()
+
     # ------------------------------------------------------------------ utils
     def log_message(self, fmt, *args):
         if os.environ.get("MAGI2_HTTP_LOG"):
-            print(f"[magi2-http] {self.address_string()} - {fmt % args}", flush=True)
+            msg = re.sub(r"token=[^&\s]+", "token=REDACTED", fmt % args)
+            print(f"[magi2-http] {self.address_string()} - {msg}", flush=True)
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
 
     def _send_json(self, code: int, obj, extra_headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -262,16 +331,23 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 pass
 
     def _read_body(self, max_bytes: int):
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_error_json(501, "transfer_encoding_not_supported")
+            return None
         cl = self.headers.get("Content-Length")
         if cl is None:
+            self.close_connection = True
             self._send_error_json(411, "length_required")
             return None
         try:
             length = int(str(cl).strip())
         except ValueError:
+            self.close_connection = True
             self._send_error_json(400, "invalid_content_length")
             return None
         if length < 0:
+            self.close_connection = True
             self._send_error_json(400, "invalid_content_length")
             return None
         if length > max_bytes:
@@ -290,6 +366,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
         while remaining > 0:
             chunk = self.rfile.read(min(remaining, STREAM_CHUNK_BYTES))
             if not chunk:
+                self.close_connection = True
                 self._send_error_json(400, "incomplete_body")
                 return None
             chunks.append(chunk)
@@ -318,6 +395,14 @@ class Magi2Handler(BaseHTTPRequestHandler):
         x_key = self.headers.get("X-API-Key", "")
         if match(x_key.strip()):
             return True
+        method = getattr(self, "command", "GET")
+        parts = [p for p in urllib.parse.unquote(parsed.path).split("/") if p]
+        token_allowed = method in ("GET", "HEAD") and (
+            (len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "events")
+            or (len(parts) == 3 and parts[0] == "api" and parts[1] == "outputs")
+        )
+        if not token_allowed:
+            return False
         try:
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         except ValueError:
@@ -326,6 +411,32 @@ class Magi2Handler(BaseHTTPRequestHandler):
             if match(token):
                 return True
         return False
+
+    def _csrf_ok(self) -> bool:
+        """Reject cross-site POSTs even when no API key is configured."""
+        site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if site == "cross-site":
+            return False
+        origin = self.headers.get("Origin", "").strip()
+        if not origin:
+            return True
+        if origin.lower() == "null":
+            return False
+        try:
+            op = urllib.parse.urlsplit(origin)
+            oh = (op.hostname or "").lower()
+            oport = op.port or (443 if op.scheme.lower() == "https" else 80)
+            host_hdr = self.headers.get("Host", "").strip()
+            hp = urllib.parse.urlsplit("//" + host_hdr)
+            hh = (hp.hostname or "").lower()
+            hport = hp.port or 80
+        except ValueError:
+            return False
+        if not oh or not hh:
+            return False
+        if oh in LOOPBACK_HOSTS and hh in LOOPBACK_HOSTS:
+            return oport == hport
+        return oh == hh and oport == hport
 
     # ---------------------------------------------------------------- dispatch
     def do_GET(self):
@@ -338,12 +449,15 @@ class Magi2Handler(BaseHTTPRequestHandler):
         self._handle("POST")
 
     def do_OPTIONS(self):
+        self._head_only = False
         self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
 
     def do_PUT(self):
+        self._head_only = False
         self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
 
     def do_DELETE(self):
+        self._head_only = False
         self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
 
     def _handle(self, method: str):
@@ -359,6 +473,9 @@ class Magi2Handler(BaseHTTPRequestHandler):
                         extra_headers={"WWW-Authenticate": "Bearer"},
                     )
                     return
+            if method == "POST" and not self._csrf_ok():
+                self._send_error_json(403, "csrf_blocked")
+                return
             self._dispatch(method, path, parsed)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -382,7 +499,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 self._handle_health()
                 return
             if path == "/api/jobs":
-                self._handle_list_jobs()
+                self._handle_list_jobs(parsed)
                 return
             if path.startswith("/api/jobs/"):
                 rest = path[len("/api/jobs/") :]
@@ -428,12 +545,18 @@ class Magi2Handler(BaseHTTPRequestHandler):
         worker = _read_json(status_dir / "_worker.json")
         if not isinstance(worker, dict):
             worker = {"state": "offline"}
+        else:
+            worker = _sanitize_status_for_http(worker)
         updated = _to_epoch(worker.get("updated_at"))
         worker_stale = True if updated is None else (time.time() - updated > WORKER_STALE_SECONDS)
         try:
             queue_depth = sum(1 for p in self.server.pending_dir.glob("*.json") if p.is_file())
         except OSError:
             queue_depth = 0
+        try:
+            running_jobs = sum(1 for p in self.server.running_dir.glob("*.json") if p.is_file())
+        except OSError:
+            running_jobs = 0
         uptime = max(0.0, time.time() - self.server.start_time)
         self._send_json(
             200,
@@ -442,35 +565,46 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 "worker": worker,
                 "worker_stale": bool(worker_stale),
                 "queue_depth": int(queue_depth),
+                "running_jobs": int(running_jobs),
+                "max_upload_mb": int(self.server.max_upload_bytes // (1024 * 1024)),
                 "uptime_s": round(uptime, 3),
             },
         )
 
     # -------------------------------------------------------------------- jobs
-    def _handle_list_jobs(self):
-        jobs = []
+    def _handle_list_jobs(self, parsed=None):
+        limit = 100
+        if parsed is not None:
+            try:
+                q = urllib.parse.parse_qs(parsed.query)
+                if "limit" in q:
+                    limit = max(1, min(500, int(q["limit"][0])))
+            except (ValueError, TypeError):
+                limit = 100
         try:
-            paths = sorted(self.server.status_dir.glob("*.json"))
+            entries = []
+            for p in self.server.status_dir.glob("*.json"):
+                if p.name == "_worker.json":
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.is_file():
+                    entries.append((st.st_mtime_ns, p))
+            entries.sort(key=lambda x: x[0], reverse=True)
+            paths = [p for _, p in entries[: max(limit * 2, 100)]]
         except OSError:
             paths = []
+        jobs = []
         for p in paths:
-            if p.name == "_worker.json" or not p.is_file():
-                continue
             obj = _read_json(p)
             if not isinstance(obj, dict):
                 continue
             if "job_id" not in obj:
                 obj["job_id"] = p.stem
-            jobs.append(obj)
-
-        def sort_key(obj):
-            ts = _to_epoch(obj.get("created_at"))
-            if ts is None:
-                ts = _to_epoch(obj.get("updated_at"))
-            return ts if ts is not None else 0.0
-
-        jobs.sort(key=sort_key, reverse=True)
-        self._send_json(200, {"jobs": jobs[:100]})
+            jobs.append(_sanitize_status_for_http(obj))
+        self._send_json(200, {"jobs": jobs[:limit]})
 
     def _status_path(self, job_id: str) -> Path:
         return self.server.status_dir / f"{job_id}.json"
@@ -485,7 +619,16 @@ class Magi2Handler(BaseHTTPRequestHandler):
             return
         if "job_id" not in obj:
             obj["job_id"] = job_id
-        self._send_json(200, obj)
+        self._send_json(200, _sanitize_status_for_http(obj))
+
+    def _send_sse_headers(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.wfile.flush()
 
     def _handle_job_events(self, job_id: str):
         if not JOB_ID_RE.fullmatch(job_id):
@@ -495,22 +638,25 @@ class Magi2Handler(BaseHTTPRequestHandler):
         if not status_path.is_file():
             self._send_error_json(404, "not_found")
             return
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.send_header("X-Accel-Buffering", "no")
-            self.end_headers()
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            self.close_connection = True
+        if self._head_only:
+            try:
+                self._send_sse_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+            return
+        if not self.server.sse_sem.acquire(blocking=False):
+            self._send_error_json(503, "too_many_sse_clients")
             return
 
         last_sig = None
         last_emit = time.monotonic()
+        seen = True
+        grace_start = time.monotonic()
         try:
+            self._send_sse_headers()
             while True:
+                if self.server.shutdown_event.is_set():
+                    break
                 mtime_ns = None
                 data_bytes = None
                 obj = None
@@ -520,12 +666,27 @@ class Magi2Handler(BaseHTTPRequestHandler):
                     raw = status_path.read_bytes()
                     obj = json.loads(raw.decode("utf-8"))
                     if isinstance(obj, dict):
+                        obj = _sanitize_status_for_http(obj)
                         data_bytes = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                     else:
                         obj = None
+                    seen = True
                 except (OSError, ValueError, UnicodeDecodeError):
                     obj = None
                     data_bytes = None
+                    if (seen and not status_path.exists()) or (
+                        not seen and time.monotonic() - grace_start >= 5.0 and not status_path.exists()
+                    ):
+                        try:
+                            self.wfile.write(
+                                b"event: error\ndata: "
+                                + json.dumps({"error": "status_lost"}).encode("utf-8")
+                                + b"\n\n"
+                            )
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+                        break
                 sig = (mtime_ns, data_bytes)
                 if data_bytes is not None and (last_sig is None or sig != last_sig):
                     self.wfile.write(b"data: " + data_bytes + b"\n\n")
@@ -543,6 +704,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
+            self.server.sse_sem.release()
             self.close_connection = True
 
     def _handle_cancel_job(self, job_id: str):
@@ -551,53 +713,74 @@ class Magi2Handler(BaseHTTPRequestHandler):
             return
         pending_path = self.server.pending_dir / f"{job_id}.json"
         status_path = self._status_path(job_id)
-        if pending_path.exists():
-            try:
-                pending_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                self._send_error_json(500, "cancel_failed")
-                return
-            else:
-                now = time.time()
-                status_obj = _read_json(status_path) or {}
-                status_obj["job_id"] = job_id
-                status_obj["state"] = "cancelled"
-                status_obj.setdefault("created_at", now)
-                status_obj["updated_at"] = now
-                status_obj["cancelled_at"] = now
-                try:
-                    _atomic_write_json(status_path, status_obj)
-                except OSError:
-                    self._send_error_json(500, "status_write_failed")
-                    return
-                try:
-                    (self.server.cancel_dir / job_id).unlink(missing_ok=True)
-                except OSError:
-                    pass
-                self._send_json(200, {"ok": True, "cancelled": "queued"})
-                return
+        running_path = self.server.running_dir / f"{job_id}.json"
+        cancel_path = self.server.cancel_dir / job_id
 
         status_obj = _read_json(status_path)
-        if status_obj is None:
-            self._send_error_json(404, "not_found")
+        if status_obj is not None:
+            state = str(status_obj.get("state", "")).lower()
+            if state in TERMINAL_STATES:
+                self._send_json(200, {"ok": True, "job_id": job_id, "already_terminal": state})
+                return
+
+        try:
+            pending_path.unlink()
+            removed_pending = True
+        except FileNotFoundError:
+            removed_pending = False
+        except OSError:
+            self._send_error_json(500, "cancel_failed")
             return
-        state = str(status_obj.get("state", "")).lower()
-        if state in TERMINAL_STATES:
-            self._send_json(200, {"ok": True, "cancelled": "already_terminal"})
+
+        if removed_pending:
+            now = time.time()
+            status_obj = status_obj or {}
+            status_obj["job_id"] = job_id
+            status_obj["state"] = "cancelled"
+            status_obj.setdefault("created_at", now)
+            status_obj["updated_at"] = now
+            status_obj["finished_at"] = now
+            status_obj["cancelled_at"] = now
+            try:
+                _atomic_write_json(status_path, status_obj)
+            except OSError:
+                self._send_error_json(500, "status_write_failed")
+                return
+            try:
+                cancel_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._send_json(200, {"ok": True, "job_id": job_id, "cancelled": "queued"})
+            return
+
+        if status_obj is None and not running_path.is_file():
+            self._send_error_json(404, "job_not_found")
             return
         try:
             _atomic_write_text(
-                self.server.cancel_dir / job_id,
+                cancel_path,
                 json.dumps({"job_id": job_id, "requested_at": time.time()}) + "\n",
             )
         except OSError:
             self._send_error_json(500, "cancel_failed")
             return
-        self._send_json(200, {"ok": True, "cancelled": "requested"})
+        self._send_json(
+            200, {"ok": True, "job_id": job_id, "cancelled": "running", "cancel_requested": True}
+        )
 
     def _handle_create_job(self):
+        ct = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ct != "application/json":
+            self.close_connection = True
+            self._send_error_json(415, "unsupported_media_type")
+            return
+        try:
+            pending_count = sum(1 for p in self.server.pending_dir.glob("*.json") if p.is_file())
+        except OSError:
+            pending_count = 0
+        if pending_count >= self.server.max_pending_jobs:
+            self._send_error_json(429, "queue_full")
+            return
         raw = self._read_body(MAX_JOB_BODY_BYTES)
         if raw is None:
             return
@@ -670,16 +853,13 @@ class Magi2Handler(BaseHTTPRequestHandler):
             fps = float(pdef.get("fps", 12.5))
 
         seed_raw = data.get("seed")
-        if seed_raw is None:
+        if seed_raw is None or seed_raw == -1:
             seed = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
         else:
-            if isinstance(seed_raw, bool) or not isinstance(seed_raw, int):
+            if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or not (0 <= seed_raw <= 0x7FFFFFFF):
                 self._send_error_json(400, "invalid_seed")
                 return
-            if seed_raw < 0:
-                seed = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
-            else:
-                seed = int(seed_raw)
+            seed = int(seed_raw)
 
         if "enhance" in data and data.get("enhance") is not None:
             if not isinstance(data.get("enhance"), bool):
@@ -780,7 +960,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 "job_id": job_id,
                 "id": job_id,
                 "state": "queued",
-                "status": status_obj,
+                "status": _sanitize_status_for_http(status_obj),
                 "events_url": f"/api/jobs/{job_id}/events",
                 "output_url": f"/api/outputs/{job_id}.mp4",
             },
@@ -788,36 +968,87 @@ class Magi2Handler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------------- uploads
     def _handle_upload(self):
+        """Stream upload body in 64 KiB chunks straight to disk (bounded RAM)."""
         max_bytes = self.server.max_upload_bytes
-        raw = self._read_body(max_bytes)
-        if raw is None:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_error_json(501, "transfer_encoding_not_supported")
             return
-        ext = _detect_image_ext(raw)
-        if ext is None:
-            self._send_error_json(415, "unsupported_media_type")
+        cl = self.headers.get("Content-Length")
+        if cl is None:
+            self.close_connection = True
+            self._send_error_json(411, "length_required")
             return
-        upload_id = f"{uuid.uuid4().hex}.{ext}"
-        dest = self.server.uploads_dir / upload_id
-        tmp = self.server.uploads_dir / f".{upload_id}.tmp"
+        try:
+            length = int(str(cl).strip())
+        except ValueError:
+            self.close_connection = True
+            self._send_error_json(400, "invalid_content_length")
+            return
+        if length < 0:
+            self.close_connection = True
+            self._send_error_json(400, "invalid_content_length")
+            return
+        if length > max_bytes:
+            self.close_connection = True
+            self._send_json(
+                413,
+                {"ok": False, "error": "payload_too_large", "max_bytes": max_bytes},
+                extra_headers={"Connection": "close"},
+            )
+            self._drain_short(length)
+            return
         try:
             self.server.uploads_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self._send_error_json(500, "upload_write_failed")
+            return
+        tmp = self.server.uploads_dir / f".upload.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+        ext = None
+        head = b""
+        total = 0
+        remaining = length
+        try:
             with open(tmp, "wb") as fh:
-                fh.write(raw)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        self.close_connection = True
+                        self._send_error_json(400, "incomplete_body")
+                        return
+                    if ext is None:
+                        head = (head + chunk[:12])[:12]
+                        ext = _detect_image_ext(head)
+                        if ext is None and len(head) >= 12:
+                            self.close_connection = True
+                            self._send_error_json(415, "unsupported_media_type")
+                            return
+                    fh.write(chunk)
+                    total += len(chunk)
+                    remaining -= len(chunk)
+                if ext is None:
+                    ext = _detect_image_ext(head)
+                if ext is None:
+                    self.close_connection = True
+                    self._send_error_json(415, "unsupported_media_type")
+                    return
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, dest)
+            upload_id = f"{uuid.uuid4().hex}.{ext}"
+            os.replace(tmp, self.server.uploads_dir / upload_id)
         except OSError:
+            self.close_connection = True
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             self._send_error_json(500, "upload_write_failed")
             return
-        self._send_json(200, {"upload_id": upload_id, "bytes": len(raw)})
+        self._send_json(200, {"upload_id": upload_id, "bytes": total})
 
     # ----------------------------------------------------------------- outputs
     def _handle_output(self, filename: str):
-        if not filename or "/" in filename or not OUTPUT_NAME_RE.fullmatch(filename):
+        if not filename or ".." in filename or "/" in filename or "\\" in filename or not OUTPUT_NAME_RE.fullmatch(filename):
             self._send_error_json(400, "invalid_filename")
             return
         output_root = self.server.output_dir
@@ -843,14 +1074,14 @@ class Magi2Handler(BaseHTTPRequestHandler):
             size = os.fstat(fh.fileno()).st_size
             range_header = self.headers.get("Range")
             parsed_range = _parse_range_header(range_header, size) if range_header else None
-            if parsed_range == "unsat":
+            if parsed_range in ("unsat", "invalid"):
                 self._send_json(
                     416,
                     {"ok": False, "error": "range_not_satisfiable"},
                     extra_headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"},
                 )
                 return
-            if parsed_range in (None, "invalid"):
+            if parsed_range is None:
                 start = 0
                 length = size
                 status_code = 200
@@ -866,6 +1097,8 @@ class Magi2Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(length))
             if content_range is not None:
                 self.send_header("Content-Range", content_range)
+            if filename.endswith((".json", ".md")):
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             if self._head_only:
@@ -875,6 +1108,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
             while remaining > 0:
                 chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
                 if not chunk:
+                    self.close_connection = True
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
@@ -1029,6 +1263,8 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
       <div>
         <label for="resolution">Resolution</label>
         <select id="resolution">
+          <option value="352p">352p</option>
+          <option value="480p">480p</option>
           <option value="540p">540p</option>
           <option value="720p" selected>720p</option>
         </select>
@@ -1110,11 +1346,11 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
   const $ = (id) => document.getElementById(id);
   const TERMINAL = ['done', 'cancelled', 'failed'];
   const PRESET_DEFAULTS = {
-    quality: {resolution: '720p', steps: 50},
-    balanced: {resolution: '720p', steps: 30},
+    quality: {resolution: '720p', steps: 16},
+    balanced: {resolution: '720p', steps: 16},
     fast: {resolution: '540p', steps: 16},
-    turbo: {resolution: '540p', steps: 8},
-    draft: {resolution: '540p', steps: 4}
+    turbo: {resolution: '540p', steps: 16},
+    draft: {resolution: '540p', steps: 12}
   };
   const state = {
     apiKey: sessionStorage.getItem('magi2_api_key') || '',
@@ -1122,7 +1358,8 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
     uploadId: null,
     uploadUrl: null,
     jobId: null,
-    jobSteps: 30,
+    jobSteps: 16,
+    maxUploadMb: 25,
     events: null,
     lastStatus: null
   };
@@ -1249,6 +1486,9 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
       const vram = (typeof w.vram_mib === 'number') ? String(Math.round(w.vram_mib)) : (w.vram_mib != null ? String(w.vram_mib) : '—');
       const queue = (typeof data.queue_depth === 'number') ? String(data.queue_depth) : '—';
       const cache = fmtCondCache(w.cond_cache);
+      if (typeof data.max_upload_mb === 'number' && data.max_upload_mb > 0) {
+        state.maxUploadMb = data.max_upload_mb;
+      }
       setHealth(label, base, vram, queue, cache, w.active_job || null);
     } catch (e) {
       setHealth('offline', 'offline', '—', '—', '—', null);
@@ -1303,8 +1543,8 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
       showError('Reference image must be PNG, JPEG, or WEBP.');
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      showError('Image exceeds the 25 MiB upload limit.');
+    if (file.size > state.maxUploadMb * 1024 * 1024) {
+      showError('Image exceeds the ' + state.maxUploadMb + ' MiB upload limit.');
       return;
     }
     if (state.uploadUrl) URL.revokeObjectURL(state.uploadUrl);
@@ -1340,7 +1580,7 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
     $('uploadPreview').removeAttribute('src');
     $('clearImage').hidden = true;
     fileInput.value = '';
-    $('dropText').textContent = 'Drop reference image (PNG/JPG/WEBP) or click to browse';
+    $('dropText').textContent = 'Drop reference image (PNG/JPG/WEBP, max ' + state.maxUploadMb + ' MiB) or click to browse';
   });
 
   function collectFormPayload() {
@@ -1431,7 +1671,10 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
     const eta = pickNum(st, ['eta_s', 'eta_seconds', 'eta']);
     $('statEta').textContent = eta !== null ? fmtDuration(eta) : '—';
 
-    let hits = pickNum(st, ['cache_hits', 'cache_hit_count', 'cache_hits_total']);
+    let hits = pickNum(st, ['hit_count', 'cache_hits', 'cache_hit_count', 'cache_hits_total']);
+    if (hits === null && st.cache_stats && typeof st.cache_stats === 'object') {
+      hits = pickNum(st.cache_stats, ['total_skips', 'hits', 'total']);
+    }
     if (hits === null && st.cache && typeof st.cache === 'object') hits = pickNum(st.cache, ['hits', 'total']);
     if (hits === null && typeof st.cache_hit === 'boolean') hits = st.cache_hit ? 1 : 0;
     $('statCache').textContent = hits !== null ? String(Math.round(hits)) : '—';
@@ -1497,6 +1740,22 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
 
     const es = new EventSource(withToken('/api/jobs/' + encodeURIComponent(jobId) + '/events'));
     state.events = es;
+    let esErrors = 0;
+    es.onopen = function() { esErrors = 0; };
+    es.onerror = function() {
+      esErrors += 1;
+      if (esErrors >= 3) {
+        es.close();
+        if (state.events === es) state.events = null;
+        $('jobState').textContent = 'disconnected';
+        $('jobState').className = 'pill danger';
+        $('jobError').textContent = 'Live updates disconnected. Refresh the page to reconnect.';
+        $('jobError').hidden = false;
+      } else {
+        $('jobState').textContent = 'reconnecting';
+        $('jobState').className = 'pill warn';
+      }
+    };
     es.onmessage = function(ev) {
       let st;
       try { st = JSON.parse(ev.data); } catch (e) { return; }
@@ -1608,7 +1867,7 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
       let openLink = '';
       if (stateName === 'done' && jobId) {
         const url = withToken('/api/outputs/' + encodeURIComponent(jobId) + '.mp4');
-        openLink = '<a class="small-btn link" href="' + esc(url) + '" target="_blank" rel="noopener">Open</a>';
+        openLink = '<a class="small-btn link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open</a>';
       }
       el.innerHTML =
         '<div class="history-top">' +
@@ -1644,6 +1903,7 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
   });
   selectPreset('balanced', true);
   $('aspect').value = '16:9';
+  $('dropText').textContent = 'Drop reference image (PNG/JPG/WEBP, max ' + state.maxUploadMb + ' MiB) or click to browse';
   pollHealth();
   setInterval(pollHealth, 3000);
   loadHistory();
@@ -1665,15 +1925,30 @@ def create_server(
     allow_local_paths=False,
 ) -> ThreadingHTTPServer:
     queue_path = Path(queue_dir).expanduser().resolve()
-    out_path = Path(output_dir).expanduser().resolve() if output_dir else (queue_path / "out")
+    out_path = (Path(output_dir).expanduser() if output_dir else (queue_path / "out")).resolve()
     pending_dir = queue_path / "pending"
     done_dir = queue_path / "done"
     failed_dir = queue_path / "failed"
     status_dir = queue_path / "status"
     cancel_dir = queue_path / "cancel"
+    running_dir = queue_path / "running"
     uploads_dir = queue_path / "uploads"
-    for d in (pending_dir, done_dir, failed_dir, status_dir, cancel_dir, uploads_dir, out_path):
+    for d in (pending_dir, done_dir, failed_dir, status_dir, cancel_dir, running_dir, uploads_dir, out_path):
         d.mkdir(parents=True, exist_ok=True)
+
+    api_key = str(api_key or "")
+    allow_local_paths = bool(allow_local_paths)
+    if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
+        print(
+            "[magi2-http] WARNING: bound to non-loopback address without --api-key; "
+            "API endpoints are unauthenticated",
+            file=sys.stderr,
+            flush=True,
+        )
+        if allow_local_paths:
+            raise ValueError(
+                "refusing to start: non-loopback host with --allow-local-paths and no --api-key"
+            )
 
     server = Magi2HTTPServer((host, int(port)), Magi2Handler)
     server.daemon_threads = True
@@ -1685,11 +1960,13 @@ def create_server(
     server.failed_dir = failed_dir
     server.status_dir = status_dir
     server.cancel_dir = cancel_dir
+    server.running_dir = running_dir
     server.uploads_dir = uploads_dir.resolve()
-    server.api_key = str(api_key or "")
-    server.api_key_bytes = server.api_key.encode("utf-8")
+    server.api_key = api_key
+    server.api_key_bytes = api_key.encode("utf-8")
     server.max_upload_bytes = max(0, int(max_upload_mb)) * 1024 * 1024
-    server.allow_local_paths = bool(allow_local_paths)
+    server.max_pending_jobs = max(1, int(os.environ.get("MAGI2_HTTP_MAX_PENDING", str(MAX_PENDING_JOBS))))
+    server.allow_local_paths = allow_local_paths
     server.start_time = time.time()
     return server
 
@@ -1705,15 +1982,19 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-local-paths", action="store_true")
     args = ap.parse_args(argv)
 
-    server = create_server(
-        args.queue_dir,
-        output_dir=args.output_dir or None,
-        host=args.host,
-        port=args.port,
-        api_key=args.api_key,
-        max_upload_mb=args.max_upload_mb,
-        allow_local_paths=args.allow_local_paths,
-    )
+    try:
+        server = create_server(
+            args.queue_dir,
+            output_dir=args.output_dir or None,
+            host=args.host,
+            port=args.port,
+            api_key=args.api_key,
+            max_upload_mb=args.max_upload_mb,
+            allow_local_paths=args.allow_local_paths,
+        )
+    except ValueError as exc:
+        print(f"[magi2-http] {exc}", file=sys.stderr, flush=True)
+        return 2
 
     def _handle_signal(signum, frame):
         threading.Thread(target=server.shutdown, daemon=True).start()

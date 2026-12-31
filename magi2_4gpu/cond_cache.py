@@ -11,6 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import time
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -28,20 +31,40 @@ def _safe_segment(s: str) -> str:
 
 
 def _model_fingerprint(path: Union[str, Path, None]) -> str:
-    """Hash (size, int(mtime)) of a model file/dir when it exists."""
+    """Hash a model file or directory tree deterministically (relative path, size, mtime_ns)."""
     h = hashlib.sha256()
     if path is None or str(path) == "":
         h.update(b"missing")
         return h.hexdigest()
     p = Path(path)
     try:
-        st = p.stat()
-        h.update(f"model:{p.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
-        if p.is_dir():
-            for child in sorted(p.iterdir()):
-                if child.is_file():
-                    cs = child.stat()
-                    h.update(f"|{child.name}:{cs.st_size}:{int(cs.st_mtime)}".encode("utf-8"))
+        if p.is_file():
+            st = p.stat()
+            h.update(f"file:{p.name}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+            return h.hexdigest()
+        if not p.is_dir():
+            h.update(b"missing")
+            return h.hexdigest()
+        h.update(f"dir:{p.name}".encode("utf-8"))
+        skip_dirs = {"__pycache__", ".git"}
+        entries: list[tuple[str, int, int]] = []
+        for root, dirs, files in os.walk(p):
+            dirs[:] = sorted(
+                d for d in dirs if d not in skip_dirs and not d.startswith(".")
+            )
+            root_p = Path(root)
+            for fn in sorted(files):
+                if fn.startswith(".") or fn.endswith(".tmp"):
+                    continue
+                fp = root_p / fn
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                rel = fp.relative_to(p).as_posix()
+                entries.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+        for rel, size, mtime_ns in sorted(entries):
+            h.update(f"|{rel}:{size}:{mtime_ns}".encode("utf-8"))
     except OSError:
         h.update(b"missing")
     return h.hexdigest()
@@ -61,16 +84,59 @@ def _file_sha256(path: Union[str, Path, None]) -> str:
                 if not chunk:
                     break
                 h.update(chunk)
-    except OSError:
-        h.update(b"missing")
+    except OSError as e:
+        # Distinct error tag per unreadable path/error type so two different
+        # unreadable files can never collide with each other or with "missing".
+        h.update(f"err:{type(e).__name__}:{os.path.abspath(str(p))}".encode("utf-8"))
     return h.hexdigest()
+
+
+def _canonicalize_json(obj: Any) -> Any:
+    """Convert arbitrary Python objects to a deterministic JSON-safe structure (no pointers)."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_json(v) for v in obj]
+    if isinstance(obj, dict):
+        return {
+            str(k): _canonicalize_json(obj[k])
+            for k in sorted(obj.keys(), key=lambda x: str(x))
+        }
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict):
+        return {
+            "__type__": type(obj).__qualname__,
+            **{
+                str(k): _canonicalize_json(d[k])
+                for k in sorted(d.keys(), key=lambda x: str(x))
+            },
+        }
+    r = repr(obj)
+    if "0x" in r:
+        return {"__type__": type(obj).__qualname__}
+    return {"__type__": type(obj).__qualname__, "__repr__": r}
 
 
 def _canonical(obj: Any) -> str:
     try:
-        return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+        return json.dumps(
+            _canonicalize_json(obj), sort_keys=True, separators=(",", ":")
+        )
     except Exception:
-        return repr(obj)
+        return type(obj).__qualname__
+
+
+def _clone_to_cpu(obj: Any) -> Any:
+    """Recursively detach + clone tensors onto CPU so cached payloads are immutable."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _clone_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_clone_to_cpu(v) for v in obj)
+    return obj
 
 
 class ConditionCache:
@@ -97,7 +163,13 @@ class ConditionCache:
             pass
 
     # ------------------------------------------------------------------ keys
-    def text_key(self, model_path: Union[str, Path, None], prompt_norm: str, groups: Any) -> str:
+    def text_key(
+        self,
+        model_path: Union[str, Path, None],
+        prompt_norm: str,
+        groups: Any,
+        tokenizer_dir: Optional[Union[str, Path]] = None,
+    ) -> str:
         h = hashlib.sha256()
         h.update(b"text|")
         h.update(_model_fingerprint(model_path).encode("ascii"))
@@ -105,6 +177,9 @@ class ConditionCache:
         h.update(str(prompt_norm).encode("utf-8"))
         h.update(b"|")
         h.update(_canonical(groups).encode("utf-8"))
+        if tokenizer_dir is not None and str(tokenizer_dir) != "":
+            h.update(b"|tok|")
+            h.update(_model_fingerprint(tokenizer_dir).encode("ascii"))
         return h.hexdigest()
 
     def image_key(
@@ -130,6 +205,7 @@ class ConditionCache:
         extra: str = "",
     ) -> str:
         h = hashlib.sha256()
+        h.update(b"ref|")
         h.update(_safe_segment(kind).encode("ascii"))
         h.update(b"|")
         h.update(_model_fingerprint(model_path).encode("ascii"))
@@ -137,6 +213,28 @@ class ConditionCache:
         h.update(_file_sha256(media_path).encode("ascii"))
         h.update(b"|")
         h.update(str(extra).encode("utf-8"))
+        return h.hexdigest()
+
+    def audio_key(
+        self,
+        model_path: Union[str, Path, None],
+        media_path: Union[str, Path, None],
+        kind: str = "ref_audio",
+        extra: str = "",
+        audio_stats_path: Optional[Union[str, Path]] = None,
+    ) -> str:
+        h = hashlib.sha256()
+        h.update(b"audio|")
+        h.update(_safe_segment(kind).encode("ascii"))
+        h.update(b"|")
+        h.update(_model_fingerprint(model_path).encode("ascii"))
+        h.update(b"|")
+        h.update(_file_sha256(media_path).encode("ascii"))
+        h.update(b"|")
+        h.update(str(extra).encode("utf-8"))
+        if audio_stats_path is not None and str(audio_stats_path) != "":
+            h.update(b"|stats|")
+            h.update(_model_fingerprint(audio_stats_path).encode("ascii"))
         return h.hexdigest()
 
     # --------------------------------------------------------------- storage
@@ -148,7 +246,7 @@ class ConditionCache:
         if ck in self._mem:
             self._mem.move_to_end(ck)
             self.hits += 1
-            return self._mem[ck]
+            return _clone_to_cpu(self._mem[ck])
         p = self._path(kind, key)
         if p.is_file():
             try:
@@ -161,9 +259,13 @@ class ConditionCache:
                     pass
                 self.misses += 1
                 return None
+            try:
+                os.utime(p, None)
+            except OSError:
+                pass
             self._mem_put(ck, value)
             self.hits += 1
-            return value
+            return _clone_to_cpu(value)
         self.misses += 1
         return None
 
@@ -177,13 +279,19 @@ class ConditionCache:
 
     def put(self, kind: str, key: str, value: Any) -> None:
         ck = (_safe_segment(kind), _safe_segment(key))
-        self._mem_put(ck, value)
+        payload = _clone_to_cpu(value)
+        self._mem_put(ck, payload)
+        if self.max_disk_bytes <= 0:
+            # RAM-only mode: never allow unbounded disk growth.
+            return
         p = self._path(kind, key)
-        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
+        tmp = p.with_name(
+            f".{p.stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             with tmp.open("wb") as f:
-                torch.save(value, f)
+                torch.save(payload, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, p)
@@ -193,38 +301,70 @@ class ConditionCache:
             except OSError:
                 pass
             return
-        self._evict_disk()
+        self._evict_disk(protect_path=p)
 
-    def _evict_disk(self) -> None:
-        if self.max_disk_bytes <= 0:
-            return
+    def _evict_disk(self, protect_path: Optional[Path] = None) -> None:
+        now = time.time()
         try:
-            files = [p for p in self.cache_dir.rglob("*.pt") if p.is_file()]
-            total = sum(p.stat().st_size for p in files)
-            if total <= self.max_disk_bytes:
-                return
-            target = self.max_disk_bytes * 0.85
-            files.sort(key=lambda p: p.stat().st_mtime)
-            for p in files:
-                if total <= target:
-                    break
+            for tmp in self.cache_dir.rglob("*.tmp"):
                 try:
-                    sz = p.stat().st_size
-                    p.unlink()
-                    total -= sz
+                    if now - tmp.stat().st_mtime > 3600:
+                        tmp.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    continue
         except OSError:
             pass
+        if self.max_disk_bytes <= 0:
+            return
+        entries: list[tuple[int, Path, int]] = []
+        try:
+            for p in self.cache_dir.rglob("*.pt"):
+                try:
+                    if not p.is_file():
+                        continue
+                    st = p.stat()
+                except OSError:
+                    continue
+                entries.append((int(st.st_mtime_ns), p, int(st.st_size)))
+        except OSError:
+            pass
+        total = sum(sz for _, _, sz in entries)
+        if total <= self.max_disk_bytes:
+            return
+        entries.sort(key=lambda e: (e[0], str(e[1])))
+        protect_resolved: Optional[Path] = None
+        if protect_path is not None:
+            try:
+                protect_resolved = Path(protect_path).resolve()
+            except OSError:
+                protect_resolved = Path(protect_path)
+        for _, p, sz in entries:
+            if total <= self.max_disk_bytes:
+                break
+            if protect_resolved is not None:
+                try:
+                    if p.resolve() == protect_resolved:
+                        continue
+                except OSError:
+                    if p == Path(protect_path):
+                        continue
+            try:
+                p.unlink()
+                total -= sz
+            except OSError:
+                continue
 
     def stats(self) -> dict:
         disk_entries = 0
         disk_bytes = 0
         try:
             for p in self.cache_dir.rglob("*.pt"):
-                if p.is_file():
-                    disk_entries += 1
-                    disk_bytes += p.stat().st_size
+                try:
+                    if p.is_file():
+                        disk_entries += 1
+                        disk_bytes += p.stat().st_size
+                except OSError:
+                    continue
         except OSError:
             pass
         return {

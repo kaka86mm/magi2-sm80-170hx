@@ -63,36 +63,56 @@ fi
 
 mkdir -p "$QUEUE_DIR" "$OUT_DIR"
 rm -f "$QUEUE_DIR/STOP"
+rm -f /dev/shm/magi2_dec_*.bin* 2>/dev/null || true
 
 HTTP_PID=""
 TORCH_PID=""
 CLEANED=0
 
+_wait_pid() {
+  local pid="$1" max_sec="$2" waited=0
+  while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt "$max_sec" ]]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
 cleanup() {
+  set +e
   local status="${1:-$?}"
   if [[ "$CLEANED" == "1" ]]; then
     return
   fi
   CLEANED=1
   trap - EXIT INT TERM
-  if [[ -n "$TORCH_PID" ]] && kill -0 "$TORCH_PID" 2>/dev/null; then
-    printf 'STOP\n' > "$QUEUE_DIR/STOP" 2>/dev/null || true
-    local waited=0
-    local timeout="${MAGI2_SHUTDOWN_TIMEOUT:-180}"
-    while kill -0 "$TORCH_PID" 2>/dev/null && [[ "$waited" -lt "$timeout" ]]; do
-      sleep 1
-      waited=$((waited + 1))
-    done
-    if kill -0 "$TORCH_PID" 2>/dev/null; then
-      kill -TERM "$TORCH_PID" 2>/dev/null || true
-    fi
-    wait "$TORCH_PID" 2>/dev/null || true
-  fi
+
+  # Stop HTTP first so no new jobs can be enqueued during worker drain.
   if [[ -n "$HTTP_PID" ]] && kill -0 "$HTTP_PID" 2>/dev/null; then
     kill -TERM "$HTTP_PID" 2>/dev/null || true
-    wait "$HTTP_PID" 2>/dev/null || true
+    if ! _wait_pid "$HTTP_PID" 5; then
+      kill -KILL "$HTTP_PID" 2>/dev/null || true
+      wait "$HTTP_PID" 2>/dev/null || true
+    fi
   fi
+
+  if [[ -n "$TORCH_PID" ]] && kill -0 "$TORCH_PID" 2>/dev/null; then
+    printf 'STOP\n' > "$QUEUE_DIR/STOP" 2>/dev/null || true
+    local timeout="${MAGI2_SHUTDOWN_TIMEOUT:-180}"
+    if ! _wait_pid "$TORCH_PID" "$timeout"; then
+      kill -TERM "$TORCH_PID" 2>/dev/null || true
+      if ! _wait_pid "$TORCH_PID" 10; then
+        kill -KILL "$TORCH_PID" 2>/dev/null || true
+      fi
+      wait "$TORCH_PID" 2>/dev/null || true
+    fi
+  fi
+
   rm -f "$QUEUE_DIR/STOP" 2>/dev/null || true
+  rm -f /dev/shm/magi2_dec_*.bin* 2>/dev/null || true
   exit "$status"
 }
 
@@ -108,7 +128,8 @@ HTTP_ARGS=(
   --max-upload-mb "$MAX_UPLOAD_MB"
 )
 if [[ -n "$API_KEY" ]]; then
-  HTTP_ARGS+=(--api-key "$API_KEY")
+  # Pass the secret via env only (never on the command line / ps aux).
+  export MAGI2_HTTP_API_KEY="$API_KEY"
 fi
 if [[ "${MAGI2_ALLOW_LOCAL_PATHS:-0}" == "1" ]]; then
   HTTP_ARGS+=(--allow-local-paths)
@@ -117,18 +138,37 @@ fi
 "$PYTHON_BIN" "$SCRIPT_DIR/serve_http.py" "${HTTP_ARGS[@]}" &
 HTTP_PID=$!
 
-"$TORCHRUN" --standalone --nproc_per_node="$NPROC" \
+RUN_ARGS=(
+  --serve-queue "$QUEUE_DIR"
+  --output "$OUT_DIR"
+  --models-root "$MODELS_DIR"
+  --preset "$MAGI2_PRESET"
+  --idle-unload-sec "$MAGI2_IDLE_UNLOAD_SEC"
+)
+if [[ -n "${MAGI2_IDLE_EXIT_SEC:-}" && "$MAGI2_IDLE_EXIT_SEC" =~ ^[0-9]+$ ]] && (( MAGI2_IDLE_EXIT_SEC > 0 )); then
+  RUN_ARGS+=(--idle-exit-sec "$MAGI2_IDLE_EXIT_SEC")
+fi
+
+env -u MAGI2_HTTP_API_KEY "$TORCHRUN" --standalone --nproc_per_node="$NPROC" \
   "$SCRIPT_DIR/run_4gpu.py" \
-  --serve-queue "$QUEUE_DIR" \
-  --output "$OUT_DIR" \
-  --models-root "$MODELS_DIR" \
+  "${RUN_ARGS[@]}" \
   "$@" &
 TORCH_PID=$!
 
 RC=0
 set +e
-wait "$TORCH_PID"
-RC=$?
+while kill -0 "$HTTP_PID" 2>/dev/null && kill -0 "$TORCH_PID" 2>/dev/null; do
+  sleep 1
+done
+if ! kill -0 "$TORCH_PID" 2>/dev/null; then
+  wait "$TORCH_PID"
+  RC=$?
+elif ! kill -0 "$HTTP_PID" 2>/dev/null; then
+  wait "$HTTP_PID"
+  RC=$?
+  if [[ "$RC" -eq 0 ]]; then
+    RC=1
+  fi
+fi
 set -e
-TORCH_PID=""
 exit "$RC"

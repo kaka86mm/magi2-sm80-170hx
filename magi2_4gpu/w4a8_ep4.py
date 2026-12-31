@@ -58,8 +58,9 @@ _BITS_BY_FORMAT = {
 
 _CACHE_PRESETS: dict[str, tuple[int, int, int, float, float, float, float, int]] = {
     # mode: (warmup_steps, tail_steps, max_consec, v_thr, a_thr, v_consec_scale, a_consec_scale, taylor_order)
-    # Fast: conservative 1st-order TaylorSeer; fixes v0.6 720p 0-HIT bug (natural 1-step h2 drift ~0.081-0.088).
-    "Fast": (4, 3, 1, 0.090, 0.105, 1.00, 1.00, 1),
+    # Fast: 2nd-order TaylorSeer (max_consec=1); Burst #2 proved order=2 adds +4.15 dB PSNR at 720p
+    # for identical 4 HITs while still fixing the v0.6 720p 0-HIT bug (1-step h2 drift ~0.081-0.088).
+    "Fast": (4, 3, 1, 0.090, 0.105, 1.00, 1.00, 2),
     # Turbo: 1st-order multi-skip cache with tighter audio consecutive guard.
     "Turbo": (3, 2, 2, 0.092, 0.108, 1.75, 1.55, 1),
     # Taylor: balanced 2nd-order TaylorSeer with cumulative multi-step anchor budget.
@@ -1032,6 +1033,7 @@ class DistributedW4A8Magi2:
                 f"Invalid cache_mode {mode!r}; expected 'Off' or one of {sorted(_CACHE_PRESETS)}"
             )
         self.cache_mode = mode
+        self._vram_cache_decision = None
 
     def get_cache_stats(self) -> dict:
         """v0.7 Track G1: expose per-job cache hits/skips for serve-queue reporting."""
@@ -4072,6 +4074,8 @@ class DistributedW4A8Magi2:
         ov_c = sm80_ext.sm80_cache_consec_scale()
         if ov_c > 0.0:
             v_cscale = ov_c
+            if a_cscale > v_cscale:
+                a_cscale = min(a_cscale, v_cscale)
         ov_a = sm80_ext.sm80_cache_audio_ratio()
         if ov_a > 0.0:
             a_thr = v_thr * ov_a
@@ -4708,7 +4712,7 @@ class DistributedW4A8Magi2:
             sm80_ext.ensure_lut_init(device)
             sm80_ext.get_cublas_pool(device)
             if parallel.world_size() == 4 and sm80_ext.sm80_a2a_enabled():
-                sess_id = parallel.broadcast_object(f"m2_{os.getpid()}_{int(time.time())}")
+                sess_id = parallel.broadcast_object(f"m2_{os.getpid()}_{time.time_ns()}")
                 if sm80_ext.init_dual_island_a2a(parallel.rank(), parallel.world_size(), device, sess_id):
                     holder._use_dual_island_a2a = True
                     orig_s2h, orig_h2s = parallel.seq_to_head, parallel.head_to_seq
