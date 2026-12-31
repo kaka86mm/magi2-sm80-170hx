@@ -3409,10 +3409,13 @@ def main():
     obj_f2._w4a8_last_main_mk = (256, 6144)
     obj_f2._sage_mask_cache = {}
     obj_f2._sage_mask_saved_step = {}
-    obj_f2._sage_mask_key = None
+    obj_f2._sage_mask_keys = {}
+    obj_f2._sage_mask_valid = 1024
+    obj_f2._hit_steps = []
+    obj_f2._last_step_was_hit = False
     obj_f2._sage_mask_cache[(0, 0)] = torch.zeros((4,), dtype=torch.uint8)
     obj_f2._sage_mask_saved_step[(0, 0)] = 7
-    obj_f2._sage_mask_key = (1024, 0.92, 16, 0, 4)
+    obj_f2._sage_mask_keys[(0, 0)] = (1024, 0.92, 16, 0, 4)
     obj_f2._pin_h2_slots = [None, None]
     obj_f2._pin_r_buf = None
     obj_f2._pin_h2_idx = 0
