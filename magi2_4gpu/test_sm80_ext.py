@@ -3507,33 +3507,40 @@ def main():
         _skip46._last_step_was_hit = False
         _skip46._use_i8_vram_cache = False
         _skip46._r_hist_i8 = []
-        _skip46._prev_h2_cpu = object()
-        _skip46._prev_r_cpu = object()
+        _x46 = torch.zeros(4, 16, dtype=torch.bfloat16, device=device)
+        _skip46._prev_h2_cpu = torch.zeros(4, 16, dtype=torch.bfloat16)
+        _skip46._prev_r_cpu = torch.zeros(4, 16, dtype=torch.bfloat16)
         _skip46._skip_moe_this_step = False
         _delta46 = [0.0, 0.0]
         _skip46._global_modality_rel_l1 = lambda x, p, c: (_delta46[0], _delta46[1])
         _v_thr46 = _presets_46["Taylor"][3]
         _v_cs46 = _presets_46["Taylor"][5]
         _a_cs46 = _presets_46["Taylor"][6]
-        # consec=0 uses base thresholds; consec=1 scales by v_cscale / a_cscale
-        _delta46[:] = [_v_thr46 * 1.5, 0.0]
-        assert _skip46._maybe_skip_moe(None, None) is not None
+        # consec=0 uses base thresholds (1.0x); consec=1 scales by v_cscale / a_cscale
+        _delta46[:] = [_v_thr46 * 1.05, 0.0]
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] consec=0 must reject >1.0x base v_thr"
+        _delta46[:] = [_v_thr46 * 0.9, 0.0]
+        assert _skip46._maybe_skip_moe(_x46, None) is not None, "[46] consec=0 must accept <=1.0x base v_thr"
         assert _skip46._consec_skips == 1
         _delta46[:] = [_v_thr46 * (_v_cs46 * 0.9), 0.0]
-        assert _skip46._maybe_skip_moe(None, None) is not None
+        assert _skip46._maybe_skip_moe(_x46, None) is not None, "[46] consec=1 must accept <=v_cscale*v_thr"
+        assert _skip46._consec_skips == 2
+        _skip46._consec_skips = 1
         _delta46[:] = [_v_thr46 * (_v_cs46 * 1.1), 0.0]
-        assert _skip46._maybe_skip_moe(None, None) is None, "[46] scaled v_thr must reject drift"
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] scaled v_thr must reject drift"
         _skip46._consec_skips = 1
         _delta46[:] = [0.0, _presets_46["Taylor"][4] * (_a_cs46 * 1.1)]
-        assert _skip46._maybe_skip_moe(None, None) is None, "[46] scaled a_thr must reject drift"
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] scaled a_thr must reject drift"
         os.environ["MAGI2_CACHE_CONSEC_SCALE"] = "1.5"
         _skip46._consec_skips = 1
         _delta46[:] = [_v_thr46 * 1.6, 0.0]
-        assert _skip46._maybe_skip_moe(None, None) is None, "[46] MAGI2_CACHE_CONSEC_SCALE must cap drift"
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] MAGI2_CACHE_CONSEC_SCALE must cap drift"
+        _delta46[:] = [0.0, _presets_46["Taylor"][4] * 1.55]
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] a_cscale must be clamped <= MAGI2_CACHE_CONSEC_SCALE"
         os.environ["MAGI2_CACHE_AUDIO_RATIO"] = "1.2"
         _skip46._consec_skips = 0
         _delta46[:] = [0.0, _v_thr46 * 1.3]
-        assert _skip46._maybe_skip_moe(None, None) is None, "[46] MAGI2_CACHE_AUDIO_RATIO must cap audio drift"
+        assert _skip46._maybe_skip_moe(_x46, None) is None, "[46] MAGI2_CACHE_AUDIO_RATIO must cap audio drift"
     finally:
         for _k_46, _v_46 in _env46_saved.items():
             if _v_46 is None:
