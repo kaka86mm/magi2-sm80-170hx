@@ -3507,7 +3507,7 @@ def main():
         _skip46._last_step_was_hit = False
         _skip46._use_i8_vram_cache = False
         _skip46._r_hist_i8 = []
-        _x46 = torch.zeros(4, 16, dtype=torch.bfloat16, device=device)
+        _x46 = torch.zeros(4, 16, dtype=torch.bfloat16, device=dev)
         _skip46._prev_h2_cpu = torch.zeros(4, 16, dtype=torch.bfloat16)
         _skip46._prev_r_cpu = torch.zeros(4, 16, dtype=torch.bfloat16)
         _skip46._skip_moe_this_step = False
@@ -3595,18 +3595,19 @@ def main():
             assert _buf_47 is not None and _buf_47.is_cuda and _buf_47.numel() > 0
         assert _dummy_47._sage_mask_valid == 2048
         # Changing top_p or loc_rad at fixed ctx.valid must invalidate _sage_mask_keys cleanly
+        # even at step=5 (where step-saved_step=1 < interval=2 would otherwise reuse mode=2).
         _k47 = (2, 0)
         assert _dummy_47._sage_mask_keys[_k47][1] == 0.92
-        _dummy_47._sage_mask_plan(_ctx_47, 2, 0, 24, 0.86, 16, 0)
-        assert _dummy_47._sage_mask_keys[_k47][1] == 0.86
-        assert _k47 not in _dummy_47._sage_mask_saved_step
+        _dummy_47._step_idx = 5
         _mode_47, _ = _dummy_47._sage_mask_plan(_ctx_47, 2, 0, 24, 0.86, 16, 0)
-        assert _mode_47 == 1, "[47] top_p change must force mask recompute"
-        _dummy_47._sage_mask_plan(_ctx_47, 2, 0, 24, 0.86, 8, 0)
-        assert _dummy_47._sage_mask_keys[_k47][2] == 8
-        assert _k47 not in _dummy_47._sage_mask_saved_step
+        assert _mode_47 == 1, "[47] top_p change must force mask recompute (mode=1, not reuse)"
+        assert _dummy_47._sage_mask_keys[_k47][1] == 0.86
+        assert _dummy_47._sage_mask_saved_step[_k47] == 5
+        _dummy_47._step_idx = 6
         _mode_47, _ = _dummy_47._sage_mask_plan(_ctx_47, 2, 0, 24, 0.86, 8, 0)
-        assert _mode_47 == 1, "[47] loc_rad change must force mask recompute"
+        assert _mode_47 == 1, "[47] loc_rad change must force mask recompute (mode=1, not reuse)"
+        assert _dummy_47._sage_mask_keys[_k47][2] == 8
+        assert _dummy_47._sage_mask_saved_step[_k47] == 6
     finally:
         for _k_47, _v_47 in _env47_saved.items():
             if _v_47 is None:
@@ -3674,11 +3675,12 @@ def main():
         assert _cc_fresh_48.get("text", _tk_48) is None, "[48] corrupt .pt must return None"
         assert not _pt_files_48[0].exists(), "[48] corrupt .pt must be cleaned up"
         # True disk LRU: budget ~2 entries; touching key 1 makes key 2 the eviction victim
-        _lru_dir_48 = _root_48 / "lru"
-        _cc_probe_48 = ConditionCache(str(_lru_dir_48), max_disk_gb=1.0)
+        _lru_probe_dir_48 = _root_48 / "lru_probe"
+        _cc_probe_48 = ConditionCache(str(_lru_probe_dir_48), max_disk_gb=1.0)
         _cc_probe_48.put("text", "lru_probe", {"t": torch.full((4096,), 0.0)})
-        _entry_bytes_48 = sum(p.stat().st_size for p in _lru_dir_48.rglob("*.pt"))
+        _entry_bytes_48 = sum(p.stat().st_size for p in _lru_probe_dir_48.rglob("*.pt"))
         assert 0 < _entry_bytes_48 < 200 * 1024, f"[48] unexpected entry size {_entry_bytes_48}"
+        _lru_dir_48 = _root_48 / "lru"
         _budget_gb_48 = (_entry_bytes_48 * 2.2) / (1024 ** 3)
         _cc_lru_48 = ConditionCache(str(_lru_dir_48), max_disk_gb=_budget_gb_48)
         for _i_48 in range(3):
