@@ -1,9 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470">
-  <rect width="1200" height="470" rx="12" fill="#0f172a"/>
-  <rect x="1" y="1" width="1198" height="468" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" width="1200" height="650">
+  <rect width="1200" height="650" rx="12" fill="#0f172a"/>
+  <rect x="1" y="1" width="1198" height="648" rx="11" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
   <text x="32" y="38" fill="#f8fafc" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="19" font-weight="700">4× CMP 170HX Dual-Island NV12 + 4-Slot Full-Duplex DMA All-to-All &amp; Overlap Architecture</text>
   <text x="32" y="58" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="12">CUDA_DEVICE_ORDER=PCI_BUS_ID · Auto-detected NV12 P2P + sysfs NUMA mbind · Zero CPU proxy threads</text>
+  <rect x="1072" y="18" width="96" height="26" rx="13" fill="#064e3b" stroke="#10b981"/>
+  <text x="1120" y="35" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,monospace" font-size="12" font-weight="700">v0.7.0</text>
 
   <!-- Island 0 -->
   <g transform="translate(32,80)">
@@ -31,7 +33,7 @@
     <text x="170" y="251" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Local D2H Write (0 QPI) + 1-Warp Flag64</text>
     <text x="170" y="268" text-anchor="middle" fill="#10b981" font-family="ui-monospace,monospace" font-size="11">s_d2h ∥ s_h2d Full-Duplex Copy Engines</text>
 
-    <text x="16" y="304" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">v0.6.0 · 105/105 0-Spill · 80 C ABI · 45/45 Tier-1</text>
+    <text x="16" y="304" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">v0.7.0 · 105/105 0-Spill · 80 C ABI · 50/50 Tier-1</text>
     <text x="16" y="322" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">F1 mixed A2A · F5b mask reuse · F2 offload</text>
     <text x="16" y="338" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">Ping-Pong async W_gu/W_dn unpack · 0 extra VRAM</text>
   </g>
@@ -46,11 +48,11 @@
     <text x="212" y="58" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="11" font-weight="700">⇄ Dual-Socket QPI Full-Duplex DMA (9.53 GB/s/GPU) ⇄</text>
     <text x="212" y="74" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">4-Slot Ev-Gated Pipeline · 1.41–1.43× vs NCCL (torch.equal)</text>
     <text x="212" y="90" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace,monospace" font-size="8.2">Track F1 Mixed A2A: video FP8 grp128, audio+text exact BF16</text>
-    <text x="212" y="103" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="8.2">Audio lag0_cos 0.9986 (540p h2s) · Audio 0.9900 (720p Tier-2)</text>
+    <text x="212" y="103" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="8.2">G2 Layer-Adaptive 2D Sparse: L8–33 0.86 (−102.8 ms/step)</text>
 
     <!-- Version pill -->
     <rect x="24" y="120" width="376" height="22" rx="6" fill="#0f172a" stroke="#10b981"/>
-    <text x="212" y="135" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">v0.6.0 · 105/105 0-Spill · 80 C ABI · 45/45 Tier-1</text>
+    <text x="212" y="135" text-anchor="middle" fill="#34d399" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700" textLength="352" lengthAdjust="spacingAndGlyphs">v0.7.0 · 105/105 0-Spill · 80 C ABI · 50/50 Tier-1</text>
 
     <!-- Attention callout -->
     <rect x="24" y="148" width="376" height="60" rx="6" fill="#0f172a" stroke="#38bdf8"/>
@@ -71,7 +73,7 @@
     <rect x="24" y="300" width="376" height="48" rx="6" fill="#0f172a" stroke="#a78bfa"/>
     <text x="34" y="314" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="8" font-weight="700">STAGE 4</text>
     <text x="34" y="327" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="7.8">/dev/shm M2ST BF16 4-GPU Strip VAE ∥ AudioVAE</text>
-    <text x="34" y="339" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="7.8">+ Streaming ffmpeg veryfast (5.8 s 540p · 8.1–8.8 s 720p)</text>
+    <text x="34" y="339" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="7.8">+ Streaming ffmpeg veryfast (5.6–6.3 s 540p · 8.1–8.9 s 720p)</text>
   </g>
 
   <!-- Island 1 -->
@@ -98,8 +100,30 @@
     <text x="170" y="251" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">Local D2H Write (0 QPI) + 1-Warp Flag64</text>
     <text x="170" y="268" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11">s_d2h ∥ s_h2d Full-Duplex Copy Engines</text>
 
-    <text x="16" y="304" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">v0.6.0 · 105/105 0-Spill · 80 C ABI · 45/45 Tier-1</text>
-    <text x="16" y="322" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">540p 52.1 s (2.72×) · 720p 118.3 s (d=2)</text>
-    <text x="16" y="338" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">720p Turbo 114.8 s (2.92×) · 0 retries</text>
+    <text x="16" y="304" fill="#7dd3fc" font-family="ui-monospace,monospace" font-size="9.5" font-weight="700">v0.7.0 · 105/105 0-Spill · 80 C ABI · 50/50 Tier-1</text>
+    <text x="16" y="322" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">540p 39.4 s Draft (3.60×) · 48.4 s Balanced</text>
+    <text x="16" y="338" fill="#64748b" font-family="ui-monospace,monospace" font-size="9">720p 86.4 s Turbo (3.88×) · 0 retries</text>
+  </g>
+
+  <!-- v0.7.0 New Layers -->
+  <g transform="translate(32,456)">
+    <rect width="556" height="174" rx="10" fill="#1e293b" stroke="#a78bfa"/>
+    <text x="18" y="26" fill="#c4b5fd" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="700">Control &amp; Serving Plane (v0.7 G3–G5)</text>
+    <text x="18" y="52" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="9.2">serve_http.py · Zero-Dep HTTP/SSE Studio + Range 206</text>
+    <text x="18" y="74" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">Atomic pending/ → running/ Queue · Live 4-Rank Cancel (4.75 s)</text>
+    <text x="18" y="96" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">cond_cache.py · SHA-256 CondCache HIT 0.02 s (&gt;500×)</text>
+    <text x="18" y="118" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">Skips Qwen3.5-27B + Wan2.2 VAE · Idle Unload 64.4 GiB → 8 MiB</text>
+    <text x="18" y="140" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="9.2">G4 Presets: quality / balanced / fast / turbo / draft</text>
+    <text x="18" y="160" fill="#64748b" font-family="ui-monospace,monospace" font-size="8.6">Zero external Python dependencies · 4-rank coordinated cancellation</text>
+  </g>
+  <g transform="translate(612,456)">
+    <rect width="556" height="174" rx="10" fill="#1e293b" stroke="#10b981"/>
+    <text x="18" y="26" fill="#34d399" font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="700">DiT Step Engine (v0.7 G1–G2)</text>
+    <text x="18" y="52" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="9.2">G1 Calibrated 2nd-Order TaylorSeer (720p): Fast 4 · Taylor 6 · Turbo 7 HITs</text>
+    <text x="18" y="74" fill="#6ee7b7" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">G2 Layer-Adaptive 2D Sparse (L8–33: 0.86, −102.8 ms/step)</text>
+    <text x="18" y="96" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">Per-layer _sage_mask_keys · Same-Boot ABBA 10A→10B→10C</text>
+    <text x="18" y="118" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="9.2">4,094.9 → 3,583.2 → 3,480.4 ms/step (1.177×)</text>
+    <text x="18" y="140" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="9.2" font-weight="700">105/105 Kernels (0-byte spill) | 80 C ABI | 50/50 Tier-1</text>
+    <text x="18" y="160" fill="#64748b" font-family="ui-monospace,monospace" font-size="8.6">Calibrated HIT schedules per preset · bit-exact sparse mask keys</text>
   </g>
 </svg>

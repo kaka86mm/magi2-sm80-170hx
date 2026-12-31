@@ -22,6 +22,10 @@ outputs/
 magi2_dec_*.bin
 magi2_dec_*.bin.tmp
 queue_dir/
+magi2_queue/
+cond_cache/
+.cond_cache/
+*.meta.json
 .env
 *.env
 venv/

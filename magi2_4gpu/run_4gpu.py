@@ -139,7 +139,7 @@ _PRESET_VALUE_OPTS: set[str] = {
     "--pe-api-key", "--pe-model", "--pe-reasoning-effort", "--pe-timeout",
     "--sage-top-p", "--sage-local-radius", "--a2a-i8", "--a2a-fp8-mixed",
     "--sage-mask-reuse-interval", "--sage-mask-reuse-start", "--serve-queue",
-    "--output", "--preset", "--cond-cache-dir", "--idle-unload-sec", "--idle-exit-sec",
+    "--output", "--preset", "--cond-cache-dir", "--cond-cache-max-gb", "--idle-unload-sec", "--idle-exit-sec",
 }
 
 
@@ -1700,6 +1700,7 @@ def main() -> int:
     ap.add_argument("--sage-layer-schedule", action="store_true", help="Enable layer-adaptive Sage sparsity (sets MAGI2_SAGE_LAYER_SCHEDULE=1)")
     ap.add_argument("--no-sage-layer-schedule", action="store_true", help="Disable layer-adaptive Sage sparsity (sets MAGI2_SAGE_LAYER_SCHEDULE=0)")
     ap.add_argument("--cond-cache-dir", default=os.environ.get("MAGI2_COND_CACHE_DIR", ""), help="Condition cache directory (default: env MAGI2_COND_CACHE_DIR or auto)")
+    ap.add_argument("--cond-cache-max-gb", type=float, default=16.0, help="Max disk budget in GiB for condition cache (0 = RAM-only; default: 16.0)")
     ap.add_argument("--no-cond-cache", action="store_true", help="Disable CPU/disk condition tensor cache")
     ap.add_argument("--save-meta", action="store_true", help="Write <output>.meta.json sidecar (auto-enabled in --serve-queue)")
     ap.add_argument("--idle-unload-sec", type=int, default=0, help="In --serve-queue, release DiT VRAM after N idle seconds")
@@ -1985,7 +1986,7 @@ def main() -> int:
         cc_dir = Path(args.cond_cache_dir).expanduser().resolve() if args.cond_cache_dir else (
             Path(args.serve_queue).expanduser().resolve() / ".cond_cache" if serve_mode else None
         )
-        cond_cache = ConditionCache(cc_dir)
+        cond_cache = ConditionCache(cc_dir, max_disk_gb=max(0.0, float(args.cond_cache_max_gb)))
 
     # Stage 1: Rank 0 encodes ALL jobs before DiT load (serve mode encodes per request)
     conds = None

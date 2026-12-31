@@ -1286,7 +1286,7 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
       </div>
       <div>
         <label for="steps">Steps</label>
-        <input type="number" id="steps" min="4" max="50" step="1" value="30">
+        <input type="number" id="steps" min="4" max="50" step="1" value="16">
       </div>
       <div>
         <label for="seed">Seed (-1 random)</label>
@@ -1831,7 +1831,7 @@ video{width:100%;max-height:420px;background:#020617;border:1px solid var(--bord
     submitJob(payload);
   }
   function promoteJob(job) {
-    const payload = jobToPayload(job, {preset: 'balanced', resolution: '720p', steps: 30});
+    const payload = jobToPayload(job, {preset: 'balanced', resolution: '720p', steps: 16});
     fillFormFromPayload(payload);
     submitJob(payload);
   }
@@ -1940,14 +1940,14 @@ def create_server(
     allow_local_paths = bool(allow_local_paths)
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
         print(
-            "[magi2-http] WARNING: bound to non-loopback address without --api-key; "
+            "[magi2-http] WARNING: bound to non-loopback address without MAGI2_HTTP_API_KEY; "
             "API endpoints are unauthenticated",
             file=sys.stderr,
             flush=True,
         )
         if allow_local_paths:
             raise ValueError(
-                "refusing to start: non-loopback host with --allow-local-paths and no --api-key"
+                "refusing to start: non-loopback host with --allow-local-paths and no MAGI2_HTTP_API_KEY"
             )
 
     server = Magi2HTTPServer((host, int(port)), Magi2Handler)

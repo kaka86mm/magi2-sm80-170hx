@@ -58,8 +58,8 @@ _BITS_BY_FORMAT = {
 
 _CACHE_PRESETS: dict[str, tuple[int, int, int, float, float, float, float, int]] = {
     # mode: (warmup_steps, tail_steps, max_consec, v_thr, a_thr, v_consec_scale, a_consec_scale, taylor_order)
-    # Fast: 2nd-order TaylorSeer (max_consec=1); Burst #2 proved order=2 adds +4.15 dB PSNR at 720p
-    # for identical 4 HITs while still fixing the v0.6 720p 0-HIT bug (1-step h2 drift ~0.081-0.088).
+    # Fast: 2nd-order TaylorSeer (max_consec=1); upgrading order=1->2 adds +6.32 dB PSNR at 720p
+    # (24.79 -> 31.11 dB) for identical 4 HITs while fixing v0.6's 720p 0-HIT bug (h2 drift ~0.081-0.088).
     "Fast": (4, 3, 1, 0.090, 0.105, 1.00, 1.00, 2),
     # Turbo: 1st-order multi-skip cache with tighter audio consecutive guard.
     "Turbo": (3, 2, 2, 0.092, 0.108, 1.75, 1.55, 1),

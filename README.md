@@ -8,23 +8,52 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
+  <img alt="Version" src="https://img.shields.io/badge/version-v0.7.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-105%2F105%20%7C%2080%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Model" src="https://img.shields.io/badge/model-MAGI--2%20(482B%2F27B%20W4A8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
 </p>
 
 <p align="center">
-  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>105/105 compiled kernels · 80 C ABI exports · 45/45 Tier-1 tests</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Async Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
-  <b>v0.6.0</b> pushes <b>540p 16-step denoise</b> from <code>141.7 s</code> → <code>97.6 s</code> (v0.1) → <code>79.7 s</code> (v0.2) → <code>73.6 s</code> (v0.3) → <code>72.6 s</code> (v0.4) → <code>69.8 s</code> (v0.5) to <b><code>68.9 s</code> Tier-1 Default</b> (<code>SSIM 0.9619 / 32.72 dB / Audio 0.9457</code>) / <b><code>61.9 s</code> Tier-2 Recommended</b> (<code>--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse</code>, <code>Audio 0.9986 / env 0.9998</code>) / <b><code>52.1 s</code> Tier-2 + <code>Taylor</code></b> (<b><code>2.06× / 2.29× / 2.72×</code> vs baseline</b>), and <b>720p I2V 16-step denoise</b> to <b><code>181.2 s</code> Tier-1 Default</b> (<code>34+1 Single-Slot</code>, <code>74.90 GiB</code> = <code>-1.71 GiB</code>, <b><code>0</code> allocator retries</b>, <code>SSIM 0.9675 / 31.83 dB / Audio 0.9947</code>) / <b><code>118.3 s</code> Tier-2 Recommended</b> (<code>0.81 s</code> GPU 4-buffer HIT ×4, <code>75.67 GiB</code> = <code>-0.95 GiB</code>, <b><code>0</code> retries</b>, <code>2.83×</code>) / <b><code>114.8 s</code> Tier-2 Turbo</b> (<code>--sage-dense-steps 1</code>, <b><code>2.92×</code></b> vs baseline), plus <b><code>5.7–6.2 s</code> (540p) / <code>8.1–8.8 s</code> (720p: <code>8.1 s</code> Tier-2 <code>d=2</code>, <code>8.4 s</code> Tier-2 <code>d=1</code>, <code>8.8 s</code> Tier-1 Fast) Stage 4 VAE decode</b>.
+  All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>105/105 compiled kernels · 80 C ABI exports · 50/50 Tier-1 tests</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Async Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  <b>v0.7.0</b> adds five optimization &amp; UX tracks (<b>G1–G5</b>): calibrated step-aware 2nd-order TaylorSeer cache fixing v0.6's 720p <code>Fast</code> 0-HIT bug (v0.6 0-HIT: <code>181.2 s</code>, <code>SSIM 0.9675 / PSNR 31.83 dB / Audio 0.9947</code>; relaxed 1st-order <code>Fast</code>: 4 HITs <code>[6,8,10,12]</code> at <code>141.7 s</code> but <code>SSIM 0.9330 / PSNR 24.79 dB</code>; 2nd-order quadratic <code>Fast</code>: same 4 HITs at <code>139.4 s</code>, <b><code>-41.8 s</code></b> vs v0.6's 0-HIT run, <code>PSNR 24.79 → 31.11 dB</code> / <code>+6.32 dB</code>, <code>SSIM 0.9641</code>, <code>Audio 0.9929 / 0.9998</code>), layer-adaptive 2D block-sparse <code>--sage-layer-schedule</code> (<b><code>3,480.4 ms</code></b> 540p ABBA, <b><code>1.177×</code></b> vs <code>10A</code>, <code>44.1 s</code> 540p <code>fast</code> / <code>99.0 s</code> 720p <code>fast</code>), content-addressed condition cache (<code>0.01–0.03 s</code> warm HIT, <b><code>&gt;500×</code></b> vs <code>8–21 s</code> cold), one-flag presets <code>quality/balanced/fast/turbo/draft</code> + <code>--save-meta</code> sidecars + synchronized 4-rank cooperative cancel (<b><code>4.75 s</code></b>), and a zero-dependency HTTP+SSE <b>MAGI-2 Studio</b> daemon with idle VRAM unload (<b><code>65,953 MiB → 8 MiB</code></b> per GPU). End-to-end 720p I2V hits <b><code>139.4 s</code> (<code>2.40×</code>) / <code>101.7 s</code> (<code>3.29×</code>) / <code>99.0 s</code> (<code>3.38×</code>) / <code>86.4 s</code> (<code>3.88×</code>)</b> across <code>quality/balanced/fast/turbo</code>, and 540p T2V hits <b><code>48.4 s</code> (<code>2.93×</code>) / <code>44.1 s</code> (<code>3.21×</code>) / <code>40.6 s</code> (<code>3.49×</code>) / <code>39.4 s</code> (<code>3.60×</code>)</b> (<code>draft</code> 12-step), with Stage 4 decode <code>5.6–6.3 s</code> (540p) / <code>8.1–8.9 s</code> (720p).<br/>
+  <b>v0.6.0</b> pushed <b>540p 16-step denoise</b> from <code>141.7 s</code> → <code>97.6 s</code> (v0.1) → <code>79.7 s</code> (v0.2) → <code>73.6 s</code> (v0.3) → <code>72.6 s</code> (v0.4) → <code>69.8 s</code> (v0.5) to <b><code>68.9 s</code> Tier-1 Default</b> (<code>SSIM 0.9619 / 32.72 dB / Audio 0.9457</code>) / <b><code>61.9 s</code> Tier-2 Recommended</b> (<code>--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse</code>, <code>Audio 0.9986 / env 0.9998</code>) / <b><code>52.1 s</code> Tier-2 + <code>Taylor</code></b> (<b><code>2.06× / 2.29× / 2.72×</code> vs baseline</b>), and <b>720p I2V 16-step denoise</b> to <b><code>181.2 s</code> Tier-1 Default</b> (<code>34+1 Single-Slot</code>, <code>74.90 GiB</code> = <code>-1.71 GiB</code>, <b><code>0</code> allocator retries</b>, <code>SSIM 0.9675 / 31.83 dB / Audio 0.9947</code>) / <b><code>118.3 s</code> Tier-2 Recommended</b> (<code>0.81 s</code> GPU 4-buffer HIT ×4, <code>75.67 GiB</code> = <code>-0.95 GiB</code>, <b><code>0</code> retries</b>, <code>2.83×</code>) / <b><code>114.8 s</code> Tier-2 Turbo</b> (<code>--sage-dense-steps 1</code>, <b><code>2.92×</code></b> vs baseline), plus <b><code>5.7–6.2 s</code> (540p) / <code>8.1–8.8 s</code> (720p: <code>8.1 s</code> Tier-2 <code>d=2</code>, <code>8.4 s</code> Tier-2 <code>d=1</code>, <code>8.8 s</code> Tier-1 Fast) Stage 4 VAE decode</b>.
 </p>
 
 ---
 
 ## Highlights & Key Engineering Wins
 
+### v0.7.0: Five Optimization & UX Tracks (G1–G5) — Calibrated 2nd-Order TaylorSeer, Layer-Adaptive 2D Sparsity, Condition Cache, One-Flag Presets & Zero-Dependency MAGI-2 Studio
+
+- **3-TU Zero-Spill SM80 C++ Engine (`105/105` compiled SM80 entry kernels · `80` C ABI exports · `50/50` Tier-1 tests · `0 bytes stack / 0 bytes spill / 0 bytes lmem`, frozen from v0.6.0)**:
+  - `test_sm80_ext.py` passes `50/50`; all `105/105` kernels remain 0-byte spill / 0-byte lmem on `nvcc 12.4` for `sm_80`.
+- **Track G1 — Calibrated Step-Aware 2nd-Order TaylorSeer Cache**:
+  - Introduces cumulative anchor-scaled consecutive-skip drift budgets (`v_consec_scale`, `a_consec_scale`, `MAGI2_CACHE_CONSEC_SCALE`, `MAGI2_CACHE_AUDIO_RATIO`) and dynamic `holder.set_cache_mode()` per-job switching.
+  - Relaxes `Fast` from v0.6's flat `0.075` threshold (which gave **0 HITs** at 720p because MAGI-2's natural 1-step `h2` drift is `0.081–0.088`) to `v_thr=0.090, a_thr=0.105`; with **1st-order** linear extrapolation this unlocked 4 HITs (`[6, 8, 10, 12]`, `141.7 s`) but lagged motion (`SSIM 0.9330 / PSNR 24.79 dB`). Upgrading `Fast` to **2nd-order quadratic TaylorSeer (`order=2, max_consec=1`)** jumps PSNR by **`+6.32 dB`** (`24.79 → 31.11 dB`, `SSIM 0.9330 → 0.9641`, `Audio lag0=0.9929 / env20ms=0.9998`, matching uncached Flash H8 visually) at the **exact same 4 HITs (`139.4 s`)** — cutting **`-41.8 s`** vs v0.6's 0-HIT `181.2 s` at near-identical quality (`31.11` vs `31.83 dB`).
+  - Calibrated `Taylor` (`balanced`) beats v0.6 Tier-2 in **BOTH speed AND fidelity**: 720p `118.3 s → 101.7 s` (`-16.6 s`) with `SSIM 0.9336 → 0.9457` and `PSNR 26.08 → 28.89 dB` (`+2.81 dB`, `Audio 0.9917 / 0.9995`); 540p `52.1 s → 48.4 s` (`-3.7 s`) with `SSIM 0.8966 / 27.23 dB` (`Audio 0.8663 / 0.9943`).
+  - `TaylorTurbo` (`turbo`) unlocks up to 7/16 skipped steps: 720p **`86.4 s`** (**`3.88x`** vs `335 s` baseline, `SSIM 0.9026 / 24.22 dB / Audio 0.9720`), 540p **`40.6 s`** (**`3.49x`** vs `141.7 s` baseline).
+- **Track G2 — Layer-Adaptive 2D Block-Sparse (`--sage-layer-schedule`, `MAGI2_SAGE_LAYER_SCHEDULE=1`)**:
+  - Applies tighter sparsity (`top_p=0.86, local_radius=12`) to middle layers `8..33` while keeping outer structure/detail layers (`0..7` and `34..39`) at full `top_p=0.92, local_radius=16`.
+  - Adds per-layer `_sage_mask_keys` invalidation so heterogeneous per-layer `top_p`/`local_radius` coexists cleanly with Track F5b mask reuse (`--sage-mask-reuse`) without cross-layer mask thrashing.
+  - Same-boot 4-GPU 540p ABBA (`10B → 10C`): **`-102.8 ms/step`** (`3,583.2 → 3,480.4 ms`, **`1.177x`** vs T1, `attn_total 1,618.9 → 1,510.8 ms`, `cos_v=0.9958 / cos_a=0.9956`). Powers sub-45s 540p (`44.1 s`) and sub-100s 720p (`99.0 s`, `SSIM 0.9256 / 27.33 dB`) in `--preset fast`!
+- **Track G3 — Content-Addressed Condition Cache (`magi2_4gpu/cond_cache.py`, `--cond-cache-dir`)**:
+  - SHA-256 content-addressed RAM LRU + atomic disk `.pt` persistence keyed by prompt, `tokenizer_dir`, `reference_groups`, image/audio file SHA-256, `audio_stats_path`, dimensions, and recursive model fingerprint.
+  - Features `.detach().cpu().clone()` immutability, `os.utime` true disk LRU eviction, corrupt-file auto-recovery, and `max_disk_gb=0` RAM-only mode.
+  - On cache HIT, skips loading **BOTH** `Qwen3.5-27B` AND `Wan2.2_VAE` (`8–21 s → 0.01–0.03 s`, **`>500x`** encoding speedup!).
+- **Track G4 — One-Flag Presets, Metadata Sidecars & 4-Rank Cooperative Cancel**:
+  - `--preset {quality,balanced,fast,turbo,draft}` with clean CLI override precedence (`--no-sage-sparse`, `--no-sage-mask-reuse`, `--no-sage-layer-schedule`, `--steps`, `--cache-mode`, etc.).
+  - `--save-meta` writes atomic `<output>.meta.json` sidecars (`version`, `preset`, `cache_mode`, `denoise_s`, `decode_s`, `wall_s`, `peak_vram_gib`, `cache_hits`, `hit_steps`, `cond_cache_hit`).
+  - Synchronized 4-rank cooperative cancellation (`synchronize + broadcast_object` across claim, encode, pre-step-0, every denoise step, and pre-decode): verified live abort in **`4.75 s` (`<=1 step`)** at Step 4/16 with clean cache reset and zero rank hang.
+- **Track G5 — Zero-Dependency Production HTTP + SSE + MAGI-2 Studio & Idle VRAM Auto-Unload**:
+  - `magi2_4gpu/serve_http.py` (pure Python stdlib `ThreadingHTTPServer`, zero external dependencies) + `magi2_4gpu/serve_4gpu.sh` single-command launcher.
+  - Built-in dark-theme **MAGI-2 Studio** web UI (`GET /`): live SSE progress, Cache HIT telemetry, History gallery, **Re-roll Seed**, **Promote to 720p Balanced**, streaming image upload with magic-byte validation (`POST /api/uploads`), HTTP `206 Range` MP4 playback (`-movflags +faststart`), atomic `pending/ → running/` claim + live running-job cancel (`POST /api/jobs/<id>/cancel`).
+  - Production security hardening: env-only `MAGI2_HTTP_API_KEY` (never exposed in `ps aux`), `hmac.compare_digest` auth, `?token=` restricted to read-only `GET`/`HEAD` SSE & outputs with log redaction, `Origin`/`Sec-Fetch-Site` CSRF guard + strict `Content-Type: application/json`, `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer`, socket timeout + 64-client SSE concurrency cap, and bounded `SIGTERM → SIGKILL` + `/dev/shm` cleanup.
+  - `--idle-unload-sec` / `--idle-exit-sec`: automatically releases 4-GPU W4A8 DiT VRAM while idle (verified **`65,953 MiB → 8 MiB` per GPU** after 20s idle, returning to `0 MiB` on `SIGTERM` exit) and reloads transparently on the next job.
+
 ### v0.6.0: Ping-Pong Async <code>W_gu/W_dn</code> Unpack, Track F1 Modality-Aware Mixed-Precision A2A, Track F2 Single-Slot Persistent Offload, Track F5b Sparse Mask Reuse, Track F5a <code>--sage-dense-steps 1</code>
 
-- **3-TU Zero-Spill SM80 C++ Engine (`105/105` compiled SM80 entry kernels · `80` C ABI exports · `45/45` Tier-1 tests · `0 bytes stack / 0 bytes spill / 0 bytes lmem`)**:
+- **3-TU Zero-Spill SM80 C++ Engine (`105/105` compiled SM80 entry kernels · `80` C ABI exports · `45/45` Tier-1 tests (at v0.6.0) · `0 bytes stack / 0 bytes spill / 0 bytes lmem`)**:
   - All v0.6 kernels pass `build_sm80_ext.sh`'s hard zero-spill/zero-lmem gate on `nvcc 12.4` for `sm_80`; the `80` C ABI exports are `55` in `magi2_sm80_ext.cu` + `18` in `magi2_moe_int8.cu` + `7` in `magi2_sage_attn.cu`.
 - **Ping-Pong Async `W_gu` + `W_dn` Unpack (`MAGI2_MOE_ASYNC_UNPACK=1`, default ON in v0.6.0; opt-out `--no-moe-async-unpack`)**:
   - Overlaps `unpack(W_dn[bi])` with `W_gu[bi]` AND `unpack(W_gu[bi+1])` with `W_dn[bi]` on a dedicated `_unpack_stream` (`_ev_unpack_start/done`, `_ev_gu_free/done`).
@@ -98,7 +127,7 @@
   - Splits single-clip 720p (`>= 40K` tokens, or `--parallel-single-decode` for 540p) into 4 overlapping horizontal strips decoded across all 4 GPUs in parallel with partition-of-unity vertical feathering (`8.3–8.9 s` at v0.3, zero visible seam artifacts).
   - `--serve-queue <dir>` keeps `30/36` MoE layers VRAM-resident (`61.82 GiB/GPU`, `peak_vram = 66.91 GiB` steady across back-to-back jobs, zero VRAM leak, warm text encode `3.9 s`) and exits cleanly to `0 MiB` on `STOP` or `SIGTERM`.
 
-### v0.2.0 & v0.1.0 Foundation (All Preserved in v0.6.0)
+### v0.2.0 & v0.1.0 Foundation (All Preserved in v0.7.0)
 
 - **Track B1 — 2-CTA/SM W4A8 INT8 MoE (`334 TOPS` `W_down`, default ON)**:
   - SM80 PTX `m16n8k32` `BM=128×BN=128` 3-stage fused Gate/Up+SwiGLU7 + `BM=64×BN=256` 2-CTA/SM `W_down` (`126` regs, `0 B` spill, `0.244 ms / 334 TOPS` in microbench) + `uint4` W4A8→INT8 unpack (`1,466 GB/s`).
@@ -117,7 +146,15 @@
 > [!NOTE]
 > **Testbed & Methodology**: Dual-socket Intel Xeon E5-2687W v4 (48 threads, 512 GiB RAM) + **4× NVIDIA CMP 170HX 80GB** (`122/128/128/124` SMs, `79.30 GiB` usable HBM2e @ `1,949 GB/s`, `270 W` power limit, Dual-NV12 islands `{0,1}` on NUMA 0 and `{2,3}` on NUMA 1, `4× PCIe Gen3 x16`). `CUDA_DEVICE_ORDER=PCI_BUS_ID`, PyTorch `2.14.0+cu126`, `nvcc 12.4`, `36/36` MoE layers VRAM-resident at 540p (`34+1=35` single-slot at 720p). All numbers below are real live 4-GPU measurements with identical prompts and `seed=42`.
 
-### 0. v0.6.0 Same-Boot 4-GPU 540p ABBA Isolation Matrix (`9A–9H`, `valid=32,344, epb=32`)
+### 0. v0.7.0 Same-Boot 4-GPU 540p ABBA Matrix (`10A–10C`, `epb=32`, single step)
+
+| Configuration | Step 2 Wall | vs `10A` | `attn_total` | 40L Parity (`v_vid` / `v_aud` cos) |
+|---|---:|---:|---:|---|
+| `10A` v0.6 Tier-1 Default Ref | `4,094.9 ms` | `1.000×` | `2,148.9 ms` | Reference |
+| `10B` v0.6 Tier-2 Rec (Sparse `0.92` + `F1 h2s` + `F5b` mask reuse) | `3,583.2 ms` | `1.143×` (`-511.7 ms`) | `1,618.9 ms` | `0.9954 / 0.9967` |
+| `10C` `10B` + **v0.7 Track G2 `--sage-layer-schedule`** | **`3,480.4 ms`** | **`1.177×`** (`-102.8 ms` vs `10B`) | **`1,510.8 ms`** | **`0.9958 / 0.9956`** |
+
+### 0b. v0.6.0 Same-Boot 4-GPU 540p ABBA Isolation Matrix (`9A–9H`, `valid=32,344, epb=32`)
 
 | Configuration | Step 2 Wall | vs `9A` | `attn_total` | `moe_mlp` | `a2a_wait` | `peak_vram` | 40L Parity (`v_vid` / `v_aud` cos) |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -132,13 +169,37 @@
 
 > **Track F2 single-slot offload smoke** (`9A` with `--resident-moe-layers 34`): `peak_vram = 73.05 GiB` (`-1.70 GiB`), `cos = 0.9989 / 0.9997`; 540p stays `36/36` resident, while 720p uses `34+1 = 35` VRAM layers. Track F5b is 100% bit-exact (`torch.equal`) in Tier-1 `[43a]`, saves `-0.12 to -0.15 ms/chunk` (`[43b]`) and `-31.4 ms/step` Step 2 wall (`3,665.7 → 3,634.3 ms`) with `attn_total: 1,669.3 → 1,621.3 ms` (`-48.0 ms`) (`9F → 9G`) for `+0.01 GiB` VRAM. Track F1 restores `Audio lag0_cos = 0.9986` (`env20ms_cos = 0.9998`) at 540p (`h2s`) and `0.9900` (`env 0.9993`) at 720p (`h2s` + Taylor), versus `0.1580` for unguarded full-tensor FP8 A2A.
 
-### 1. 6-Generation End-to-End Video + Audio Generation (16 Denoise Steps, 12.5 fps, 5 s Stereo, `seed=42`)
+### 1. v0.7.0 5-Preset End-to-End Table (`seed=42`, 5 s @ 12.5 fps = 65 frames, Stereo 44.1 kHz Audio, vs `v0.2` Flash H8 Reference)
 
-| Workload | Baseline (Triton+NCCL) | `v0.1.0` | `v0.2.0` (`4D`) | `v0.3.0` (T1 / T2) | `v0.4.0` (T1 / T2) | `v0.5.0` (T1 / T2 / Taylor) | **`v0.6.0` Tier-1 Default** | **`v0.6.0` Tier-2 Recommended** | **Speedup vs Baseline** | **E2E Fidelity vs `Flash H8`** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **540p T2V** (`896×512`, `Off`) | `141.7 s` (`8.40 s/st`) | `97.6 s` (`5.86 s/st`) | `79.7 s` (`4.80 s/st`) | `73.6 s` / `69.4 s` | `72.6 s` / `66.3 s` | `69.8 s` / `62.4 s` / `53.0 s` | **`68.9 s`** (`4.08–4.20 s/st`, `74.73 GiB`, **`2.06×`**) | **`61.9 s`** (`3.60–3.66 s/st`, `74.75 GiB`, **`2.29×`**); +`Taylor`: **`52.1 s`** (`3.63–3.68 s/st`, `0.31 s` HIT ×3, `75.49 GiB`, decode `5.8 s`, wall **`86.4 s`**, **`2.72×`**) | **`2.06×` / `2.29×` / `2.72×`** | **v0.6.0 T1 Default** (`Ping-Pong ON`, `Off`): **SSIM `0.9619`** · `32.72 dB` · **Audio `0.9457`** (`env 0.9975`)<br/>**v0.6.0 T2 Recommended** (`--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse`, `Off`): **SSIM `0.8898`** · `26.88 dB` · **Audio `0.9986`** (`env 0.9998`)<br/>**v0.6.0 T2 + `Taylor`** (`--a2a-fp8-mixed all --sage-mask-reuse --cache-mode Taylor`): SSIM `0.7452` · `21.50 dB` · **Audio `0.9370`** (`env 0.9919`, vs v0.5's `0.2207`) |
-| **720p I2V** (`1280×720`, `63.3K tok`) | `335.0 s` (`22.5 s` / `4.35 s` HIT) | `216.1 s` (`14.7 s` / `1.22 s`) | `184.2 s` (`12.48 s` / `1.17 s`) | `183.9 s` / `126.4 s` | `181.0 s` / `120.8 s` | `179.6 s` / `116.9 s` / `114.3 s` | **`181.2 s`** (`34+1` Single-Slot + `Ping-Pong`, `Fast`; `10.83–11.32 s/st`, **`74.90 GiB` = `-1.71 GiB`**, **0 retries**, **`1.85×`**) | **`118.3 s`** (`34+1` + `--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse --cache-mode Taylor`, `d=2`; `8.74–8.93 s` full / **`0.81 s` GPU 4-buf HIT ×4**, **`75.67 GiB` = `-0.95 GiB`**, **0 retries**, decode `8.1 s`, **`2.83×`**); Turbo `--sage-dense-steps 1`: **`114.8 s`** (wall `155.0 s`, decode `8.4 s`, **`2.92×`**) | **`1.85×` / `2.83×` / `2.92×`** | **v0.6.0 T1 Default**: **SSIM `0.9675`** · **`31.83 dB`** · **Audio `0.9947`** (`env 0.9998`)<br/>**v0.6.0 T2 Recommended**: **SSIM `0.9336`** · **`26.08 dB`** · **Audio `0.9900`** (`env 0.9993`)<br/>**v0.6.0 T2 Turbo** (`--sage-dense-steps 1`): SSIM `0.9073` · `24.77 dB` · **Audio `0.9841`** (`env 0.9988`) |
-| **Stage 4 VAE + AudioVAE + Streaming MP4 Decode (540p / 720p)** | `~32 s` (720p 1-GPU) | `~32 s` | `~32 s` | `8.9 s` / `8.3 s` | `540p ~8.5–9.0 s` / `720p 11.0–11.3 s` (disk `.pt`) | `540p 5.6–6.3 s` / `720p 8.0–8.4 s` (`/dev/shm` `M2ST`, `SHM_CLEAN`) | **`5.7–6.2 s`** (540p single-clip Rank-0 BF16 TurboVAED + concurrent `AudioVAE` + streaming `ffmpeg veryfast`) | **`8.1–8.8 s`** (720p 4-GPU `/dev/shm` `M2ST` strip decode + concurrent `AudioVAE` + streaming `ffmpeg veryfast`, `SHM_CLEAN`; `8.1 s` Tier-2 `d=2`, `8.4 s` Tier-2 `d=1`, `8.8 s` Tier-1 Fast) | **`~3.8–4.0×`** (720p) / **`-30% to -34%`** (540p) | 540p `valid=32,344 < 40,000` default single-clip; 720p auto strip mode; `/dev/shm` `M2ST` BF16 strips + concurrent `AudioVAE` + streaming `ffmpeg veryfast` |
+**720p I2V (`1280x720`, 63,319 valid tokens, `34+1` Single-Slot Offload, Stage 4 Decode `8.1–8.9 s`, CondCache HIT `0.02–0.03 s`):**
+
+| Preset | Configuration | Denoise | Speedup | HITs | SSIM | PSNR | Audio (`lag0` / `env20ms`) |
+|---|---|---:|---:|---|---:|---:|---|
+| `quality` | Dense Sage H8 + 2nd-order `Fast` | **`139.4 s`** (`-41.8 s` vs v0.6 0-HIT) | `2.40×` | 4 `[6,8,10,12]` | **`0.9641`** | **`31.11 dB`** | **`0.9929 / 0.9998`** |
+| `balanced` | Sparse `0.92` + `F1 h2s` + `F5b` + `Taylor`, `d=2` | **`101.7 s`** (`-16.6 s` vs v0.6) | `3.29×` | 6 `[5,6,8,9,11,12]` | **`0.9457`** | **`28.89 dB`** | **`0.9917 / 0.9995`** |
+| `fast` | `balanced` + Track G2 `--sage-layer-schedule`, `d=2` | **`99.0 s`** (sub-100s!) | `3.38×` | 6 `[5,6,8,9,11,12]` | **`0.9256`** | **`27.33 dB`** | **`0.9878 / 0.9994`** |
+| `turbo` | `TaylorTurbo` + `G2` + `F1 all` + `d=1` | **`86.4 s`** | **`3.88×`** | 7 `[4,5,7,8,10,11,13]` | **`0.9026`** | **`24.22 dB`** | **`0.9720 / 0.9973`** |
+
+**540p T2V (`896x512`, 32,344 valid tokens, `36/36` All-VRAM, Stage 4 Decode `5.6–6.3 s`, CondCache HIT `0.01–0.02 s`):**
+
+| Preset | Configuration | Denoise | Speedup | HITs | SSIM | PSNR | Audio (`lag0` / `env20ms`) |
+|---|---|---:|---:|---|---:|---:|---|
+| `quality` | `Off`, Dense Sage H8, v0.6/v0.7 unchanged | `64.6 s` | `2.19×` | — | — | — | — |
+| `balanced` | Sparse `0.92` + `F1 h2s` + `F5b` + `Taylor`, `d=2` | **`48.4 s`** (`-3.7 s` vs v0.6) | `2.93×` | 4 `[6,8,9,11]` | **`0.8966`** | **`27.23 dB`** | **`0.8663 / 0.9943`** |
+| `fast` | `balanced` + Track G2 `--sage-layer-schedule`, `d=2` | **`44.1 s`** | `3.21×` | 5 `[6,7,9,10,12]` | **`0.7513`** | **`21.73 dB`** | **`0.1628 / 0.9406`** |
+| `turbo` | `TaylorTurbo` + `G2` + `F1 all` + `d=1` | **`40.6 s`** | `3.49×` | 6 `[5,6,8,9,11,12]` | `0.6699` | `18.36 dB` | `— / 0.9369` |
+| `draft` | 540p **12-step** audition, `G2 + d=1 + Taylor` | **`39.4 s`** (`65.4 s` cold / `~45 s` warm daemon wall!) | **`3.60×`** | 2/12 `[6,8]` | `0.6659` | `18.16 dB` | `0.5797 / 0.9775` |
+
+> **540p `fast` note**: unconstrained T2V shifts minor background objects; visual quality remains razor-sharp.
+
+### 1b. 7-Generation End-to-End Video + Audio Generation (16 Denoise Steps, 12.5 fps, 5 s Stereo, `seed=42`)
+
+| Workload | Baseline (Triton+NCCL) | `v0.1.0` | `v0.2.0` (`4D`) | `v0.3.0` (T1 / T2) | `v0.4.0` (T1 / T2) | `v0.5.0` (T1 / T2 / Taylor) | **`v0.6.0` Tier-1 Default** | **`v0.6.0` Tier-2 Recommended** | **`v0.7.0` Presets (Q / B / F / T / D)** | **Speedup vs Baseline** | **E2E Fidelity vs `Flash H8`** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **540p T2V** (`896×512`) | `141.7 s` (`8.40 s/st`) | `97.6 s` (`5.86 s/st`) | `79.7 s` (`4.80 s/st`) | `73.6 s` / `69.4 s` | `72.6 s` / `66.3 s` | `69.8 s` / `62.4 s` / `53.0 s` | **`68.9 s`** (`4.08–4.20 s/st`, `74.73 GiB`, **`2.06×`**) | **`61.9 s`** (`3.60–3.66 s/st`, `74.75 GiB`, **`2.29×`**); +`Taylor`: **`52.1 s`** (`3.63–3.68 s/st`, `0.31 s` HIT ×3, `75.49 GiB`, decode `5.8 s`, wall **`86.4 s`**, **`2.72×`**) | **`48.4 s`** (`balanced`, `2.93×`) / **`44.1 s`** (`fast`, `3.21×`) / **`40.6 s`** (`turbo`, `3.49×`) / **`39.4 s`** (`draft` 12-step, `3.60×`); `quality` `64.6 s` (`2.19×`, cool-start; `68.9 s` at sustained 270 W thermal wall) | **`2.19×` / `2.93×` / `3.21×` / `3.49×` / `3.60×`** (`quality / balanced / fast / turbo / draft`) | **v0.7.0 `balanced`** (Sparse `0.92` + `F1 h2s` + `F5b` + `Taylor`, `d=2`): **SSIM `0.8966`** · **`27.23 dB`** · **Audio `0.8663 / 0.9943`**<br/>**v0.6.0 T1 Default** (`Ping-Pong ON`, `Off`): **SSIM `0.9619`** · `32.72 dB` · **Audio `0.9457`** (`env 0.9975`)<br/>**v0.6.0 T2 Recommended** (`--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse`, `Off`): **SSIM `0.8898`** · `26.88 dB` · **Audio `0.9986`** (`env 0.9998`)<br/>**v0.6.0 T2 + `Taylor`** (`--a2a-fp8-mixed all --sage-mask-reuse --cache-mode Taylor`): SSIM `0.7452` · `21.50 dB` · **Audio `0.9370`** (`env 0.9919`, vs v0.5's `0.2207`) |
+| **720p I2V** (`1280×720`, `63.3K tok`) | `335.0 s` (`22.5 s` / `4.35 s` HIT) | `216.1 s` (`14.7 s` / `1.22 s`) | `184.2 s` (`12.48 s` / `1.17 s`) | `183.9 s` / `126.4 s` | `181.0 s` / `120.8 s` | `179.6 s` / `116.9 s` / `114.3 s` | **`181.2 s`** (`34+1` Single-Slot + `Ping-Pong`, `Fast`; `10.83–11.32 s/st`, **`74.90 GiB` = `-1.71 GiB`**, **0 retries**, **`1.85×`**) | **`118.3 s`** (`34+1` + `--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse --cache-mode Taylor`, `d=2`; `8.74–8.93 s` full / **`0.81 s` GPU 4-buf HIT ×4**, **`75.67 GiB` = `-0.95 GiB`**, **0 retries**, decode `8.1 s`, **`2.83×`**); Turbo `--sage-dense-steps 1`: **`114.8 s`** (wall `155.0 s`, decode `8.4 s`, **`2.92×`**) | **`139.4 s`** (`quality`, `2.40×`) / **`101.7 s`** (`balanced`, `3.29×`) / **`99.0 s`** (`fast`, `3.38×`) / **`86.4 s`** (`turbo`, `3.88×`) | **`2.40×` / `3.29×` / `3.38×` / `3.88×`** (`quality / balanced / fast / turbo`) | **v0.7.0 `quality`** (Dense Sage H8 + 2nd-order `Fast`, 4 HITs): **SSIM `0.9641`** · **`31.11 dB`** · **Audio `0.9929 / 0.9998`**<br/>**v0.7.0 `balanced`** (Sparse `0.92` + `F1 h2s` + `F5b` + `Taylor`, 6 HITs): **SSIM `0.9457`** · **`28.89 dB`** · **Audio `0.9917 / 0.9995`**<br/>**v0.6.0 T1 Default**: **SSIM `0.9675`** · **`31.83 dB`** · **Audio `0.9947`** (`env 0.9998`)<br/>**v0.6.0 T2 Recommended**: **SSIM `0.9336`** · **`26.08 dB`** · **Audio `0.9900`** (`env 0.9993`)<br/>**v0.6.0 T2 Turbo** (`--sage-dense-steps 1`): SSIM `0.9073` · `24.77 dB` · **Audio `0.9841`** (`env 0.9988`) |
+| **Stage 4 VAE + AudioVAE + Streaming MP4 Decode (540p / 720p)** | `~32 s` (720p 1-GPU) | `~32 s` | `~32 s` | `8.9 s` / `8.3 s` | `540p ~8.5–9.0 s` / `720p 11.0–11.3 s` (disk `.pt`) | `540p 5.6–6.3 s` / `720p 8.0–8.4 s` (`/dev/shm` `M2ST`, `SHM_CLEAN`) | **`5.7–6.2 s`** (540p single-clip Rank-0 BF16 TurboVAED + concurrent `AudioVAE` + streaming `ffmpeg veryfast`) | **`8.1–8.8 s`** (720p 4-GPU `/dev/shm` `M2ST` strip decode + concurrent `AudioVAE` + streaming `ffmpeg veryfast`, `SHM_CLEAN`; `8.1 s` Tier-2 `d=2`, `8.4 s` Tier-2 `d=1`, `8.8 s` Tier-1 Fast) | **`5.6–6.3 s`** (540p) / **`8.1–8.9 s`** (720p) | **`~3.8–4.0×`** (720p) / **`-30% to -34%`** (540p) | 540p `valid=32,344 < 40,000` default single-clip; 720p auto strip mode; `/dev/shm` `M2ST` BF16 strips + concurrent `AudioVAE` + streaming `ffmpeg veryfast` |
+| **Condition Encoding (Warm HIT)** (`Qwen3.5-27B` + `Wan2.2_VAE`) | `8–21 s` (cold) | `8–21 s` | `8–21 s` | `8–21 s` | `8–21 s` | `8–21 s` | `8–21 s` | `8–21 s` | **`0.01–0.03 s`** (`>500×` vs `8–21 s` cold) | **`>500×`** | Track G3 content-addressed cache |
 
 > **Thermal wall, VRAM & fidelity transparency**: At 720p, the single-run `v0.6.0` T1/T2 thermal wall (`181.2 / 118.3 s`) is within ~1% of `v0.5.0` (`179.6 / 116.9 s`), because both are already pinned at the 270 W thermal/power ceiling — but v0.6.0 slashes peak VRAM by **`-1.71 / -0.95 GiB`** (`74.90 / 75.67 GiB`), eliminates **all `46` (T1) / `18` (T2) `expandable_segments` allocator retries** (`0` retries), cuts 720p TaylorSeer HIT latency **`0.90 s → 0.81 s`** via 4-buffer GPU-resident INT8 TaylorSeer, and raises **SSIM + PSNR + AudioCos across the board** (`0.9675 / 31.83 dB / 0.9947` T1, `0.9336 / 26.08 dB / 0.9900` T2, `0.9073 / 24.77 dB / 0.9841` T2 Turbo). Track F1's `h2s` mode is the recommended Tier-2 setting: it keeps S2H QKV & MoE router inputs exact BF16 and compresses only the contiguous video token span, restoring 540p `Audio lag0_cos = 0.9986` (`env20ms_cos = 0.9998`) and 720p `0.9900` (`env 0.9993`) instead of v0.5's `0.1580` audio-phase collapse. Track F3 (`--moe-w4-fused`) and Track F4 (`--w4a8-cpp`) remain opt-in OFF on GA100 because repeated 16-entry codebook lookups saturate the 4-wide MIO pipe (`130–198 TOPS` vs `215–406 TOPS` 2-pass decode+TC GEMM); Track F5c `fla-core==0.6.2` was tested and uninstalled after `+67 s` cold Triton JIT tax and `8.7–8.8 s` warm vs `7.6–8.0 s` without `fla`.
 
@@ -159,7 +220,7 @@
   <img src="assets/architecture.svg" alt="Dual-Island NV12 + 4-Slot Full-Duplex DMA Architecture" width="100%"/>
 </p>
 
-- **Physical Roofline Check**: At `3.60–3.66 s/step` (`540p` v0.6.0 Tier-2 Recommended) / `4.08–4.20 s/step` (`540p` v0.6.0 Tier-1 Default) and `8.74–8.93 s/step` (`720p` v0.6.0 Tier-2 Recommended + `0.81 s` HIT) / `10.83–11.32 s/step` (`720p` v0.6.0 Tier-1 Default), every major SM80 kernel operates near CMP 170HX's 270 W physical ceiling: 2-CTA Sage-2 v4 (`234.4 TOPS` at 720p, `228.6 TOPS` at 540p), paired-block `BN=128` Sage-2 v4.1 (`6.62×` in 16K `[33c]`), 1-pass `sim64_bf16` MoE Gate/Up (`48 KiB` SMEM, stride-72 bank-conflict-free `sOut`, 2D `G=8` L2-swizzle) with Ping-Pong Async `W_gu/W_dn` Unpack (`-27.2 to -31.9 ms/step`), 2-CTA INT8 `W_down` (`334 TOPS` microbench), `W4A8→INT8` unpack (`1,466 GB/s` HBM2e), `FWHT-256→INT8` (`1,338 GB/s`), and 4-Chunk Async Dual-Island A2A with Tail-Split `Split-Out` overlap (`~60%` hidden) plus modality-aware mixed-precision video-span A2A (`a2a_wait 464.0 ms` in `9H`). `9H` hits **`3,598.0 ms`** (`1.152×` vs `9A`, `-89.0 ms` vs `9E`), while Tier-2 block-sparse + Sparse Mask Reuse + INT8 TaylorSeer + zero-disk `M2ST` Stage 4 breaks past the dense roofline to `3.60–3.66 s/step` (540p) and `118.3 s` denoise + `8.1–8.8 s` decode (720p), with `--sage-dense-steps 1` reaching `114.8 s` (`2.92×`).
+- **Physical Roofline Check**: At `3.60–3.66 s/step` (`540p` v0.6.0 Tier-2 Recommended) / `4.08–4.20 s/step` (`540p` v0.6.0 Tier-1 Default) and `8.74–8.93 s/step` (`720p` v0.6.0 Tier-2 Recommended + `0.81 s` HIT) / `10.83–11.32 s/step` (`720p` v0.6.0 Tier-1 Default), every major SM80 kernel operates near CMP 170HX's 270 W physical ceiling: 2-CTA Sage-2 v4 (`234.4 TOPS` at 720p, `228.6 TOPS` at 540p), paired-block `BN=128` Sage-2 v4.1 (`6.62×` in 16K `[33c]`), 1-pass `sim64_bf16` MoE Gate/Up (`48 KiB` SMEM, stride-72 bank-conflict-free `sOut`, 2D `G=8` L2-swizzle) with Ping-Pong Async `W_gu/W_dn` Unpack (`-27.2 to -31.9 ms/step`), 2-CTA INT8 `W_down` (`334 TOPS` microbench), `W4A8→INT8` unpack (`1,466 GB/s` HBM2e), `FWHT-256→INT8` (`1,338 GB/s`), and 4-Chunk Async Dual-Island A2A with Tail-Split `Split-Out` overlap (`~60%` hidden) plus modality-aware mixed-precision video-span A2A (`a2a_wait 464.0 ms` in `9H`). `9H` hits **`3,598.0 ms`** (`1.152×` vs `9A`, `-89.0 ms` vs `9E`), while Tier-2 block-sparse + Sparse Mask Reuse + INT8 TaylorSeer + zero-disk `M2ST` Stage 4 breaks past the dense roofline to `3.60–3.66 s/step` (540p) and `118.3 s` denoise + `8.1–8.8 s` decode (720p), with `--sage-dense-steps 1` reaching `114.8 s` (`2.92×`). v0.7.0 adds Track G2 layer-adaptive sparsity (`3,480.4 ms` in `10C`, `1.177×` vs `10A`, `-102.8 ms` vs `10B`) to push `--preset fast` to `44.1 s` (540p) and `99.0 s` (720p), while Track G1 calibrated 2nd-order TaylorSeer brings 720p `quality` to `139.4 s` (`2.40×`, `SSIM 0.9641 / 31.11 dB`) and `turbo` to `86.4 s` (`3.88×`).
 
 ---
 
@@ -182,7 +243,7 @@ bash build_sm80_ext.sh
 # Fails automatically if ANY kernel reports >0 bytes stack frame, spill, or lmem!
 ```
 
-### 3. Verify Tier-1 Kernels (Single GPU, 45/45 Tests)
+### 3. Verify Tier-1 Kernels (Single GPU, 50/50 Tests)
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
 ```
@@ -191,6 +252,48 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID python test_sm80_ext.py
 ```bash
 export MAGI2_ROOT=/path/to/workspace
 export MAGI2_MODELS_DIR=/path/to/magi2-w4a8
+
+# v0.7.0 one-flag preset (540p T2V: 48.4s denoise, 2.93x, SSIM 0.8966 / 27.23 dB,
+#   Audio lag0 0.8663 / env20ms 0.9943, CondCache HIT 0.01-0.02s, Stage 4 decode 5.6-6.3s):
+bash magi2_4gpu/run_4gpu.sh \
+  --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_enhanced_t2v.json" \
+  --no-enhance --resolution 540p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
+  --preset balanced --cond-cache-dir ./cond_cache --save-meta \
+  --output ./outputs/out_540p_balanced.mp4
+
+# v0.7.0 one-flag 720p presets (63,319 valid tokens, 34+1 Single-Slot, Stage 4 decode 8.1-8.9s):
+#   quality: 139.4s (2.40x), SSIM 0.9641 / PSNR 31.11 dB / Audio 0.9929 / 0.9998
+#   fast:     99.0s (3.38x), SSIM 0.9256 / PSNR 27.33 dB / Audio 0.9878 / 0.9994
+#   turbo:    86.4s (3.88x), SSIM 0.9026 / PSNR 24.22 dB / Audio 0.9720 / 0.9973
+bash magi2_4gpu/run_4gpu.sh \
+  --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
+  --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \
+  --no-enhance --resolution 720p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
+  --preset quality --cond-cache-dir ./cond_cache --save-meta \
+  --output ./outputs/out_720p_quality.mp4
+bash magi2_4gpu/run_4gpu.sh \
+  --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
+  --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \
+  --no-enhance --resolution 720p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
+  --preset fast --cond-cache-dir ./cond_cache --save-meta \
+  --output ./outputs/out_720p_fast.mp4
+bash magi2_4gpu/run_4gpu.sh \
+  --prompt-file "$MAGI2_ROOT/MAGI-2/assets/sample_000.txt" \
+  --image "$MAGI2_ROOT/MAGI-2/assets/sample_000.jpeg" \
+  --no-enhance --resolution 720p --fps 12.5 --seconds 5.0 --steps 16 --seed 42 \
+  --preset turbo --cond-cache-dir ./cond_cache --save-meta \
+  --output ./outputs/out_720p_turbo_v07.mp4
+
+# v0.7.0 Production Web Studio + HTTP/SSE Daemon (zero-dependency stdlib server):
+# --sage-sparse is a boolean flag (no argument); --sage-top-p 0.92 takes the float;
+# MAGI2_HTTP_API_KEY is passed via env only (never on the CLI, so it never appears in ps aux).
+MAGI2_MODELS_DIR=/path/to/magi2-w4a8 \
+MAGI2_PRESET=balanced \
+MAGI2_IDLE_UNLOAD_SEC=300 \
+MAGI2_HTTP_API_KEY="your-secret-key" \
+bash magi2_4gpu/serve_4gpu.sh --cond-cache-dir ./cond_cache
+
+# --- v0.6.0 reference commands (preserved for reproducibility) ---
 
 # v0.6.0 Tier-1 Default (Ping-Pong Async W_gu/W_dn Unpack + Single-Slot Offload ON):
 # 540p T2V (68.9s denoise, 4.08-4.20 s/st, SSIM 0.9619 / 32.72 dB / Audio 0.9457, 74.73 GiB, 2.06x)
@@ -239,10 +342,24 @@ bash magi2_4gpu/run_4gpu.sh \
 # Drop JSON specs into ./queue_dir/pending/*.json; touch ./queue_dir/STOP to exit cleanly (0 MiB).
 ```
 
-#### Key v0.6.0 CLI Flags & Environment Variables
+#### Key v0.7.0 & v0.6.0 CLI Flags & Environment Variables
 
 | CLI Flag | Env Var | Default | Notes |
 |---|---|---:|---|
+| `--preset {quality,balanced,fast,turbo,draft}` | `MAGI2_PRESET` | — | v0.7 Track G4 one-flag preset; explicit CLI flags always override preset defaults. `serve_4gpu.sh` env var, forwarded as CLI `--preset` to `run_4gpu.py`. |
+| `--sage-layer-schedule` / `--no-sage-layer-schedule` | `MAGI2_SAGE_LAYER_SCHEDULE` | `0` (OFF) | v0.7 Track G2 layer-adaptive 2D sparsity: middle layers `8..33` use `top_p=0.86, local_radius=12`; outer `0..7` and `34..39` keep `top_p=0.92, local_radius=16`. |
+| `--no-sage-sparse` / `--no-sage-mask-reuse` | — | — | Clean CLI override precedence over presets (`--sage-sparse` is a boolean flag with no argument; `--sage-top-p 0.92` takes the float). |
+| `--cond-cache-dir <dir>` | `MAGI2_COND_CACHE_DIR` | auto | v0.7 Track G3 SHA-256 content-addressed condition cache dir. |
+| `--cond-cache-max-gb <N>` | — | `16.0` | Max disk condition-cache size in GiB, wired in `run_4gpu.py` (`0` = RAM-only). |
+| `--no-cond-cache` | — | `0` (OFF) | Disable the CPU/disk condition tensor cache entirely. |
+| `--save-meta` | — | `0` (OFF) | Write atomic `<output>.meta.json` sidecar (`version`, `preset`, `cache_mode`, `denoise_s`, `decode_s`, `wall_s`, `peak_vram_gib`, `cache_hits`, `hit_steps`, `cond_cache_hit`). |
+| `--idle-unload-sec <N>` | `MAGI2_IDLE_UNLOAD_SEC` | `0` | Release 4-GPU W4A8 DiT VRAM after N idle seconds (`65,953 MiB -> 8 MiB` per GPU after 20 s idle), reload transparently on next job. `serve_4gpu.sh` env var, forwarded as CLI `--idle-unload-sec` to `run_4gpu.py`. |
+| `--idle-exit-sec <N>` | `MAGI2_IDLE_EXIT_SEC` | `0` | Exit cleanly to `0 MiB` after N idle seconds. `serve_4gpu.sh` env var, forwarded as CLI `--idle-exit-sec` to `run_4gpu.py`. |
+| — | `MAGI2_CACHE_CONSEC_SCALE` | calibrated | Track G1 override for `v_consec_scale` (cumulative anchor-scaled consecutive-skip drift budget); also clamps `a_consec_scale <= v_consec_scale`. |
+| — | `MAGI2_CACHE_AUDIO_RATIO` | calibrated | Track G1 override for the base audio threshold ratio (`a_thr = v_thr * ratio`), NOT `a_consec_scale`. |
+| — | `MAGI2_HTTP_HOST` / `MAGI2_HTTP_PORT` | `127.0.0.1` / `8765` | v0.7 Track G5 Studio HTTP/SSE bind address and port. |
+| — | `MAGI2_HTTP_API_KEY` | empty | Env-only API key (never pass on CLI, never exposed in `ps aux`; `hmac.compare_digest` auth). |
+| — | `MAGI2_SERVE_QUEUE` / `MAGI2_OUTPUT_DIR` | `./magi2_queue` / `$MAGI2_SERVE_QUEUE/out` | Persistent file queue and output directory for `serve_4gpu.sh`. |
 | `--a2a-fp8-mixed {0,off,h2s,all}` / `--no-a2a-fp8-mixed` | `MAGI2_A2A_FP8_MIXED` | `off` | Video-span-only FP8 E4M3 grp128; audio/text stay exact BF16. Recommend `h2s` for Tier-2. |
 | `--sage-mask-reuse` / `--sage-mask-reuse-interval` / `--sage-mask-reuse-start` | `MAGI2_SAGE_MASK_REUSE` / `MAGI2_SAGE_MASK_REUSE_INTERVAL` / `MAGI2_SAGE_MASK_REUSE_START` | `0` (`INTERVAL=2`, `START=2`) | Track F5b 1-bit/K-block bitset reuse; 100% bit-exact, `-31.4 ms/step` Step 2 wall in `9G`. |
 | `--no-single-slot-offload` | `MAGI2_SINGLE_SLOT_OFFLOAD` | `1` (ON) | Track F2 persistent `1.705 GiB` offload slot; `34+1=35` layers at 720p, `-1.71 GiB`. |
@@ -260,7 +377,7 @@ bash magi2_4gpu/run_4gpu.sh \
 | `--sage-sparse` | `MAGI2_SAGE_SPARSE` | `0` (OFF) | Paired `BN=128` block-sparse Sage-2 v4.1 (Tier-2; Layers 0–1 stay dense). |
 | `--sage-top-p 0.92` | `MAGI2_SAGE_TOP_P` | `0.92` | Block-sparse cumulative probability mass threshold. |
 | `--sage-local-radius 16` | `MAGI2_SAGE_LOCAL_RADIUS` | `16` | Always-attended local KV block radius. |
-| `--cache-mode Taylor|TaylorTurbo` | — | `Off` | INT8 VRAM First-Block Cache + 2nd-order TaylorSeer forecasting. |
+| `--cache-mode Off|Fast|Turbo|Taylor|TaylorTurbo` | — | `Off` | INT8 VRAM First-Block Cache + 2nd-order TaylorSeer forecasting (`Fast` = 2nd-order quadratic, `max_consec=1`, `v_thr=0.090, a_thr=0.105`). |
 | `--parallel-single-decode` | — | auto | Force 4-GPU spatial-strip Stage 4 decode (auto ON for `>=40K` tok / 720p). |
 | `--a2a-fp8` | `MAGI2_A2A_FP8` | `off` | Legacy unguarded H2S-only FP8 A2A; default OFF (use Track F1 mixed instead). |
 | `--attention-backend "Flash H8"` | — | — | Exact BF16 FlashAttention fallback. |
@@ -271,6 +388,28 @@ bash magi2_4gpu/run_4gpu.sh \
 
 ### 5. Same-Boot ABBA Profiling & Parity Gate
 ```bash
+# Full v0.7 deploy gate: build zero-spill extension + Tier-1 50/50 + same-boot 10A-10C ABBA matrix
+# (env-driven; requires MAGI2_REMOTE_HOST / MAGI2_REMOTE_DIR on a 4x CMP 170HX host)
+bash magi2_4gpu/deploy_v07_test.sh
+
+# 10A baseline (v0.6 Tier-1 default reference)
+CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SAGE_SPARSE=0 MAGI2_A2A_FP8_MIXED=0 MAGI2_SAGE_MASK_REUSE=0 MAGI2_SAGE_LAYER_SCHEDULE=0 \
+  torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
+  --epb 32 --save-out ./v07_parity_ref.pt
+
+# 10B v0.6 Tier-2 Recommended (Sparse 0.92 + F1 h2s + F5b mask reuse)
+CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_A2A_FP8_MIXED=h2s MAGI2_SAGE_MASK_REUSE=1 MAGI2_SAGE_MASK_REUSE_START=0 MAGI2_SAGE_MASK_REUSE_INTERVAL=2 \
+  torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
+  --epb 32 --sage-sparse --sage-top-p 0.92 \
+  --compare-out ./v07_parity_ref.pt --min-cosine 0.985
+
+# 10C 10B + v0.7 Track G2 layer-adaptive sparsity (3,480.4 ms, 1.177x vs 10A)
+CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_SAGE_SPARSE=1 MAGI2_SAGE_TOP_P=0.92 MAGI2_A2A_FP8_MIXED=h2s MAGI2_SAGE_MASK_REUSE=1 MAGI2_SAGE_MASK_REUSE_START=0 MAGI2_SAGE_MASK_REUSE_INTERVAL=2 MAGI2_SAGE_LAYER_SCHEDULE=1 \
+  torchrun --standalone --nproc_per_node=4 magi2_4gpu/profile_step.py \
+  --epb 32 --sage-sparse --sage-top-p 0.92 --sage-layer-schedule \
+  --compare-out ./v07_parity_ref.pt --min-cosine 0.980
+
+# --- v0.6.0 reference gate (preserved for reproducibility) ---
 # Full v0.6 deploy gate: build zero-spill extension + Tier-1 45/45 + same-boot 9A-9H ABBA matrix
 # (env-driven; requires MAGI2_REMOTE_HOST / MAGI2_REMOTE_DIR on a 4x CMP 170HX host)
 bash magi2_4gpu/deploy_v06_test.sh
@@ -296,7 +435,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID MAGI2_A2A_FP8_MIXED=h2s MAGI2_SAGE_MASK_REUSE=1 MAG
 
 ## Pitfalls & Verified Dead-Ends
 
-See [docs/PITFALLS.md](docs/PITFALLS.md) for the complete list of hard-won 4× CMP 170HX findings (entries `## 1`–`## 29`), including:
+See [docs/PITFALLS.md](docs/PITFALLS.md) for the complete list of hard-won 4× CMP 170HX findings (entries `## 1`–`## 33`), including:
 - Why `CUDA_DEVICE_ORDER=PCI_BUS_ID` is mandatory on heterogeneous-SM 170HX cards (`122/128/128/124`).
 - Why GA100's 4-wide XU/SFU pipe bottlenecked v0.2 Sage-2 at `176 TOPS` and how IEEE-754 magic `+12582912.0f` (`FADD`) unlocked **`234.4 TOPS`**.
 - Why GA100's **4-wide MIO pipe codebook saturation law** makes in-loop W4A8 GEMM (`130–198 TOPS`) lose to 2-pass decode + TC GEMM (`215–406 TOPS`) for DiT `M ≥ 128` (`## 25`), and why Ping-Pong Async `W_gu/W_dn` Unpack replaced it for `-27.2 to -31.9 ms/step` bit-exact.
@@ -305,6 +444,10 @@ See [docs/PITFALLS.md](docs/PITFALLS.md) for the complete list of hard-won 4× C
 - Why Track F2 single-slot persistent offload slashes `-1.71 GiB` peak VRAM with `0` allocator retries and unlocks 4-buffer GPU TaylorSeer (`0.90 → 0.81 s`), and why `reset_cache()` must sync `current_stream`/`_ev_offload_free` before clearing `_offload_slot_layer` (`## 28`).
 - Why Track F5c `fla-core==0.6.2` on `Qwen3.5-27B` added `+67 s` cold Triton JIT tax (`75.0 s` cold / `8.7–8.8 s` warm vs `7.6–8.0 s` baseline) on an I/O-bound `stream_layers=True` encoder reading `16.6 GiB` over PCIe (`## 29`).
 - Why `MAGI2_MOE_ASYNC_UNPACK=1` requires a dedicated `_unpack_stream` (never share `_copy_stream` with inter-layer H2D prefetch), and why Layers 0–1 must remain dense under `--sage-sparse` to unlock TaylorSeer First-Block Cache hits.
+- Why v0.6 `Fast` 0-HIT at 720p (`181.2 s`, `SSIM 0.9675 / PSNR 31.83 dB / Audio 0.9947`) came from natural 1-step `h2` drift `0.081–0.088` exceeding the old `0.075` flat threshold; relaxing `Fast` to `v_thr=0.090, a_thr=0.105` with 1st-order extrapolation unlocked 4 HITs `[6,8,10,12]` at `141.7 s` but lagged motion (`SSIM 0.9330 / PSNR 24.79 dB`), while upgrading to 2nd-order quadratic TaylorSeer (`order=2, max_consec=1`) lifted PSNR `+6.32 dB` (`24.79 → 31.11 dB`, `SSIM 0.9641`, `Audio 0.9929 / 0.9998`) at the same 4 HITs / `139.4 s` (`-41.8 s` vs v0.6's 0-HIT run) (`## 30`).
+- Why heterogeneous 2D sparsity (`--sage-layer-schedule`) needed per-layer `_sage_mask_keys` invalidation to avoid mask thrashing, and why `d=2 + G2` (`44.1 s`, `SSIM 0.7513`) beats `d=1 + G2` (`46.9 s`, `SSIM 0.6602`) in both speed and quality (`## 31`).
+- Why active jobs must leave `pending/` via atomic `pending/ → running/` claim for live cancel (`4.75 s` 4-rank abort), why `status/<id>.json` needs read-merge-atomic-write, and why `MAGI2_HTTP_API_KEY` must stay env-only (never CLI) to avoid `ps aux` leaks (`## 32`).
+- Why condition-cache keys must include `audio_stats_path`/`tokenizer_dir`, why `.detach().cpu().clone()` is mandatory on both `put()` and `get()`, and why `os.utime()` on disk hit is required for true LRU instead of FIFO eviction (`## 33`).
 
 ---
 
