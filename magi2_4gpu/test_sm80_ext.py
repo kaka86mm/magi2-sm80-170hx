@@ -3771,11 +3771,20 @@ def main():
     print("[49] G4 --preset resolution, --no-sage-* flags, quality@720p->Fast & prompt-override guard OK", flush=True)
 
     # [50] Track G5 serve_http.py loopback API, cancel protocol, CSRF, SSE & Range
+    import base64 as _base64_50
     import json as _json_50
     import threading as _threading_50
     import urllib.error as _urllib_error_50
     import urllib.request as _urllib_request_50
-    from magi2_4gpu.serve_http import PRESET_DEFAULTS, _to_epoch, create_server
+    from magi2_4gpu.serve_http import (
+        PRESET_DEFAULTS,
+        Magi2Handler,
+        _mint_download_token,
+        _parse_multipart_form_data,
+        _to_epoch,
+        _validate_remote_url,
+        create_server,
+    )
     assert _to_epoch("2026-01-01T02:00:00+02:00") == _to_epoch("2026-01-01T00:00:00Z")
     assert PRESET_DEFAULTS["draft"]["steps"] == 12
     assert PRESET_DEFAULTS["draft"]["resolution"] == "540p"
@@ -3838,6 +3847,10 @@ def main():
             assert (_srv_50.status_dir / f"{_jid_50}.json").is_file()
             _c_50, _b_50, _ = _req_50(f"/api/jobs/{_jid_50}", expect=200)
             assert _json_50.loads(_b_50)["state"] == "queued"
+            # GET /api/jobs list endpoint must return created job
+            _c_50, _b_50, _ = _req_50("/api/jobs?limit=10", expect=200)
+            _jlist_50 = _json_50.loads(_b_50).get("jobs", [])
+            assert any(j.get("job_id") == _jid_50 for j in _jlist_50), _jlist_50
             # HEAD /events returns 200 immediately with 0 body bytes
             _c_50, _b_50, _ = _req_50(f"/api/jobs/{_jid_50}/events", method="HEAD", expect=200)
             assert len(_b_50) == 0, f"[50] HEAD /events must have 0 body bytes, got {len(_b_50)}"
@@ -3892,6 +3905,470 @@ def main():
             _req_50("/api/outputs/sample.mp4", headers={"Range": "bytes=1_000-2_000"}, expect=416)
             _c_50, _, _ = _req_50("/api/outputs/../secret.mp4")
             assert _c_50 in (400, 404), f"[50] traversal must be rejected, got {_c_50}"
+
+            # ---- Ark v3 (Huobao Drama SandaiVideoAdapter) compat --------------
+            def _raw_req_50(url, *, method="GET", data=None, headers=None):
+                _r = _urllib_request_50.Request(
+                    url, data=data, headers=dict(headers or {}), method=method
+                )
+                try:
+                    with _urllib_request_50.urlopen(_r, timeout=5) as _resp:
+                        return _resp.status, _resp.read(), _resp.headers
+                except _urllib_error_50.HTTPError as _e:
+                    return _e.code, _e.read(), _e.headers
+
+            _png_a_50 = b"\x89PNG\r\n\x1a\n" + b"ark-first-frame-payload"
+            _png_b_50 = b"\x89PNG\r\n\x1a\n" + b"ark-reference-image-payload"
+            _wav_50 = (
+                b"RIFF" + (38).to_bytes(4, "little") + b"WAVE"
+                + b"fmt " + (16).to_bytes(4, "little")
+                + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+                + (8000).to_bytes(4, "little") + (16000).to_bytes(4, "little")
+                + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+                + b"data" + (2).to_bytes(4, "little") + b"\x00\x00"
+            )
+            _ark_body_50 = {
+                "model": "magi-2",
+                "resolution": "1080p",
+                "duration": 12,
+                "ratio": "16:9",
+                "content": [
+                    {"type": "text", "text": "a robot dancing in the rain"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,"
+                            + _base64_50.b64encode(_png_a_50).decode("ascii")
+                        },
+                        "role": "first_frame",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,"
+                            + _base64_50.b64encode(_png_b_50).decode("ascii")
+                        },
+                        "role": "reference_image",
+                    },
+                    {
+                        "type": "audio_url",
+                        "audio_url": {
+                            "url": "data:audio/wav;base64,"
+                            + _base64_50.b64encode(_wav_50).decode("ascii")
+                        },
+                        "role": "reference_audio",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "http://example.invalid/last.png"},
+                        "role": "last_frame",
+                    },
+                ],
+            }
+            _c_50, _b_50, _ = _req_50(
+                "/api/v3/contents/generations/tasks", method="POST",
+                data=_json_50.dumps(_ark_body_50).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=200,
+            )
+            _ark_50 = _json_50.loads(_b_50)
+            assert _ark_50["id"] and _ark_50["status"] == "queued"
+            assert _ark_50["model"] == "magi-2" and isinstance(_ark_50["created_at"], int)
+            _ark_id_50 = _ark_50["id"]
+            _ark_pend_50 = _json_50.loads(
+                (_srv_50.pending_dir / f"{_ark_id_50}.json").read_text(encoding="utf-8")
+            )
+            assert _ark_pend_50["resolution"] == "720p", _ark_pend_50
+            assert _ark_pend_50["seconds"] == 8.0, _ark_pend_50
+            assert _ark_pend_50["preset"] == "balanced", _ark_pend_50
+            assert _ark_pend_50["enhance"] is False, _ark_pend_50
+            _ark_img_50 = Path(_ark_pend_50["image"])
+            assert _ark_img_50.is_file() and _ark_img_50.parent == _srv_50.uploads_dir, _ark_pend_50
+            _ark_rg_50 = _ark_pend_50.get("reference_groups") or []
+            assert len(_ark_rg_50) == 2, _ark_rg_50
+            assert any(
+                "image_path" in g and Path(g["image_path"]).is_file() for g in _ark_rg_50
+            ), _ark_rg_50
+            assert any(
+                "audio_path" in g and Path(g["audio_path"]).is_file() for g in _ark_rg_50
+            ), _ark_rg_50
+            _ark_st_50 = _json_50.loads(
+                (_srv_50.status_dir / f"{_ark_id_50}.json").read_text(encoding="utf-8")
+            )
+            _ark_st_50.update({"state": "done", "filename": "ark_out.mp4"})
+            (_srv_50.status_dir / f"{_ark_id_50}.json").write_text(
+                _json_50.dumps(_ark_st_50), encoding="utf-8"
+            )
+            _mp4_50 = b"\x00\x00\x00\x18ftypmp42" + bytes(range(64))
+            (_srv_50.output_dir / "ark_out.mp4").write_bytes(_mp4_50)
+            _c_50, _b_50, _ = _req_50(
+                f"/api/v3/contents/generations/tasks/{_ark_id_50}", expect=200
+            )
+            _ark_res_50 = _json_50.loads(_b_50)
+            assert _ark_res_50["status"] == "succeeded", _ark_res_50
+            assert _ark_res_50["progress"] == 100, _ark_res_50
+            _ark_vurl_50 = _ark_res_50["content"]["video_url"]
+            assert "?dl=" in _ark_vurl_50 and _key_50 not in _ark_vurl_50, _ark_vurl_50
+            assert _ark_vurl_50.startswith(_base_url_50 + "/api/outputs/")
+            _c_noauth, _b_noauth, _ = _raw_req_50(_ark_vurl_50)
+            assert _c_noauth == 200 and _b_noauth == _mp4_50
+            _c_rng, _b_rng, _h_rng = _raw_req_50(
+                _ark_vurl_50, headers={"Range": "bytes=0-15"}
+            )
+            assert _c_rng == 206 and _b_rng == _mp4_50[:16]
+            assert _h_rng.get("Content-Range") == f"bytes 0-15/{len(_mp4_50)}"
+            _tampered_50 = _ark_vurl_50[:-1] + ("0" if _ark_vurl_50[-1] != "0" else "1")
+            _c_tamp, _, _ = _raw_req_50(_tampered_50)
+            assert _c_tamp == 401, _c_tamp
+            _expired_tok_50 = _mint_download_token(_key_50, "ark_out.mp4", ttl_sec=-10)
+            _c_exp, _, _ = _raw_req_50(
+                f"{_base_url_50}/api/outputs/ark_out.mp4?dl={_expired_tok_50}"
+            )
+            assert _c_exp == 401, _c_exp
+            _wrong_file_tok_50 = _mint_download_token(_key_50, "sample.mp4")
+            _c_wf, _, _ = _raw_req_50(
+                f"{_base_url_50}/api/outputs/ark_out.mp4?dl={_wrong_file_tok_50}"
+            )
+            assert _c_wf == 401, _c_wf
+            _c_50, _b_50, _ = _req_50(
+                f"/v3/contents/generations/tasks/{_ark_id_50}", expect=200
+            )
+            assert _json_50.loads(_b_50)["status"] == "succeeded"
+            _c_50, _b_50, _ = _req_50(
+                "/api/v3/contents/generations/tasks", method="POST",
+                data=_json_50.dumps({"model": "magi-2-turbo", "prompt": "cancel me"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=200,
+            )
+            _ark2_id_50 = _json_50.loads(_b_50)["id"]
+            _ark2_pend_50 = _json_50.loads(
+                (_srv_50.pending_dir / f"{_ark2_id_50}.json").read_text(encoding="utf-8")
+            )
+            assert _ark2_pend_50["preset"] == "turbo", _ark2_pend_50
+            _c_50, _b_50, _ = _req_50(
+                f"/api/v3/contents/generations/tasks/{_ark2_id_50}", method="DELETE", expect=200
+            )
+            _del_ark_50 = _json_50.loads(_b_50)
+            assert _del_ark_50["id"] == _ark2_id_50
+            assert _del_ark_50["status"] == "cancelled" and _del_ark_50["cancelled"] == "queued"
+            assert not (_srv_50.pending_dir / f"{_ark2_id_50}.json").exists()
+            # Remote media URLs are blocked by default (SSRF safety)
+            _c_50, _b_50, _ = _req_50(
+                "/api/v3/contents/generations/tasks", method="POST",
+                data=_json_50.dumps({
+                    "model": "magi-2",
+                    "content": [
+                        {"type": "text", "text": "ssrf probe"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "http://example.invalid/x.png"},
+                            "role": "reference_image",
+                        },
+                    ],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=400,
+            )
+            assert _json_50.loads(_b_50)["error"] == "remote_media_url_disabled"
+            # Bad magic base64 rejected
+            _req_50(
+                "/api/v3/contents/generations/tasks", method="POST",
+                data=_json_50.dumps({
+                    "model": "magi-2",
+                    "content": [
+                        {"type": "text", "text": "bad magic"},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64,"
+                                + _base64_50.b64encode(b"not-a-png").decode("ascii")
+                            },
+                            "role": "first_frame",
+                        },
+                    ],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=415,
+            )
+
+            # ---- OpenAI /v1/models & /v1/videos compat -----------------------
+            _c_50, _b_50, _ = _req_50("/v1/models", expect=200)
+            _models_50 = _json_50.loads(_b_50)
+            _mids_50 = {m["id"] for m in _models_50.get("data", [])}
+            assert _models_50.get("object") == "list"
+            assert "magi-2" in _mids_50 and "magi-2-turbo" in _mids_50
+            _bnd_50 = "----Magi2Boundary50"
+
+            def _mp_part_50(name, value=None, filename=None, content_type=None, data=None):
+                _disp = f'Content-Disposition: form-data; name="{name}"'
+                if filename is not None:
+                    _disp += f'; filename="{filename}"'
+                _lines = [f"--{_bnd_50}", _disp]
+                if content_type:
+                    _lines.append(f"Content-Type: {content_type}")
+                _lines.append("")
+                _head = ("\r\n".join(_lines) + "\r\n").encode("utf-8")
+                _payload = data if data is not None else str(value).encode("utf-8")
+                return _head + _payload + b"\r\n"
+
+            _mp_body_50 = (
+                _mp_part_50("prompt", "a cat surfing a wave")
+                + _mp_part_50("model", "magi-2-fast")
+                + _mp_part_50("size", "896x512")
+                + _mp_part_50("seconds", "5")
+                + _mp_part_50(
+                    "input_reference",
+                    filename="ref.png",
+                    content_type="image/png",
+                    data=_png_a_50,
+                )
+                + f"--{_bnd_50}--\r\n".encode("utf-8")
+            )
+            _c_50, _b_50, _ = _req_50(
+                "/v1/videos", method="POST", data=_mp_body_50,
+                headers={"Content-Type": f"multipart/form-data; boundary={_bnd_50}"},
+                expect=200,
+            )
+            _ov_50 = _json_50.loads(_b_50)
+            assert _ov_50["object"] == "video" and _ov_50["status"] == "queued"
+            assert _ov_50["model"] == "magi-2-fast" and _ov_50["seconds"] == "5"
+            _ov_id_50 = _ov_50["id"]
+            _ov_pend_50 = _json_50.loads(
+                (_srv_50.pending_dir / f"{_ov_id_50}.json").read_text(encoding="utf-8")
+            )
+            assert _ov_pend_50["preset"] == "fast", _ov_pend_50
+            assert _ov_pend_50["resolution"] == "540p", _ov_pend_50
+            assert _ov_pend_50["aspect_ratio"] == "16:9", _ov_pend_50
+            _ov_img_50 = Path(_ov_pend_50["image"])
+            assert _ov_img_50.is_file() and _ov_img_50.parent == _srv_50.uploads_dir
+            assert _ov_img_50 == _ark_img_50, "content-addressed uploads must dedup"
+            _c_50, _b_50, _ = _req_50("/v1/videos?limit=10", expect=200)
+            _ov_list_50 = _json_50.loads(_b_50)
+            assert _ov_list_50.get("object") == "list"
+            assert any(v.get("id") == _ov_id_50 for v in _ov_list_50.get("data", []))
+            _c_50, _b_50, _ = _req_50(f"/v1/videos/{_ov_id_50}", expect=200)
+            _ov_get_50 = _json_50.loads(_b_50)
+            assert _ov_get_50["status"] == "queued" and _ov_get_50["progress"] == 0
+            _req_50(f"/v1/videos/{_ov_id_50}/content", expect=409)
+            _ov_st_50 = _json_50.loads(
+                (_srv_50.status_dir / f"{_ov_id_50}.json").read_text(encoding="utf-8")
+            )
+            _ov_st_50.update({"state": "done", "filename": "openai_out.mp4"})
+            (_srv_50.status_dir / f"{_ov_id_50}.json").write_text(
+                _json_50.dumps(_ov_st_50), encoding="utf-8"
+            )
+            _mp4_ov_50 = b"\x00\x00\x00\x18ftypmp42" + bytes(range(32, 96))
+            (_srv_50.output_dir / "openai_out.mp4").write_bytes(_mp4_ov_50)
+            _c_50, _b_50, _ = _req_50(f"/v1/videos/{_ov_id_50}", expect=200)
+            _ov_done_50 = _json_50.loads(_b_50)
+            assert _ov_done_50["status"] == "completed" and _ov_done_50["progress"] == 100
+            assert _ov_done_50["completed_at"] is not None and _ov_done_50["error"] is None
+            _c_50, _b_50, _h_50 = _req_50(
+                f"/v1/videos/{_ov_id_50}/content",
+                headers={"Range": "bytes=0-15"}, expect=206,
+            )
+            assert _b_50 == _mp4_ov_50[:16]
+            assert _h_50.get("Content-Range") == f"bytes 0-15/{len(_mp4_ov_50)}"
+            _vdl_50 = _mint_download_token(_key_50, "openai_out.mp4")
+            _c_vdl, _b_vdl, _ = _raw_req_50(
+                f"{_base_url_50}/v1/videos/{_ov_id_50}/content?dl={_vdl_50}"
+            )
+            assert _c_vdl == 200 and _b_vdl == _mp4_ov_50
+            _c_50, _b_50, _ = _req_50(
+                "/v1/videos", method="POST",
+                data=_json_50.dumps({"prompt": "delete me", "model": "magi-2"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=200,
+            )
+            _ov3_id_50 = _json_50.loads(_b_50)["id"]
+            _c_50, _b_50, _ = _req_50(
+                f"/v1/videos/{_ov3_id_50}", method="DELETE", expect=200
+            )
+            _ov3_del_50 = _json_50.loads(_b_50)
+            assert _ov3_del_50["id"] == _ov3_id_50 and _ov3_del_50["deleted"] is True
+            assert _ov3_del_50["object"] == "video.deleted"
+            assert not (_srv_50.pending_dir / f"{_ov3_id_50}.json").exists()
+            # Malformed multipart rejected
+            _req_50(
+                "/v1/videos", method="POST", data=b"not-multipart",
+                headers={"Content-Type": "multipart/form-data; boundary=zzz"}, expect=400,
+            )
+            # Unsupported model rejected
+            _req_50(
+                "/v1/videos", method="POST",
+                data=_json_50.dumps({"prompt": "x", "model": "sora-2"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, expect=400,
+            )
+            # ?dl= must not be accepted on POST routes
+            _dl_post_50 = _mint_download_token(_key_50, "sample.mp4")
+            _req_50(
+                f"/api/jobs?dl={_dl_post_50}", method="POST", data=b"{}",
+                headers={"Content-Type": "application/json", "X-API-Key": ""}, expect=401,
+            )
+
+            # ---- v0.7.1 adversarial audit regression checks -----------------
+            # 1) Empty api_key omits ?dl= on Ark v3 video_url
+            with tempfile.TemporaryDirectory() as _td_50nk:
+                _srv_50nk = create_server(_td_50nk, host="127.0.0.1", port=0, api_key="")
+                _thr_50nk = _threading_50.Thread(
+                    target=_srv_50nk.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+                )
+                _thr_50nk.start()
+                try:
+                    _base_50nk = f"http://127.0.0.1:{_srv_50nk.server_address[1]}"
+                    _c_nk, _b_nk, _ = _raw_req_50(
+                        _base_50nk + "/api/v3/contents/generations/tasks",
+                        method="POST",
+                        data=_json_50.dumps({"prompt": "nokey test", "model": "magi-2"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    assert _c_nk == 200, _c_nk
+                    _nk_id = _json_50.loads(_b_nk)["id"]
+                    _nk_st = _json_50.loads(
+                        (_srv_50nk.status_dir / f"{_nk_id}.json").read_text(encoding="utf-8")
+                    )
+                    _nk_st.update({"state": "done", "filename": "nokey.mp4"})
+                    (_srv_50nk.status_dir / f"{_nk_id}.json").write_text(
+                        _json_50.dumps(_nk_st), encoding="utf-8"
+                    )
+                    (_srv_50nk.output_dir / "nokey.mp4").write_bytes(_mp4_50)
+                    _c_nk, _b_nk, _ = _raw_req_50(
+                        _base_50nk + f"/api/v3/contents/generations/tasks/{_nk_id}"
+                    )
+                    _nk_url = _json_50.loads(_b_nk)["content"]["video_url"]
+                    assert _nk_url == _base_50nk + "/api/outputs/nokey.mp4", _nk_url
+                    assert "?dl=" not in _nk_url
+                finally:
+                    _srv_50nk.shutdown()
+                    _srv_50nk.server_close()
+                    _thr_50nk.join(timeout=5)
+            # 2) ?dl= rejected on SSE, GET /api/jobs, DELETE /v1/videos/<id>
+            _dl_any_50 = _mint_download_token(_key_50, "sample.mp4")
+            _req_50(
+                f"/api/jobs/{_jid_50}/events?dl={_dl_any_50}",
+                headers={"X-API-Key": ""}, expect=401,
+            )
+            _req_50(f"/api/jobs?dl={_dl_any_50}", headers={"X-API-Key": ""}, expect=401)
+            _req_50(
+                f"/v1/videos/{_ov3_id_50}?dl={_dl_any_50}", method="DELETE",
+                headers={"X-API-Key": ""}, expect=401,
+            )
+            # 3) HEAD video content ?dl= -> 200 0 bytes, then DELETE resets _head_only
+            _c_h50, _b_h50, _h_h50 = _raw_req_50(
+                f"{_base_url_50}/v1/videos/{_ov_id_50}/content?dl={_vdl_50}", method="HEAD"
+            )
+            assert _c_h50 == 200 and _b_h50 == b"", (_c_h50, _b_h50[:80])
+            assert _h_h50.get("Content-Length") == str(len(_mp4_ov_50))
+            _c_d50, _b_d50, _ = _req_50(f"/v1/videos/{_ov_id_50}", method="DELETE", expect=200)
+            assert _json_50.loads(_b_d50)["deleted"] is True
+            # 4) DELETE /api/jobs -> 405 with Allow header (no DELETE advertised)
+            _c_a50, _b_a50, _h_a50 = _req_50("/api/jobs", method="DELETE", expect=405)
+            _allow_50 = _h_a50.get("Allow", "")
+            assert "GET" in _allow_50 and "POST" in _allow_50 and "DELETE" not in _allow_50, _allow_50
+            _c_o50, _b_o50, _h_o50 = _req_50("/api/jobs", method="OPTIONS", expect=405)
+            assert "DELETE" in _h_o50.get("Allow", "")
+            # 5) _csrf_ok passes behind --trust-proxy with X-Forwarded-Proto https
+            with tempfile.TemporaryDirectory() as _td_50tp:
+                _srv_50tp = create_server(
+                    _td_50tp, host="127.0.0.1", port=0, api_key=_key_50, trust_proxy=True
+                )
+                _thr_50tp = _threading_50.Thread(
+                    target=_srv_50tp.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+                )
+                _thr_50tp.start()
+                try:
+                    _base_50tp = f"http://127.0.0.1:{_srv_50tp.server_address[1]}"
+                    _tp_headers = {
+                        "X-API-Key": _key_50,
+                        "Content-Type": "application/json",
+                        "Host": "example.com",
+                        "Origin": "https://example.com",
+                        "X-Forwarded-Proto": "https",
+                    }
+                    _c_tp, _b_tp, _ = _raw_req_50(
+                        _base_50tp + "/api/jobs", method="POST",
+                        data=_json_50.dumps({"prompt": "csrf proxy test"}).encode("utf-8"),
+                        headers=_tp_headers,
+                    )
+                    assert _c_tp == 202, (_c_tp, _b_tp[:200])
+                finally:
+                    _srv_50tp.shutdown()
+                    _srv_50tp.server_close()
+                    _thr_50tp.join(timeout=5)
+            _c_tp2, _b_tp2, _ = _raw_req_50(
+                _base_url_50 + "/api/jobs", method="POST",
+                data=_json_50.dumps({"prompt": "csrf proxy test"}).encode("utf-8"),
+                headers={
+                    "X-API-Key": _key_50,
+                    "Content-Type": "application/json",
+                    "Host": "example.com",
+                    "Origin": "https://example.com",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert _c_tp2 == 403, (_c_tp2, _b_tp2[:200])
+            # 6) _build_public_base_url rejects poisoned Host values
+            class _DummyHandler50:
+                def __init__(self, _host):
+                    self.headers = {"Host": _host}
+                    self.server = _srv_50
+            for _bad_host in ("evil%2f", "host:abc", "good.example\r\nEvil: 1", "host:0"):
+                _pb50 = Magi2Handler._build_public_base_url(_DummyHandler50(_bad_host))
+                assert _pb50 == f"http://127.0.0.1:{_srv_50.server_address[1]}", (_bad_host, _pb50)
+            assert (
+                Magi2Handler._build_public_base_url(_DummyHandler50("good.example:8080"))
+                == "http://good.example:8080"
+            )
+            # 7) iterative multipart parser: quoted boundary, quoted '; name=prompt',
+            #    binary CRLF payload, max_parts cap
+            _q_bnd50 = "b;nd;q"
+            _bin50 = b"\x00bin\r\n--notboundary\r\n\r\nEND\r"
+            _mp50 = (
+                (
+                    f"--{_q_bnd50}\r\n"
+                    'Content-Disposition: form-data; name="prompt"\r\n\r\nhello\r\n'
+                    f"--{_q_bnd50}\r\n"
+                    'Content-Disposition: form-data; name="input_reference"; '
+                    'filename="shot;01; name=prompt.png"\r\n'
+                    "Content-Type: image/png\r\n\r\n"
+                ).encode("utf-8")
+                + _bin50
+                + f"\r\n--{_q_bnd50}--\r\n".encode("utf-8")
+            )
+            _parts50 = _parse_multipart_form_data(
+                f'multipart/form-data; boundary="{_q_bnd50}"', _mp50
+            )
+            assert len(_parts50) == 2, _parts50
+            assert _parts50[0]["name"] == "prompt" and _parts50[0]["data"] == b"hello"
+            assert _parts50[1]["name"] == "input_reference"
+            assert _parts50[1]["filename"] == "shot;01; name=prompt.png"
+            assert _parts50[1]["data"] == _bin50
+            try:
+                _parse_multipart_form_data(
+                    f'multipart/form-data; boundary="{_q_bnd50}"', _mp50, max_parts=1
+                )
+                raise AssertionError("[50] max_parts must reject extra parts")
+            except ValueError:
+                pass
+            # 8) startup guard + remote URL validation
+            with tempfile.TemporaryDirectory() as _td_50g:
+                try:
+                    create_server(
+                        _td_50g, host="0.0.0.0", port=0, api_key="", allow_remote_media=True
+                    )
+                    raise AssertionError(
+                        "[50] non-loopback + allow_remote_media + empty key must fail"
+                    )
+                except ValueError:
+                    pass
+            for _bad_url50 in (
+                "ftp://example.com/a.png",
+                "file:///etc/passwd",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://127.0.0.1:1/a.png",
+            ):
+                try:
+                    _validate_remote_url(_bad_url50, allow_private=False)
+                    raise AssertionError(f"[50] remote URL must be blocked: {_bad_url50}")
+                except ValueError:
+                    pass
+            _validate_remote_url("http://1.1.1.1/a.png", allow_private=False)
+            _validate_remote_url("http://127.0.0.1:1/a.png", allow_private=True)
         finally:
             _srv_50.shutdown()
             _srv_50.server_close()

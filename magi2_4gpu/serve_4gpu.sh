@@ -126,7 +126,25 @@ HTTP_ARGS=(
   --host "$HOST"
   --port "$PORT"
   --max-upload-mb "$MAX_UPLOAD_MB"
+  --default-preset "$MAGI2_PRESET"
+  --compat-resolution "${MAGI2_COMPAT_RESOLUTION:-720p}"
+  --compat-max-seconds "${MAGI2_COMPAT_MAX_SECONDS:-8}"
 )
+if [[ -n "${MAGI2_PUBLIC_BASE_URL:-}" ]]; then
+  HTTP_ARGS+=(--public-base-url "$MAGI2_PUBLIC_BASE_URL")
+fi
+if [[ "${MAGI2_TRUST_PROXY:-0}" == "1" ]]; then
+  HTTP_ARGS+=(--trust-proxy)
+fi
+if [[ "${MAGI2_ALLOW_REMOTE_MEDIA:-0}" == "1" ]]; then
+  HTTP_ARGS+=(--allow-remote-media)
+fi
+if [[ "${MAGI2_ALLOW_PRIVATE_REMOTE_MEDIA:-0}" == "1" ]]; then
+  HTTP_ARGS+=(--allow-private-remote-media)
+fi
+if [[ "${MAGI2_COMPAT_ENHANCE:-0}" == "1" ]]; then
+  HTTP_ARGS+=(--compat-enhance)
+fi
 if [[ -n "$API_KEY" ]]; then
   # Pass the secret via env only (never on the command line / ps aux).
   export MAGI2_HTTP_API_KEY="$API_KEY"

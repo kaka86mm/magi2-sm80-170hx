@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
-  <img alt="Version" src="https://img.shields.io/badge/version-v0.7.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/>
+  <img alt="Version" src="https://img.shields.io/badge/version-v0.7.1-38bdf8?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-105%2F105%20%7C%2080%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Model" src="https://img.shields.io/badge/model-MAGI--2%20(482B%2F27B%20W4A8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
@@ -16,6 +16,7 @@
 
 <p align="center">
   面向四卡 <b>NVIDIA CMP 170HX 80GB</b>（<code>270 W</code> 功耗墙、双岛 <code>Dual-NV12</code>）的 <b>MAGI-2</b>（<code>482B / 27B 激活音视频 DiT · W4A8 · 36/36 MoE 全常驻显存</code>）全显存 <b>Ulysses SP=4 + MoE EP=4</b> 推理引擎、<b>3 编译单元零溢出 <code>sm_80</code> C++ 引擎</b>（<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>，<b>105/105 编译内核 · 80 个 C ABI 导出 · 50/50 Tier-1 门禁</b>，<code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code>）与 <b>异步双岛 NV12-P2P + 4-Slot 全双工 Copy-Engine DMA <code>all_to_all</code></b>。<br/>
+  <b>v0.7.1</b> 新增 <b>火宝短剧（Huobao Drama）</b> 原生无缝接入（Sand.ai Ark v3 接口）与标准 OpenAI <code>/v1/videos</code> API，以及模型到预设路由与 MAGI-2 Studio 修复 —— <b>105/105 Kernels (0-byte spill) | 80 C ABI | 50/50 Tier-1</b> 引擎保持不变。<br/>
   <b>v0.7.0</b> 新增五大优化与体验路线（<b>G1–G5</b>）：校准的步感知二阶 TaylorSeer 缓存修复 v0.6 的 720p <code>Fast</code> 0-HIT 缺陷（v0.6 0-HIT：<code>181.2 s</code>，<code>SSIM 0.9675 / PSNR 31.83 dB / 音频 0.9947</code>；放宽阈值的一阶 <code>Fast</code>：4 HITs <code>[6,8,10,12]</code> @ <code>141.7 s</code>，但 <code>SSIM 0.9330 / PSNR 24.79 dB</code>；二阶二次 <code>Fast</code>：相同 4 HITs @ <code>139.4 s</code>，相对 v0.6 0-HIT <b><code>-41.8 s</code></b>，<code>PSNR 24.79 → 31.11 dB</code> / <code>+6.32 dB</code>，<code>SSIM 0.9641</code>，<code>音频 0.9929 / 0.9998</code>）、层自适应二维块稀疏 <code>--sage-layer-schedule</code>（540p ABBA <b><code>3,480.4 ms</code></b>，相对 <code>10A</code> <b><code>1.177×</code></b>，540p <code>fast</code> <code>44.1 s</code> / 720p <code>fast</code> <code>99.0 s</code>）、内容寻址条件缓存（热 HIT <code>0.01–0.03 s</code>，相对冷态 <code>8–21 s</code> <b><code>&gt;500×</code></b>）、一键预设 <code>quality/balanced/fast/turbo/draft</code> + <code>--save-meta</code> 元数据 + 四 rank 同步协作取消（<b><code>4.75 s</code></b>），以及零依赖 HTTP+SSE <b>MAGI-2 Studio</b> 守护服务与空闲显存自动卸载（每卡 <b><code>65,953 MiB → 8 MiB</code></b>）。端到端 720p I2V 在 <code>quality/balanced/fast/turbo</code> 下分别达到 <b><code>139.4 s</code>（<code>2.40×</code>）/ <code>101.7 s</code>（<code>3.29×</code>）/ <code>99.0 s</code>（<code>3.38×</code>）/ <code>86.4 s</code>（<code>3.88×</code>）</b>，540p T2V 达到 <b><code>48.4 s</code>（<code>2.93×</code>）/ <code>44.1 s</code>（<code>3.21×</code>）/ <code>40.6 s</code>（<code>3.49×</code>）/ <code>39.4 s</code>（<code>3.60×</code>）</b>（<code>draft</code> 12 步），Stage 4 解码 <code>5.6–6.3 s</code>（540p）/ <code>8.1–8.9 s</code>（720p）。<br/>
   <b>v0.6.0</b> 曾将 <b>540p 16 步去噪</b>从 <code>141.7 s</code> → <code>97.6 s</code>（v0.1）→ <code>79.7 s</code>（v0.2）→ <code>73.6 s</code>（v0.3）→ <code>72.6 s</code>（v0.4）→ <code>69.8 s</code>（v0.5）进一步压至 <b>Tier-1 默认 <code>68.9 s</code></b>（<code>SSIM 0.9619 / 32.72 dB / 音频 0.9457</code>）/ <b>Tier-2 推荐 <code>61.9 s</code></b>（<code>--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse</code>，<code>音频 0.9986 / env 0.9998</code>）/ <b>Tier-2 + <code>Taylor</code> <code>52.1 s</code></b>（<b>较基线 <code>2.06× / 2.29× / 2.72×</code></b>）；并将 <b>720p I2V 16 步去噪</b>压至 <b>Tier-1 默认 <code>181.2 s</code></b>（<code>34+1 Single-Slot</code>，<code>74.90 GiB</code> = <code>-1.71 GiB</code>，<b><code>0</code> 次分配器重试</b>，<code>SSIM 0.9675 / 31.83 dB / 音频 0.9947</code>）/ <b>Tier-2 推荐 <code>118.3 s</code></b>（<code>0.81 s</code> GPU 4-buffer HIT ×4，<code>75.67 GiB</code> = <code>-0.95 GiB</code>，<b><code>0</code> 次重试</b>，<code>2.83×</code>）/ <b>Tier-2 Turbo <code>114.8 s</code></b>（<code>--sage-dense-steps 1</code>，<b><code>2.92×</code></b> vs 基线），外加 <b>540p <code>5.7–6.2 s</code> / 720p <code>8.1–8.8 s</code>（Tier-2 <code>d=2</code> <code>8.1 s</code>、Tier-2 <code>d=1</code> <code>8.4 s</code>、Tier-1 Fast <code>8.8 s</code>）Stage 4 VAE 解码</b>。
 </p>
@@ -23,6 +24,13 @@
 ---
 
 ## 核心技术亮点
+
+### v0.7.1 —— 火宝短剧原生无缝接入（Sand.ai Ark v3）与 OpenAI /v1/videos API
+
+- **原生 Sand.ai Ark v3 兼容**（`/api/v3/contents/generations/tasks` 与 `/v3/contents/generations/tasks`，`POST` / `GET` / `DELETE`）：与 **[chatfire-AI/huobao-drama](https://github.com/chatfire-AI/huobao-drama)**（`v5.0.8+` 内置 `Sand.ai MAGI-2` 适配器）100% 无缝对接，**火宝短剧零代码改动**。支持内联 `data:...;base64,...` 首帧图像、多参考图（`reference_image`，最多 9 张）、参考音频（`reference_audio`，最多 3 段）与参考视频（`reference_video`，最多 3 段），全部经 MAGI-2 原生 `reference_groups` 传入；内容寻址上传去重（在重复角色设定图上最大化 Track G3 `ConditionCache` HIT）、`1080p → 720p` 分辨率收敛（`MAGI2_COMPAT_RESOLUTION`）与安全时长钳制（`MAGI2_COMPAT_MAX_SECONDS`，默认 `8 s`），以及**短时效单文件 HMAC 下载令牌（`?dl=`）**，让上游制片端直接拉取 `video_url` 而无需暴露 `MAGI2_HTTP_API_KEY`。
+- **标准 OpenAI `/v1/models` 与 `/v1/videos` 兼容**（`POST /v1/videos` 同时支持 JSON 与纯标准库 `multipart/form-data` 的 `input_reference`、`GET /v1/videos`、`GET /v1/videos/{id}` 返回 `0..100` 进度、`GET/HEAD /v1/videos/{id}/content` 支持 HTTP `206 Range`、`DELETE /v1/videos/{id}` 原子取消）：可直接接入 Open WebUI、LiteLLM、`Toonflow-app`、`HKUDS/ViMax` 与 OpenAI Video SDK 客户端。
+- **模型到预设路由**：`magi-2` 使用服务端默认预设（`MAGI2_PRESET`，默认 `balanced`），而 `magi-2-quality`、`magi-2-balanced`、`magi-2-fast`、`magi-2-turbo`、`magi-2-draft` 直接路由至对应的 v0.7 预设。
+- **MAGI-2 Studio 内置修复**：修复历史列表中 `GET /api/jobs` 的 `stat.S_ISREG(st.st_mode)` HTTP 500 回归，以及 `[hidden]{display:none !important}` CSS 规则。
 
 ### v0.7.0：五大优化与体验路线（G1–G5）—— 校准二阶 TaylorSeer、层自适应二维稀疏、条件缓存、一键预设与零依赖 MAGI-2 Studio
 
@@ -339,7 +347,7 @@ bash magi2_4gpu/run_4gpu.sh \
   --no-enhance --resolution 540p --serve-queue ./queue_dir --output ./queue_dir/out
 ```
 
-#### 主要 v0.7.0 与 v0.6.0 CLI 参数与环境变量
+#### 主要 v0.7.1 / v0.7.0 与 v0.6.0 CLI 参数与环境变量
 
 | CLI 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---:|---|
@@ -356,6 +364,13 @@ bash magi2_4gpu/run_4gpu.sh \
 | — | `MAGI2_CACHE_AUDIO_RATIO` | 校准值 | Track G1 覆盖基础音频阈值比例（`a_thr = v_thr * ratio`），不是 `a_consec_scale`。 |
 | — | `MAGI2_HTTP_HOST` / `MAGI2_HTTP_PORT` | `127.0.0.1` / `8765` | v0.7 Track G5 Studio HTTP/SSE 绑定地址与端口。 |
 | — | `MAGI2_HTTP_API_KEY` | 空 | 仅环境变量 API key（绝不放 CLI、绝不出现在 `ps aux`；`hmac.compare_digest` 鉴权）。 |
+| — | `MAGI2_COMPAT_RESOLUTION` | `720p` | Sand.ai Ark v3 / OpenAI 兼容接口默认分辨率；为 4× 170HX 显存安全将 `1080p → 720p` 收敛（`serve_4gpu.sh` → `--compat-resolution`）。 |
+| — | `MAGI2_COMPAT_MAX_SECONDS` | `8` | 兼容 `POST` 请求的安全时长钳制（秒，`1..15`；`serve_4gpu.sh` → `--compat-max-seconds`）。 |
+| — | `MAGI2_COMPAT_ENHANCE` | `0`（关闭） | 兼容请求默认开启提示词增强器（`1` → `--compat-enhance`）。 |
+| — | `MAGI2_PUBLIC_BASE_URL` | 自动（`Host` 头） | 反向代理后用于生成绝对 `video_url` / `?dl=` 下载链接的公网基址（`serve_4gpu.sh` → `--public-base-url`）。 |
+| — | `MAGI2_TRUST_PROXY` | `0`（关闭） | 构造绝对 URL 时信任反向代理的 `X-Forwarded-Proto: https`（`1` → `--trust-proxy`）。 |
+| — | `MAGI2_ALLOW_REMOTE_MEDIA` | `0`（关闭） | 允许兼容请求使用 `http(s)://` 媒体 URL（默认仅 `data:...;base64,...`；`1` → `--allow-remote-media`）。 |
+| — | `MAGI2_ALLOW_PRIVATE_REMOTE_MEDIA` | `0`（关闭） | 在 `MAGI2_ALLOW_REMOTE_MEDIA=1` 时允许私网/回环/链路本地主机（面向不可信客户端请保持关闭）。 |
 | — | `MAGI2_SERVE_QUEUE` / `MAGI2_OUTPUT_DIR` | `./magi2_queue` / `$MAGI2_SERVE_QUEUE/out` | `serve_4gpu.sh` 的持久化文件队列与输出目录。 |
 | `--a2a-fp8-mixed {0,off,h2s,all}` / `--no-a2a-fp8-mixed` | `MAGI2_A2A_FP8_MIXED` | `off` | 仅视频段 FP8 E4M3 grp128；音频/文本保持精确 BF16。Tier-2 推荐 `h2s`。 |
 | `--sage-mask-reuse` / `--sage-mask-reuse-interval` / `--sage-mask-reuse-start` | `MAGI2_SAGE_MASK_REUSE` / `MAGI2_SAGE_MASK_REUSE_INTERVAL` / `MAGI2_SAGE_MASK_REUSE_START` | `0`（`INTERVAL=2`、`START=2`） | Track F5b 每 K-block 1-bit 位图复用；100% 位级一致，`9G` 中 Step 2 墙钟 `-31.4 ms/步`。 |
@@ -383,7 +398,32 @@ bash magi2_4gpu/run_4gpu.sh \
 | — | `MAGI2_FFMPEG_PRESET` | `veryfast` | 流式 `ffmpeg` 预设。 |
 | — | `MAGI2_SAGE_SPARSE_BN64` | `0` | 成对 `BN=128` 稀疏核（默认）；`1` 强制回退旧 `BN=64`。 |
 
-### 5. 同机同启动 ABBA 剖析与精度门禁
+### 5. 三步接入指南：火宝短剧与 OpenAI `/v1/videos`
+
+**方案 A —— 接入火宝短剧（`chatfire-AI/huobao-drama`，创意/剧本 → 完整多镜头短剧）**：
+1. 在 4× CMP 170HX 主机上启动 `serve_4gpu.sh`（`MAGI2_HTTP_HOST=0.0.0.0`、`MAGI2_HTTP_API_KEY="your-secret-key"`、`MAGI2_PRESET=balanced`、`MAGI2_COMPAT_RESOLUTION=720p`、`MAGI2_IDLE_UNLOAD_SEC=300`）。
+2. 在火宝短剧 设置 → 视频模型 中选择 **`Sand.ai (MAGI-2)`**，Base URL 填 `http://<gpu-host>:8765`，模型填 `magi-2`（或 `magi-2-fast` / `magi-2-turbo`），API Key 填 `your-secret-key`。
+3. 将创意或剧本丢进火宝短剧 —— 其 Agents 自动拆解角色与分镜，并在本地 4× 170HX 上逐镜头渲染 720p 音视频，云端 API 成本为零。
+
+**方案 B —— 标准 OpenAI `/v1/videos`（`curl` / Open WebUI / LiteLLM / ViMax）**：
+```bash
+# 1) 提交任务（JSON 或纯标准库 multipart/form-data，带 -F input_reference=@frame.jpg）
+curl -sS -X POST http://<gpu-host>:8765/v1/videos \
+  -H "Authorization: Bearer your-secret-key" \
+  -F prompt="A cinematic close-up of a lantern-lit street at dusk" \
+  -F model=magi-2-fast -F size=1280x720 -F seconds=5 \
+  -F input_reference=@frame.jpg
+
+# 2) 轮询进度（0..100）
+curl -sS http://<gpu-host>:8765/v1/videos/<id> \
+  -H "Authorization: Bearer your-secret-key"
+
+# 3) 下载成片 MP4（支持 HTTP 206 Range）
+curl -sSL http://<gpu-host>:8765/v1/videos/<id>/content \
+  -H "Authorization: Bearer your-secret-key" -o output.mp4
+```
+
+### 6. 同机同启动 ABBA 剖析与精度门禁
 ```bash
 # 完整 v0.7 门禁：零溢出编译 + Tier-1 50/50 + 同机 10A-10C ABBA 矩阵
 # （环境变量驱动；四卡 CMP 170HX 主机需设置 MAGI2_REMOTE_HOST / MAGI2_REMOTE_DIR）

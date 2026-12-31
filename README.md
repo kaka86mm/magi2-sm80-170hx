@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
-  <img alt="Version" src="https://img.shields.io/badge/version-v0.7.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/>
+  <img alt="Version" src="https://img.shields.io/badge/version-v0.7.1-38bdf8?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="SM80 0-Spill" src="https://img.shields.io/badge/SM80%200--Spill-105%2F105%20%7C%2080%20C%20ABI-10b981?style=flat-square&amp;labelColor=0f172a"/>
   <img alt="Model" src="https://img.shields.io/badge/model-MAGI--2%20(482B%2F27B%20W4A8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
@@ -16,6 +16,7 @@
 
 <p align="center">
   All-VRAM <b>Ulysses SP=4 + MoE EP=4</b> inference engine, a <b>3-TU zero-spill <code>sm_80</code> CUDA C++ engine</b> (<code>magi2_sm80_ext.cu</code> + <code>magi2_moe_int8.cu</code> + <code>magi2_sage_attn.cu</code>, <b>105/105 compiled kernels · 80 C ABI exports · 50/50 Tier-1 tests</b>, <code>0 bytes stack / 0 bytes spill / 0 bytes lmem</code> gate), and <b>Async Dual-Island NV12-P2P + 4-Slot Full-Duplex Copy-Engine DMA <code>all_to_all</code></b> for <b>MAGI-2</b> (<code>482B / 27B active audio-video DiT · W4A8 · 36/36 MoE resident in VRAM</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  <b>v0.7.1</b> adds native drop-in compatibility with <b>Huobao Drama (火宝短剧)</b> via Sand.ai Ark v3 endpoints and a standard OpenAI <code>/v1/videos</code> API, plus model-to-preset routing and MAGI-2 Studio fixes — with the <b>105/105 Kernels (0-byte spill) | 80 C ABI | 50/50 Tier-1</b> engine unchanged.<br/>
   <b>v0.7.0</b> adds five optimization &amp; UX tracks (<b>G1–G5</b>): calibrated step-aware 2nd-order TaylorSeer cache fixing v0.6's 720p <code>Fast</code> 0-HIT bug (v0.6 0-HIT: <code>181.2 s</code>, <code>SSIM 0.9675 / PSNR 31.83 dB / Audio 0.9947</code>; relaxed 1st-order <code>Fast</code>: 4 HITs <code>[6,8,10,12]</code> at <code>141.7 s</code> but <code>SSIM 0.9330 / PSNR 24.79 dB</code>; 2nd-order quadratic <code>Fast</code>: same 4 HITs at <code>139.4 s</code>, <b><code>-41.8 s</code></b> vs v0.6's 0-HIT run, <code>PSNR 24.79 → 31.11 dB</code> / <code>+6.32 dB</code>, <code>SSIM 0.9641</code>, <code>Audio 0.9929 / 0.9998</code>), layer-adaptive 2D block-sparse <code>--sage-layer-schedule</code> (<b><code>3,480.4 ms</code></b> 540p ABBA, <b><code>1.177×</code></b> vs <code>10A</code>, <code>44.1 s</code> 540p <code>fast</code> / <code>99.0 s</code> 720p <code>fast</code>), content-addressed condition cache (<code>0.01–0.03 s</code> warm HIT, <b><code>&gt;500×</code></b> vs <code>8–21 s</code> cold), one-flag presets <code>quality/balanced/fast/turbo/draft</code> + <code>--save-meta</code> sidecars + synchronized 4-rank cooperative cancel (<b><code>4.75 s</code></b>), and a zero-dependency HTTP+SSE <b>MAGI-2 Studio</b> daemon with idle VRAM unload (<b><code>65,953 MiB → 8 MiB</code></b> per GPU). End-to-end 720p I2V hits <b><code>139.4 s</code> (<code>2.40×</code>) / <code>101.7 s</code> (<code>3.29×</code>) / <code>99.0 s</code> (<code>3.38×</code>) / <code>86.4 s</code> (<code>3.88×</code>)</b> across <code>quality/balanced/fast/turbo</code>, and 540p T2V hits <b><code>48.4 s</code> (<code>2.93×</code>) / <code>44.1 s</code> (<code>3.21×</code>) / <code>40.6 s</code> (<code>3.49×</code>) / <code>39.4 s</code> (<code>3.60×</code>)</b> (<code>draft</code> 12-step), with Stage 4 decode <code>5.6–6.3 s</code> (540p) / <code>8.1–8.9 s</code> (720p).<br/>
   <b>v0.6.0</b> pushed <b>540p 16-step denoise</b> from <code>141.7 s</code> → <code>97.6 s</code> (v0.1) → <code>79.7 s</code> (v0.2) → <code>73.6 s</code> (v0.3) → <code>72.6 s</code> (v0.4) → <code>69.8 s</code> (v0.5) to <b><code>68.9 s</code> Tier-1 Default</b> (<code>SSIM 0.9619 / 32.72 dB / Audio 0.9457</code>) / <b><code>61.9 s</code> Tier-2 Recommended</b> (<code>--sage-sparse --sage-top-p 0.92 --a2a-fp8-mixed h2s --sage-mask-reuse</code>, <code>Audio 0.9986 / env 0.9998</code>) / <b><code>52.1 s</code> Tier-2 + <code>Taylor</code></b> (<b><code>2.06× / 2.29× / 2.72×</code> vs baseline</b>), and <b>720p I2V 16-step denoise</b> to <b><code>181.2 s</code> Tier-1 Default</b> (<code>34+1 Single-Slot</code>, <code>74.90 GiB</code> = <code>-1.71 GiB</code>, <b><code>0</code> allocator retries</b>, <code>SSIM 0.9675 / 31.83 dB / Audio 0.9947</code>) / <b><code>118.3 s</code> Tier-2 Recommended</b> (<code>0.81 s</code> GPU 4-buffer HIT ×4, <code>75.67 GiB</code> = <code>-0.95 GiB</code>, <b><code>0</code> retries</b>, <code>2.83×</code>) / <b><code>114.8 s</code> Tier-2 Turbo</b> (<code>--sage-dense-steps 1</code>, <b><code>2.92×</code></b> vs baseline), plus <b><code>5.7–6.2 s</code> (540p) / <code>8.1–8.8 s</code> (720p: <code>8.1 s</code> Tier-2 <code>d=2</code>, <code>8.4 s</code> Tier-2 <code>d=1</code>, <code>8.8 s</code> Tier-1 Fast) Stage 4 VAE decode</b>.
 </p>
@@ -23,6 +24,13 @@
 ---
 
 ## Highlights & Key Engineering Wins
+
+### v0.7.1 — Huobao Drama Native Drop-In (Sand.ai Ark v3) & OpenAI /v1/videos API
+
+- **Native Sand.ai Ark v3 Compatibility** (`/api/v3/contents/generations/tasks` and `/v3/contents/generations/tasks`, `POST` / `GET` / `DELETE`): 100% drop-in compatible with **[chatfire-AI/huobao-drama](https://github.com/chatfire-AI/huobao-drama)** (`v5.0.8+` built-in `Sand.ai MAGI-2` adapter) with **zero code changes** to Huobao Drama. Supports inline `data:...;base64,...` first-frame images, multi-reference images (`reference_image`, up to 9), reference audio (`reference_audio`, up to 3), and reference video (`reference_video`, up to 3) via MAGI-2's native `reference_groups`, content-addressed upload dedup (maximizing Track G3 `ConditionCache` HITs across repeated character sheets), `1080p → 720p` (`MAGI2_COMPAT_RESOLUTION`) & safe duration clamping (`MAGI2_COMPAT_MAX_SECONDS`, default `8 s`), and **short-lived per-file HMAC download tokens (`?dl=`)** so upstream studios fetch `video_url` cleanly without exposing `MAGI2_HTTP_API_KEY`.
+- **Standard OpenAI `/v1/models` & `/v1/videos` Compatibility** (`POST /v1/videos` supporting both JSON and pure-stdlib `multipart/form-data` with `input_reference`, `GET /v1/videos`, `GET /v1/videos/{id}` with `0..100` progress, `GET/HEAD /v1/videos/{id}/content` with HTTP `206 Range`, `DELETE /v1/videos/{id}` atomic cancel): plugs directly into Open WebUI, LiteLLM, `Toonflow-app`, `HKUDS/ViMax`, and OpenAI Video SDK clients.
+- **Model-to-Preset Routing**: `magi-2` uses the server default preset (`MAGI2_PRESET`, default `balanced`), while `magi-2-quality`, `magi-2-balanced`, `magi-2-fast`, `magi-2-turbo`, and `magi-2-draft` route directly to the matching v0.7 preset.
+- **Built-in MAGI-2 Studio Fixes**: Fixed `GET /api/jobs` `stat.S_ISREG(st.st_mode)` HTTP 500 regression in the History list and `[hidden]{display:none !important}` CSS rule.
 
 ### v0.7.0: Five Optimization & UX Tracks (G1–G5) — Calibrated 2nd-Order TaylorSeer, Layer-Adaptive 2D Sparsity, Condition Cache, One-Flag Presets & Zero-Dependency MAGI-2 Studio
 
@@ -342,7 +350,7 @@ bash magi2_4gpu/run_4gpu.sh \
 # Drop JSON specs into ./queue_dir/pending/*.json; touch ./queue_dir/STOP to exit cleanly (0 MiB).
 ```
 
-#### Key v0.7.0 & v0.6.0 CLI Flags & Environment Variables
+#### Key v0.7.1 / v0.7.0 & v0.6.0 CLI Flags & Environment Variables
 
 | CLI Flag | Env Var | Default | Notes |
 |---|---|---:|---|
@@ -359,6 +367,13 @@ bash magi2_4gpu/run_4gpu.sh \
 | — | `MAGI2_CACHE_AUDIO_RATIO` | calibrated | Track G1 override for the base audio threshold ratio (`a_thr = v_thr * ratio`), NOT `a_consec_scale`. |
 | — | `MAGI2_HTTP_HOST` / `MAGI2_HTTP_PORT` | `127.0.0.1` / `8765` | v0.7 Track G5 Studio HTTP/SSE bind address and port. |
 | — | `MAGI2_HTTP_API_KEY` | empty | Env-only API key (never pass on CLI, never exposed in `ps aux`; `hmac.compare_digest` auth). |
+| — | `MAGI2_COMPAT_RESOLUTION` | `720p` | Sand.ai Ark v3 / OpenAI compat default resolution; clamps `1080p → 720p` for 4× 170HX VRAM safety (`serve_4gpu.sh` → `--compat-resolution`). |
+| — | `MAGI2_COMPAT_MAX_SECONDS` | `8` | Safe duration clamp in seconds (`1..15`) for compat `POST` requests (`serve_4gpu.sh` → `--compat-max-seconds`). |
+| — | `MAGI2_COMPAT_ENHANCE` | `0` (OFF) | Enable the prompt enhancer by default for compat requests (`1` → `--compat-enhance`). |
+| — | `MAGI2_PUBLIC_BASE_URL` | auto (`Host` header) | Public base URL for absolute `video_url` / `?dl=` download links behind a reverse proxy (`serve_4gpu.sh` → `--public-base-url`). |
+| — | `MAGI2_TRUST_PROXY` | `0` (OFF) | Trust `X-Forwarded-Proto: https` from a reverse proxy when building absolute URLs (`1` → `--trust-proxy`). |
+| — | `MAGI2_ALLOW_REMOTE_MEDIA` | `0` (OFF) | Allow `http(s)://` media URLs in compat requests (default: `data:...;base64,...` only; `1` → `--allow-remote-media`). |
+| — | `MAGI2_ALLOW_PRIVATE_REMOTE_MEDIA` | `0` (OFF) | Allow private/loopback/link-local hosts when `MAGI2_ALLOW_REMOTE_MEDIA=1` (keep OFF for untrusted clients). |
 | — | `MAGI2_SERVE_QUEUE` / `MAGI2_OUTPUT_DIR` | `./magi2_queue` / `$MAGI2_SERVE_QUEUE/out` | Persistent file queue and output directory for `serve_4gpu.sh`. |
 | `--a2a-fp8-mixed {0,off,h2s,all}` / `--no-a2a-fp8-mixed` | `MAGI2_A2A_FP8_MIXED` | `off` | Video-span-only FP8 E4M3 grp128; audio/text stay exact BF16. Recommend `h2s` for Tier-2. |
 | `--sage-mask-reuse` / `--sage-mask-reuse-interval` / `--sage-mask-reuse-start` | `MAGI2_SAGE_MASK_REUSE` / `MAGI2_SAGE_MASK_REUSE_INTERVAL` / `MAGI2_SAGE_MASK_REUSE_START` | `0` (`INTERVAL=2`, `START=2`) | Track F5b 1-bit/K-block bitset reuse; 100% bit-exact, `-31.4 ms/step` Step 2 wall in `9G`. |
@@ -386,7 +401,32 @@ bash magi2_4gpu/run_4gpu.sh \
 | — | `MAGI2_FFMPEG_PRESET` | `veryfast` | Streaming `ffmpeg` preset. |
 | — | `MAGI2_SAGE_SPARSE_BN64` | `0` | Paired `BN=128` sparse kernel (default); `1` forces legacy `BN=64` fallback. |
 
-### 5. Same-Boot ABBA Profiling & Parity Gate
+### 5. 3-Step Integration Guide: Huobao Drama & OpenAI `/v1/videos`
+
+**Option A — Connect Huobao Drama (`chatfire-AI/huobao-drama`, Idea/Script → Full Multi-Shot Drama)**:
+1. Start `serve_4gpu.sh` on the 4× CMP 170HX host (`MAGI2_HTTP_HOST=0.0.0.0`, `MAGI2_HTTP_API_KEY="your-secret-key"`, `MAGI2_PRESET=balanced`, `MAGI2_COMPAT_RESOLUTION=720p`, `MAGI2_IDLE_UNLOAD_SEC=300`).
+2. In Huobao Drama Settings → Video Model → select **`Sand.ai (MAGI-2)`**, set Base URL to `http://<gpu-host>:8765`, Model to `magi-2` (or `magi-2-fast` / `magi-2-turbo`), and API Key to `your-secret-key`.
+3. Drop an idea or script into Huobao Drama — its Agents break down characters/storyboards and render every 720p audio-video shot locally on your 4× 170HX at zero cloud API cost.
+
+**Option B — Standard OpenAI `/v1/videos` (`curl` / Open WebUI / LiteLLM / ViMax)**:
+```bash
+# 1) Submit (JSON or pure-stdlib multipart/form-data with -F input_reference=@frame.jpg)
+curl -sS -X POST http://<gpu-host>:8765/v1/videos \
+  -H "Authorization: Bearer your-secret-key" \
+  -F prompt="A cinematic close-up of a lantern-lit street at dusk" \
+  -F model=magi-2-fast -F size=1280x720 -F seconds=5 \
+  -F input_reference=@frame.jpg
+
+# 2) Poll progress (0..100)
+curl -sS http://<gpu-host>:8765/v1/videos/<id> \
+  -H "Authorization: Bearer your-secret-key"
+
+# 3) Download the finished MP4 (HTTP 206 Range supported)
+curl -sSL http://<gpu-host>:8765/v1/videos/<id>/content \
+  -H "Authorization: Bearer your-secret-key" -o output.mp4
+```
+
+### 6. Same-Boot ABBA Profiling & Parity Gate
 ```bash
 # Full v0.7 deploy gate: build zero-spill extension + Tier-1 50/50 + same-boot 10A-10C ABBA matrix
 # (env-driven; requires MAGI2_REMOTE_HOST / MAGI2_REMOTE_DIR on a 4x CMP 170HX host)

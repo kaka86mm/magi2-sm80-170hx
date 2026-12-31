@@ -9,24 +9,62 @@ SSE job progress streams, upload validation, and Range-capable output serving.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import datetime
+import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
 import signal
+import socket
+import stat
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|json|md)$")
-UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{16,64}\.(png|jpg|webp)$")
+UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{16,64}\.(png|jpg|webp|wav|mp3|flac|ogg|m4a|mp4|webm)$")
+IMAGE_UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{16,64}\.(png|jpg|webp)$")
+ALLOWED_MEDIA_EXTS = {"png", "jpg", "webp", "wav", "mp3", "flac", "ogg", "m4a", "mp4", "webm"}
+MULTIPART_PARAM_RE = re.compile(
+    r';\s*([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))'
+)
+
+OPENAI_VIDEO_MODELS = (
+    "magi-2",
+    "magi-2-quality",
+    "magi-2-balanced",
+    "magi-2-fast",
+    "magi-2-turbo",
+    "magi-2-draft",
+)
+COMPAT_MODEL_PRESETS = {
+    "magi-2-quality": "quality",
+    "magi-2-balanced": "balanced",
+    "magi-2-fast": "fast",
+    "magi-2-turbo": "turbo",
+    "magi-2-draft": "draft",
+}
+ASPECT_RATIO_VALUES = {
+    "16:9": 16.0 / 9.0,
+    "9:16": 9.0 / 16.0,
+    "4:3": 4.0 / 3.0,
+    "3:4": 3.0 / 4.0,
+    "1:1": 1.0,
+    "21:9": 21.0 / 9.0,
+}
+RESOLUTION_SHORT_SIDE = {"352p": 352, "480p": 480, "540p": 540, "720p": 720}
 
 TERMINAL_STATES = {"done", "cancelled", "failed"}
 VALID_PRESETS = {"quality", "balanced", "fast", "turbo", "draft"}
@@ -129,6 +167,133 @@ def _safe_output_name(name):
     return None
 
 
+def _resolve_status_filename(obj):
+    if not isinstance(obj, dict):
+        return None
+    filename = _safe_output_name(obj.get("filename"))
+    if filename is not None:
+        return filename
+    for key in ("output", "output_file", "meta_file"):
+        raw = obj.get(key)
+        if isinstance(raw, str):
+            cand = _safe_output_name(os.path.basename(raw))
+            if cand is not None:
+                return cand
+    return None
+
+
+def _validate_remote_url(url: str, *, allow_private: bool):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise ValueError("invalid remote media URL")
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("only http/https URLs are supported")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("remote media URL hostname is required")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid remote media URL port")
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if not (1 <= port <= 65535):
+        raise ValueError("invalid remote media URL port")
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("remote media hostname could not be resolved")
+    if not infos:
+        raise ValueError("remote media hostname could not be resolved")
+    for info in infos:
+        sockaddr = info[4]
+        ip_text = str(sockaddr[0])
+        if "%" in ip_text:
+            ip_text = ip_text.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_text)
+        except ValueError:
+            raise ValueError("remote media resolved to an invalid address")
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            raise ValueError("remote media address is not allowed")
+        if not allow_private and (ip.is_loopback or ip.is_private):
+            raise ValueError("private or loopback remote media address is not allowed")
+    return parsed
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allow_private: bool = False):
+        super().__init__()
+        self.allow_private = bool(allow_private)
+        self.redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if self.redirect_count > 5:
+            raise ValueError("too many redirects")
+        _validate_remote_url(resolved, allow_private=self.allow_private)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get("location") or headers.get("uri")
+        if not location:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            return None
+        resolved = urllib.parse.urljoin(req.full_url, location.strip())
+        self.redirect_count += 1
+        try:
+            if self.redirect_count > 5:
+                raise ValueError("too many redirects")
+            _validate_remote_url(resolved, allow_private=self.allow_private)
+            new_req = self.redirect_request(req, fp, code, msg, headers, resolved)
+        except Exception:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            raise
+        if new_req is None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            return None
+        try:
+            fp.close()
+        except Exception:
+            pass
+        return self.parent.open(new_req, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_safe_media_opener(allow_private: bool):
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_SafeRedirectHandler(allow_private=allow_private))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+    return opener
+
+
+def _redact_query_secrets(msg: str) -> str:
+    def repl(m):
+        key = urllib.parse.unquote_plus(m.group(2)).lower()
+        if key in ("token", "dl"):
+            return f"{m.group(1)}{m.group(2)}=REDACTED"
+        return m.group(0)
+    return re.sub(r"([?&])([^=&\s\"']+)=([^&\s\"']*)", repl, msg)
+
+
 def _sanitize_status_for_http(d):
     """Strip absolute server filesystem paths before exposing status over HTTP."""
     if not isinstance(d, dict):
@@ -143,15 +308,7 @@ def _sanitize_status_for_http(d):
         cc = dict(cc)
         cc.pop("cache_dir", None)
         out["cond_cache"] = cc
-    filename = _safe_output_name(out.get("filename"))
-    if filename is None:
-        for key in ("output", "output_file", "meta_file"):
-            raw = d.get(key)
-            if isinstance(raw, str):
-                cand = _safe_output_name(os.path.basename(raw))
-                if cand is not None:
-                    filename = cand
-                    break
+    filename = _resolve_status_filename(d)
     if filename is not None:
         out["filename"] = filename
         out["output_url"] = f"/api/outputs/{filename}"
@@ -177,6 +334,343 @@ def _detect_image_ext(data: bytes):
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
     return None
+
+
+def _detect_media_ext(data: bytes, kind: str):
+    if kind == "image":
+        return _detect_image_ext(data)
+    if kind == "audio":
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            return "wav"
+        if data.startswith(b"ID3") or (
+            len(data) >= 4
+            and data[0] == 0xFF
+            and (data[1] & 0xE0) == 0xE0
+            and (data[1] & 0x18) != 0x08
+            and (data[1] & 0x06) != 0x00
+            and data[1] != 0xFE
+        ):
+            return "mp3"
+        if data.startswith(b"fLaC"):
+            return "flac"
+        if data.startswith(b"OggS"):
+            return "ogg"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "m4a"
+        return None
+    if kind == "video":
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "mp4"
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            return "webm"
+        return None
+    return None
+
+
+def _mint_download_token(api_key: str, filename: str, ttl_sec: int = 7200) -> str:
+    if not api_key:
+        return ""
+    exp = int(time.time()) + int(ttl_sec)
+    sig = hmac.new(
+        api_key.encode("utf-8"),
+        f"dl:{filename}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{exp}.{sig}"
+
+
+def _verify_download_token(api_key: str, filename: str, token: str) -> bool:
+    if not api_key or not isinstance(token, str) or "." not in token:
+        return False
+    exp_s, sig = token.split(".", 1)
+    if not (exp_s.isascii() and exp_s.isdigit()):
+        return False
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = hmac.new(
+        api_key.encode("utf-8"),
+        f"dl:{filename}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    try:
+        return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_compat_model(model_name: str, default_preset: str) -> tuple[str, str]:
+    raw = (model_name or "").strip()
+    m = raw.lower()
+    for prefix in ("sandai/", "local/"):
+        if m.startswith(prefix):
+            m = m[len(prefix):]
+            raw = raw[len(prefix):]
+            break
+    if m in COMPAT_MODEL_PRESETS:
+        return (m, COMPAT_MODEL_PRESETS[m])
+    if m in ("magi-2", "magi-2-preview", ""):
+        return (raw or "magi-2", default_preset)
+    if m.startswith("magi-2"):
+        return (raw, default_preset)
+    raise ValueError(f"unsupported model: {model_name!r}")
+
+
+def _parse_openai_size(size_str: str, default_res: str) -> tuple[str, str]:
+    text = (size_str or "").strip().lower()
+    if not text:
+        return (default_res, "16:9")
+    m = re.fullmatch(r"(\d{2,5})\s*[x×]\s*(\d{2,5})", text)
+    if not m:
+        raise ValueError(f"invalid size: {size_str!r}")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        raise ValueError(f"invalid size: {size_str!r}")
+    ratio = w / h
+    aspect_ratio = min(
+        VALID_ASPECT_RATIOS,
+        key=lambda ar: abs(math.log(ratio / ASPECT_RATIO_VALUES[ar])),
+    )
+    short_side = min(w, h)
+    if short_side <= 384:
+        resolution = "352p"
+    elif short_side <= 496:
+        resolution = "480p"
+    elif short_side <= 576:
+        resolution = "540p"
+    else:
+        resolution = "720p"
+    return (resolution, aspect_ratio)
+
+
+def _default_size_for(resolution: str, aspect_ratio: str) -> str:
+    short = RESOLUTION_SHORT_SIDE.get(str(resolution), 720)
+    ar = str(aspect_ratio or "16:9")
+    if ar == "16:9":
+        w, h = int(round(short * 16 / 9)), short
+    elif ar == "9:16":
+        w, h = short, int(round(short * 16 / 9))
+    elif ar == "4:3":
+        w, h = int(round(short * 4 / 3)), short
+    elif ar == "3:4":
+        w, h = short, int(round(short * 4 / 3))
+    elif ar == "21:9":
+        w, h = int(round(short * 21 / 9)), short
+    else:
+        w, h = short, short
+    w = max(2, w - (w % 2))
+    h = max(2, h - (h % 2))
+    return f"{w}x{h}"
+
+
+def _status_progress_pct(obj: dict) -> int:
+    if not isinstance(obj, dict):
+        return 0
+    state = str(obj.get("state", "")).strip().lower()
+    if state == "done":
+        return 100
+    if state == "queued":
+        return 0
+    if state == "encoding":
+        return 5
+    if state == "decoding":
+        return 95
+    try:
+        steps = int(obj.get("steps") or 0)
+    except (TypeError, ValueError):
+        steps = 0
+    try:
+        step = float(obj.get("step") or 0.0)
+    except (TypeError, ValueError):
+        step = 0.0
+    if steps <= 0 and state not in ("denoising", "failed", "cancelled"):
+        return 0
+    pct = int(round(5 + 88 * step / max(steps, 1)))
+    pct = min(94, max(5, pct))
+    return pct
+
+
+class _ApiError(Exception):
+    def __init__(self, status: int, error: str, message: str = "", **extra):
+        super().__init__(message or error)
+        self.status = int(status)
+        self.error = error
+        self.message = message
+        self.extra = dict(extra)
+
+
+def _unescape_quoted(value: str) -> str:
+    return re.sub(r"\\(.)", r"\1", value)
+
+
+def _parse_multipart_params(header_value: str) -> dict:
+    params = {}
+    for m in MULTIPART_PARAM_RE.finditer(header_value or ""):
+        key = m.group(1).lower()
+        if key in params:
+            continue
+        if m.group(2) is not None:
+            params[key] = _unescape_quoted(m.group(2))
+        else:
+            params[key] = m.group(3) or ""
+    return params
+
+
+def _parse_multipart_form_data(content_type: str, body: bytes, max_parts: int = 32):
+    ct = content_type or ""
+    if ";" not in ct:
+        raise ValueError("missing multipart boundary")
+    main, _params = ct.split(";", 1)
+    if main.strip().lower() != "multipart/form-data":
+        raise ValueError("not multipart/form-data")
+    boundary = _parse_multipart_params(ct).get("boundary")
+    if not boundary or len(boundary) > 200:
+        raise ValueError("missing multipart boundary")
+    try:
+        delim = b"--" + boundary.encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError("invalid multipart boundary")
+    if body.startswith(delim):
+        pos = len(delim)
+    else:
+        idx = body.find(b"\r\n" + delim)
+        if idx >= 0:
+            pos = idx + 2 + len(delim)
+        else:
+            idx = body.find(b"\n" + delim)
+            if idx < 0:
+                raise ValueError("malformed multipart body")
+            pos = idx + 1 + len(delim)
+    parts = []
+    closed = False
+    while True:
+        if body.startswith(b"--", pos):
+            closed = True
+            break
+        if body.startswith(b"\r\n", pos):
+            pos += 2
+        elif body.startswith(b"\n", pos):
+            pos += 1
+        else:
+            raise ValueError("malformed multipart delimiter")
+        idx_crlf = body.find(b"\r\n" + delim, pos)
+        idx_lf = body.find(b"\n" + delim, pos)
+        if idx_crlf >= 0 and (idx_lf < 0 or idx_crlf <= idx_lf):
+            next_idx, sep_len = idx_crlf, 2
+        elif idx_lf >= 0:
+            next_idx, sep_len = idx_lf, 1
+        else:
+            raise ValueError("missing multipart closing boundary")
+        if len(parts) >= max_parts:
+            raise ValueError("too many multipart parts")
+        seg = body[pos:next_idx]
+        crlf_idx = seg.find(b"\r\n\r\n")
+        lf_idx = seg.find(b"\n\n")
+        if crlf_idx >= 0 and (lf_idx < 0 or crlf_idx <= lf_idx):
+            sep_idx, header_sep_len = crlf_idx, 4
+        elif lf_idx >= 0:
+            sep_idx, header_sep_len = lf_idx, 2
+        else:
+            raise ValueError("malformed multipart part headers")
+        header_blob = seg[:sep_idx]
+        data = seg[sep_idx + header_sep_len:]
+        headers = {}
+        for line in header_blob.replace(b"\r\n", b"\n").split(b"\n"):
+            if not line:
+                continue
+            if b":" not in line:
+                raise ValueError("malformed multipart header")
+            hk, hv = line.split(b":", 1)
+            try:
+                headers[hk.decode("latin-1").strip().lower()] = hv.decode("latin-1").strip()
+            except UnicodeDecodeError:
+                raise ValueError("malformed multipart header")
+        disp = headers.get("content-disposition", "")
+        if not disp.lower().startswith("form-data"):
+            raise ValueError("unsupported content-disposition")
+        disp_params = _parse_multipart_params(disp)
+        name = disp_params.get("name")
+        filename = disp_params.get("filename")
+        if not name:
+            raise ValueError("multipart part missing name")
+        parts.append({
+            "name": name,
+            "filename": filename,
+            "content_type": headers.get("content-type", ""),
+            "data": data,
+        })
+        pos = next_idx + sep_len + len(delim)
+    if not closed:
+        raise ValueError("missing multipart closing boundary")
+    if not parts:
+        raise ValueError("empty multipart body")
+    return parts
+
+
+def _parse_seed_field(raw):
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("invalid seed")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text == "":
+            return None
+        try:
+            val = int(text, 10)
+        except ValueError:
+            raise ValueError("invalid seed")
+    else:
+        raise ValueError("invalid seed")
+    if val == -1:
+        return None
+    if not (0 <= val <= 0x7FFFFFFF):
+        raise ValueError("invalid seed")
+    return val
+
+
+def _parse_bool_field(raw, default: bool) -> bool:
+    if raw is None or raw == "":
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    raise ValueError("invalid boolean")
+
+
+def _parse_steps_field(raw, default: int) -> int:
+    if raw is None or raw == "":
+        return int(default)
+    if isinstance(raw, bool):
+        raise ValueError("invalid steps")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        try:
+            val = int(raw.strip(), 10)
+        except ValueError:
+            raise ValueError("invalid steps")
+    else:
+        raise ValueError("invalid steps")
+    if not (4 <= val <= 50):
+        raise ValueError("invalid steps")
+    return val
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _content_type_for(name: str) -> str:
@@ -264,7 +758,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ utils
     def log_message(self, fmt, *args):
         if os.environ.get("MAGI2_HTTP_LOG"):
-            msg = re.sub(r"token=[^&\s]+", "token=REDACTED", fmt % args)
+            msg = _redact_query_secrets(fmt % args)
             print(f"[magi2-http] {self.address_string()} - {msg}", flush=True)
 
     def send_response(self, code, message=None):
@@ -295,6 +789,13 @@ class Magi2Handler(BaseHTTPRequestHandler):
         payload = {"ok": False, "error": error}
         payload.update(extra)
         self._send_json(code, payload)
+
+    def _send_method_not_allowed(self, allow: str):
+        self._send_json(
+            405,
+            {"ok": False, "error": "method_not_allowed", "allow": allow},
+            extra_headers={"Allow": allow},
+        )
 
     def _send_html(self, html: str):
         data = html.encode("utf-8")
@@ -397,9 +898,18 @@ class Magi2Handler(BaseHTTPRequestHandler):
             return True
         method = getattr(self, "command", "GET")
         parts = [p for p in urllib.parse.unquote(parsed.path).split("/") if p]
+        is_events = (
+            len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "events"
+        )
+        is_outputs = len(parts) == 3 and parts[0] == "api" and parts[1] == "outputs"
+        is_video_content = (
+            len(parts) == 4
+            and parts[0] == "v1"
+            and parts[1] == "videos"
+            and parts[3] == "content"
+        )
         token_allowed = method in ("GET", "HEAD") and (
-            (len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "events")
-            or (len(parts) == 3 and parts[0] == "api" and parts[1] == "outputs")
+            is_events or is_outputs or is_video_content
         )
         if not token_allowed:
             return False
@@ -410,6 +920,21 @@ class Magi2Handler(BaseHTTPRequestHandler):
         for token in qs.get("token", []):
             if match(token):
                 return True
+        if is_outputs or is_video_content:
+            dl_tokens = qs.get("dl", [])
+            if dl_tokens:
+                filename = None
+                if is_outputs:
+                    filename = _safe_output_name(parts[2])
+                else:
+                    video_id = parts[2]
+                    if JOB_ID_RE.fullmatch(video_id):
+                        st = _read_json(self.server.status_dir / f"{video_id}.json")
+                        filename = _resolve_status_filename(st)
+                if filename:
+                    for dl in dl_tokens:
+                        if _verify_download_token(expected, filename, dl):
+                            return True
         return False
 
     def _csrf_ok(self) -> bool:
@@ -429,7 +954,12 @@ class Magi2Handler(BaseHTTPRequestHandler):
             host_hdr = self.headers.get("Host", "").strip()
             hp = urllib.parse.urlsplit("//" + host_hdr)
             hh = (hp.hostname or "").lower()
-            hport = hp.port or 80
+            xfp_https = False
+            if getattr(self.server, "trust_proxy", False):
+                xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+                xfp_https = xfp == "https"
+            default_hport = 443 if xfp_https else 80
+            hport = hp.port or default_hport
         except ValueError:
             return False
         if not oh or not hh:
@@ -450,22 +980,25 @@ class Magi2Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._head_only = False
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
+        self._send_method_not_allowed("GET, HEAD, POST, DELETE")
 
     def do_PUT(self):
         self._head_only = False
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
+        self._send_method_not_allowed("GET, HEAD, POST, DELETE")
 
     def do_DELETE(self):
-        self._head_only = False
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD, POST"})
+        self._handle("DELETE")
 
     def _handle(self, method: str):
         self._head_only = method == "HEAD"
         try:
             parsed = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(parsed.path)
-            if path == "/api" or path.startswith("/api/"):
+            if (
+                path == "/api" or path.startswith("/api/")
+                or path == "/v1" or path.startswith("/v1/")
+                or path == "/v3" or path.startswith("/v3/")
+            ):
                 if not self._auth_ok(parsed):
                     self._send_json(
                         401,
@@ -473,7 +1006,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
                         extra_headers={"WWW-Authenticate": "Bearer"},
                     )
                     return
-            if method == "POST" and not self._csrf_ok():
+            if method in ("POST", "DELETE") and not self._csrf_ok():
                 self._send_error_json(403, "csrf_blocked")
                 return
             self._dispatch(method, path, parsed)
@@ -516,6 +1049,31 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 filename = path[len("/api/outputs/") :]
                 self._handle_output(filename)
                 return
+            if path == "/v1/models":
+                self._handle_openai_models()
+                return
+            if path == "/v1/videos":
+                self._handle_openai_list_videos(parsed)
+                return
+            if path.startswith("/v1/videos/"):
+                rest = path[len("/v1/videos/") :]
+                parts = rest.split("/")
+                if len(parts) == 1 and parts[0]:
+                    self._handle_openai_get_video(parts[0])
+                    return
+                if len(parts) == 2 and parts[0] and parts[1] == "content":
+                    self._handle_openai_video_content(parts[0])
+                    return
+                self._send_error_json(404, "not_found")
+                return
+            for prefix in ("/api/v3/contents/generations/tasks/", "/v3/contents/generations/tasks/"):
+                if path.startswith(prefix):
+                    task_id = path[len(prefix) :]
+                    if task_id and "/" not in task_id:
+                        self._handle_ark_get_task(task_id)
+                    else:
+                        self._send_error_json(404, "not_found")
+                    return
             self._send_error_json(404, "not_found")
             return
 
@@ -534,10 +1092,35 @@ class Magi2Handler(BaseHTTPRequestHandler):
                     return
                 self._send_error_json(404, "not_found")
                 return
+            if path in ("/api/v3/contents/generations/tasks", "/v3/contents/generations/tasks"):
+                self._handle_ark_create_task()
+                return
+            if path == "/v1/videos":
+                self._handle_openai_create_video()
+                return
             self._send_error_json(404, "not_found")
             return
 
-        self._send_error_json(405, "method_not_allowed", allow="GET, HEAD, POST")
+        if method == "DELETE":
+            for prefix in ("/api/v3/contents/generations/tasks/", "/v3/contents/generations/tasks/"):
+                if path.startswith(prefix):
+                    task_id = path[len(prefix) :]
+                    if task_id and "/" not in task_id:
+                        self._handle_ark_delete_task(task_id)
+                    else:
+                        self._send_error_json(404, "not_found")
+                    return
+            if path.startswith("/v1/videos/"):
+                rest = path[len("/v1/videos/") :]
+                if rest and "/" not in rest:
+                    self._handle_openai_delete_video(rest)
+                else:
+                    self._send_error_json(404, "not_found")
+                return
+            self._send_method_not_allowed("GET, HEAD, POST")
+            return
+
+        self._send_method_not_allowed("GET, HEAD, POST, DELETE")
 
     # ------------------------------------------------------------------ health
     def _handle_health(self):
@@ -590,7 +1173,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
                     st = p.stat()
                 except OSError:
                     continue
-                if st.is_file():
+                if stat.S_ISREG(st.st_mode):
                     entries.append((st.st_mtime_ns, p))
             entries.sort(key=lambda x: x[0], reverse=True)
             paths = [p for _, p in entries[: max(limit * 2, 100)]]
@@ -707,10 +1290,9 @@ class Magi2Handler(BaseHTTPRequestHandler):
             self.server.sse_sem.release()
             self.close_connection = True
 
-    def _handle_cancel_job(self, job_id: str):
+    def _cancel_job_internal(self, job_id: str):
         if not JOB_ID_RE.fullmatch(job_id):
-            self._send_error_json(400, "invalid_job_id")
-            return
+            return 400, {"ok": False, "error": "invalid_job_id"}
         pending_path = self.server.pending_dir / f"{job_id}.json"
         status_path = self._status_path(job_id)
         running_path = self.server.running_dir / f"{job_id}.json"
@@ -720,8 +1302,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
         if status_obj is not None:
             state = str(status_obj.get("state", "")).lower()
             if state in TERMINAL_STATES:
-                self._send_json(200, {"ok": True, "job_id": job_id, "already_terminal": state})
-                return
+                return 200, {"ok": True, "job_id": job_id, "already_terminal": state}
 
         try:
             pending_path.unlink()
@@ -729,8 +1310,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
         except FileNotFoundError:
             removed_pending = False
         except OSError:
-            self._send_error_json(500, "cancel_failed")
-            return
+            return 500, {"ok": False, "error": "cancel_failed"}
 
         if removed_pending:
             now = time.time()
@@ -744,42 +1324,164 @@ class Magi2Handler(BaseHTTPRequestHandler):
             try:
                 _atomic_write_json(status_path, status_obj)
             except OSError:
-                self._send_error_json(500, "status_write_failed")
-                return
+                return 500, {"ok": False, "error": "status_write_failed"}
             try:
                 cancel_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._send_json(200, {"ok": True, "job_id": job_id, "cancelled": "queued"})
-            return
+            return 200, {"ok": True, "job_id": job_id, "cancelled": "queued"}
 
         if status_obj is None and not running_path.is_file():
-            self._send_error_json(404, "job_not_found")
-            return
+            return 404, {"ok": False, "error": "job_not_found"}
         try:
             _atomic_write_text(
                 cancel_path,
                 json.dumps({"job_id": job_id, "requested_at": time.time()}) + "\n",
             )
         except OSError:
-            self._send_error_json(500, "cancel_failed")
-            return
-        self._send_json(
-            200, {"ok": True, "job_id": job_id, "cancelled": "running", "cancel_requested": True}
-        )
+            return 500, {"ok": False, "error": "cancel_failed"}
+        return 200, {
+            "ok": True,
+            "job_id": job_id,
+            "cancelled": "running",
+            "cancel_requested": True,
+        }
+
+    def _handle_cancel_job(self, job_id: str):
+        code, payload = self._cancel_job_internal(job_id)
+        self._send_json(code, payload)
+
+    def _send_api_error(self, exc: _ApiError):
+        payload = {"ok": False, "error": exc.error}
+        if exc.message:
+            payload["message"] = exc.message
+        payload.update(exc.extra)
+        self._send_json(exc.status, payload)
+
+    def _enqueue_job_record(
+        self,
+        *,
+        prompt: str,
+        preset: str,
+        resolution: str,
+        aspect_ratio: str,
+        seconds: float,
+        fps: float,
+        steps: int,
+        seed: int,
+        enhance: bool,
+        image_path=None,
+        upload_id=None,
+        model=None,
+        reference_groups=None,
+        size=None,
+    ):
+        try:
+            pending_count = sum(1 for p in self.server.pending_dir.glob("*.json") if p.is_file())
+        except OSError:
+            pending_count = 0
+        if pending_count >= self.server.max_pending_jobs:
+            raise _ApiError(429, "queue_full")
+
+        validated_groups = None
+        if reference_groups:
+            uploads_root = self.server.uploads_dir
+            validated_groups = []
+            for grp in reference_groups:
+                if not isinstance(grp, dict):
+                    raise _ApiError(400, "invalid_reference_groups")
+                new_grp = {}
+                for key in ("image_path", "audio_path", "video_path"):
+                    if key in grp and grp[key] is not None:
+                        raw_path = grp[key]
+                        if not isinstance(raw_path, str) or not raw_path:
+                            raise _ApiError(400, "invalid_reference_path")
+                        try:
+                            resolved = Path(raw_path).expanduser().resolve(strict=False)
+                        except OSError:
+                            raise _ApiError(400, "invalid_reference_path")
+                        if (
+                            not resolved.is_relative_to(uploads_root)
+                            or resolved == uploads_root
+                            or not resolved.is_file()
+                        ):
+                            raise _ApiError(400, "invalid_reference_path")
+                        new_grp[key] = str(resolved)
+                if new_grp:
+                    validated_groups.append(new_grp)
+
+        job_id = f"job_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        output_path = self.server.output_dir / f"{job_id}.mp4"
+        now = time.time()
+
+        item = {
+            "job_id": job_id,
+            "name": job_id,
+            "prompt": prompt,
+            "preset": preset,
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+            "seconds": seconds,
+            "fps": fps,
+            "steps": steps,
+            "seed": seed,
+            "enhance": enhance,
+            "output": str(output_path),
+        }
+        if image_path is not None:
+            item["image"] = image_path
+        if upload_id not in (None, ""):
+            item["upload_id"] = upload_id
+        if validated_groups:
+            item["reference_groups"] = validated_groups
+
+        status_obj = {
+            "job_id": job_id,
+            "state": "queued",
+            "created_at": now,
+            "updated_at": now,
+            "model": model or "magi-2",
+            "preset": preset,
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+            "seconds": seconds,
+            "fps": fps,
+            "steps": steps,
+            "seed": seed,
+            "enhance": enhance,
+            "prompt": prompt,
+            "prompt_summary": prompt[:160],
+            "output": str(output_path),
+            "filename": f"{job_id}.mp4",
+            "has_image": bool(image_path),
+        }
+        if size:
+            status_obj["size"] = size
+        if upload_id not in (None, ""):
+            status_obj["upload_id"] = upload_id
+
+        status_path = self._status_path(job_id)
+        pending_path = self.server.pending_dir / f"{job_id}.json"
+        try:
+            _atomic_write_json(status_path, status_obj)
+            _atomic_write_json(pending_path, item)
+        except OSError:
+            try:
+                status_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                pending_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise _ApiError(500, "queue_write_failed")
+        return job_id, item, status_obj
 
     def _handle_create_job(self):
         ct = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         if ct != "application/json":
             self.close_connection = True
             self._send_error_json(415, "unsupported_media_type")
-            return
-        try:
-            pending_count = sum(1 for p in self.server.pending_dir.glob("*.json") if p.is_file())
-        except OSError:
-            pending_count = 0
-        if pending_count >= self.server.max_pending_jobs:
-            self._send_error_json(429, "queue_full")
             return
         raw = self._read_body(MAX_JOB_BODY_BYTES)
         if raw is None:
@@ -883,7 +1585,7 @@ class Magi2Handler(BaseHTTPRequestHandler):
 
         upload_id = data.get("upload_id")
         if upload_id not in (None, ""):
-            if not isinstance(upload_id, str) or not UPLOAD_ID_RE.fullmatch(upload_id):
+            if not isinstance(upload_id, str) or not IMAGE_UPLOAD_ID_RE.fullmatch(upload_id):
                 self._send_error_json(400, "invalid_upload_id")
                 return
             upload_path = (self.server.uploads_dir / upload_id).resolve(strict=False)
@@ -893,64 +1595,22 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 return
             image_path = str(upload_path)
 
-        job_id = f"job_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        output_path = self.server.output_dir / f"{job_id}.mp4"
-        now = time.time()
-
-        item = {
-            "job_id": job_id,
-            "name": job_id,
-            "prompt": prompt,
-            "preset": preset,
-            "resolution": resolution,
-            "aspect_ratio": aspect_ratio,
-            "seconds": seconds,
-            "fps": fps,
-            "steps": steps,
-            "seed": seed,
-            "enhance": enhance,
-            "output": str(output_path),
-        }
-        if image_path is not None:
-            item["image"] = image_path
-
-        status_obj = {
-            "job_id": job_id,
-            "state": "queued",
-            "created_at": now,
-            "updated_at": now,
-            "preset": preset,
-            "resolution": resolution,
-            "aspect_ratio": aspect_ratio,
-            "seconds": seconds,
-            "fps": fps,
-            "steps": steps,
-            "seed": seed,
-            "enhance": enhance,
-            "prompt": prompt,
-            "prompt_summary": prompt[:160],
-            "output": str(output_path),
-            "filename": f"{job_id}.mp4",
-            "has_image": bool(image_path),
-        }
-        if upload_id not in (None, ""):
-            status_obj["upload_id"] = upload_id
-
-        status_path = self._status_path(job_id)
-        pending_path = self.server.pending_dir / f"{job_id}.json"
         try:
-            _atomic_write_json(status_path, status_obj)
-            _atomic_write_json(pending_path, item)
-        except OSError:
-            try:
-                status_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                pending_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._send_error_json(500, "queue_write_failed")
+            job_id, _item, status_obj = self._enqueue_job_record(
+                prompt=prompt,
+                preset=preset,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+                seconds=seconds,
+                fps=fps,
+                steps=steps,
+                seed=seed,
+                enhance=enhance,
+                image_path=image_path,
+                upload_id=upload_id,
+            )
+        except _ApiError as exc:
+            self._send_api_error(exc)
             return
 
         self._send_json(
@@ -963,6 +1623,913 @@ class Magi2Handler(BaseHTTPRequestHandler):
                 "status": _sanitize_status_for_http(status_obj),
                 "events_url": f"/api/jobs/{job_id}/events",
                 "output_url": f"/api/outputs/{job_id}.mp4",
+            },
+        )
+
+    # -------------------------------------------------------- compat helpers
+    def _build_public_base_url(self) -> str:
+        configured = getattr(self.server, "public_base_url", "") or ""
+        if configured:
+            return configured.rstrip("/")
+        host_hdr = (self.headers.get("Host") or "").strip()
+        host = ""
+        if host_hdr and (
+            re.fullmatch(r"\[[0-9A-Fa-f:]+\](?::\d{1,5})?", host_hdr)
+            or re.fullmatch(r"[A-Za-z0-9.-]+(?::\d{1,5})?", host_hdr)
+        ):
+            if host_hdr.startswith("["):
+                _h, _sep, _port_s = host_hdr.partition("]:")
+                port_s = _port_s if _sep else ""
+            elif ":" in host_hdr:
+                _h, port_s = host_hdr.rsplit(":", 1)
+            else:
+                port_s = ""
+            if not port_s:
+                host = host_hdr
+            else:
+                try:
+                    port_i = int(port_s)
+                except ValueError:
+                    port_i = 0
+                if 1 <= port_i <= 65535:
+                    host = host_hdr
+        if not host:
+            host = f"127.0.0.1:{self.server.server_address[1]}"
+        scheme = "http"
+        if getattr(self.server, "trust_proxy", False):
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if xfp == "https":
+                scheme = "https"
+        return f"{scheme}://{host}"
+
+    def _build_output_url(self, filename: str, *, absolute: bool = False) -> str:
+        path = f"/api/outputs/{urllib.parse.quote(filename)}"
+        if absolute:
+            api_key = getattr(self.server, "api_key", "")
+            if api_key:
+                token = _mint_download_token(api_key, filename)
+                if token:
+                    path = f"{path}?dl={token}"
+            return f"{self._build_public_base_url()}{path}"
+        return path
+
+    def _save_upload_bytes(self, raw: bytes, ext: str) -> str:
+        ext = str(ext or "").strip().lower()
+        if ext not in ALLOWED_MEDIA_EXTS:
+            raise _ApiError(400, "unsupported_media_type", "unsupported media extension")
+        uploads_dir = self.server.uploads_dir
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(raw).hexdigest()[:32]
+        filename = f"{digest}.{ext}"
+        dest = uploads_dir / filename
+        try:
+            if dest.is_symlink():
+                dest.unlink()
+        except OSError:
+            raise _ApiError(500, "upload_write_failed", "failed to store media")
+        try:
+            resolved_dest = dest.resolve(strict=False)
+        except OSError:
+            raise _ApiError(500, "upload_write_failed", "failed to store media")
+        if not resolved_dest.is_relative_to(uploads_dir) or resolved_dest == uploads_dir:
+            raise _ApiError(400, "invalid_upload_path", "upload path is outside uploads directory")
+        try:
+            if dest.is_file() and dest.stat().st_size == len(raw):
+                return str(resolved_dest)
+        except OSError:
+            pass
+        tmp = uploads_dir / f".ingest.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise _ApiError(500, "upload_write_failed", "failed to store media")
+        try:
+            final_resolved = dest.resolve(strict=False)
+        except OSError:
+            final_resolved = resolved_dest
+        if not final_resolved.is_relative_to(uploads_dir) or final_resolved == uploads_dir:
+            raise _ApiError(400, "invalid_upload_path", "upload path is outside uploads directory")
+        return str(final_resolved)
+
+    def _ingest_data_uri(self, ref: str, kind: str) -> str:
+        if "," not in ref:
+            raise _ApiError(400, "invalid_data_uri", "data URI is missing a comma")
+        meta, raw_payload = ref.split(",", 1)
+        if "base64" not in [s.strip().lower() for s in meta.split(";")[1:]]:
+            raise _ApiError(400, "invalid_data_uri", "data URI must be base64 encoded")
+        max_bytes = self.server.max_upload_bytes
+        if len(raw_payload) > max_bytes * 4 // 3 + 128:
+            raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+        payload = "".join(raw_payload.split())
+        if len(payload) > max_bytes * 4 // 3 + 128:
+            raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (ValueError, binascii.Error):
+            raise _ApiError(400, "invalid_base64", "data URI contains invalid base64")
+        if len(raw) > max_bytes:
+            raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+        ext = _detect_media_ext(raw, kind)
+        if ext is None:
+            raise _ApiError(415, "unsupported_media_type", f"invalid {kind} data")
+        return self._save_upload_bytes(raw, ext)
+
+    def _ingest_remote_url(self, url: str, kind: str) -> str:
+        allow_private = bool(getattr(self.server, "allow_private_remote_media", False))
+        try:
+            _validate_remote_url(url, allow_private=allow_private)
+        except ValueError as exc:
+            raise _ApiError(400, "invalid_media_url", str(exc))
+        max_bytes = self.server.max_upload_bytes
+        opener = _build_safe_media_opener(allow_private)
+        deadline = time.monotonic() + 30.0
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Magi2Studio/0.7"})
+            with opener.open(req, timeout=20) as resp:
+                final_url = urllib.parse.urlsplit(resp.geturl() or url)
+                if final_url.scheme.lower() not in ("http", "https"):
+                    raise _ApiError(400, "invalid_media_url", "only http/https URLs are supported")
+                cl_hdr = resp.headers.get("Content-Length")
+                if cl_hdr is not None:
+                    try:
+                        cl = int(str(cl_hdr).strip())
+                    except ValueError:
+                        cl = -1
+                    if cl > max_bytes:
+                        raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+                chunks = []
+                total = 0
+                while True:
+                    remaining_time = deadline - time.monotonic()
+                    if remaining_time <= 0:
+                        raise _ApiError(400, "remote_media_timeout", "remote media download timed out")
+                    try:
+                        resp.fp.raw._sock.settimeout(min(20.0, max(0.1, remaining_time)))
+                    except Exception:
+                        pass
+                    remaining = max_bytes - total + 1
+                    if remaining <= 0:
+                        raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+                    chunk = resp.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise _ApiError(413, "payload_too_large", f"media exceeds {max_bytes} bytes")
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        raise _ApiError(400, "remote_media_timeout", "remote media download timed out")
+            raw = b"".join(chunks)
+        except _ApiError:
+            raise
+        except Exception:
+            raise _ApiError(400, "remote_media_fetch_failed", "failed to download remote media")
+        ext = _detect_media_ext(raw, kind)
+        if ext is None:
+            raise _ApiError(415, "unsupported_media_type", f"invalid {kind} data")
+        return self._save_upload_bytes(raw, ext)
+
+    def _ingest_media_ref(self, ref, kind: str) -> str:
+        if not isinstance(ref, str) or not ref.strip():
+            raise _ApiError(400, "invalid_media_ref", f"empty {kind} reference")
+        ref = ref.strip()
+        ref_l = ref.lower()
+        if ref_l.startswith("data:"):
+            return self._ingest_data_uri(ref, kind)
+        if ref_l.startswith("http://") or ref_l.startswith("https://"):
+            if not self.server.allow_remote_media:
+                raise _ApiError(
+                    400,
+                    "remote_media_url_disabled",
+                    "Use data:...;base64,... or enable --allow-remote-media",
+                )
+            return self._ingest_remote_url(ref, kind)
+        is_local = (
+            ref_l.startswith("file://")
+            or ref.startswith("/")
+            or ref.startswith("~")
+            or "\\" in ref
+            or (len(ref) >= 2 and ref[1] == ":")
+        )
+        if is_local:
+            if not self.server.allow_local_paths:
+                raise _ApiError(
+                    400,
+                    "local_paths_disabled",
+                    "Use data:...;base64,... or enable --allow-local-paths",
+                )
+            if ref_l.startswith("file://"):
+                local_parsed = urllib.parse.urlsplit(ref)
+                if local_parsed.scheme.lower() != "file":
+                    raise _ApiError(400, "invalid_media_ref")
+                local_path = Path(urllib.parse.unquote(local_parsed.path))
+            else:
+                local_path = Path(ref).expanduser()
+            try:
+                if not local_path.is_file():
+                    raise _ApiError(400, "local_media_not_found", "local media file not found")
+                size = local_path.stat().st_size
+                if size > self.server.max_upload_bytes:
+                    raise _ApiError(
+                        413, "payload_too_large", f"media exceeds {self.server.max_upload_bytes} bytes"
+                    )
+                raw = local_path.read_bytes()
+            except _ApiError:
+                raise
+            except OSError:
+                raise _ApiError(400, "local_media_not_found", "local media file not found")
+            ext = _detect_media_ext(raw, kind)
+            if ext is None:
+                raise _ApiError(415, "unsupported_media_type", f"invalid {kind} data")
+            return self._save_upload_bytes(raw, ext)
+        raise _ApiError(400, "invalid_media_ref", f"unsupported {kind} reference")
+
+    # ----------------------------------------------------------- Ark v3 API
+    def _handle_ark_create_task(self):
+        ct = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ct != "application/json":
+            self.close_connection = True
+            self._send_error_json(415, "unsupported_media_type")
+            return
+        max_body = max(self.server.max_upload_bytes * 3, 64 * 1024 * 1024)
+        raw = self._read_body(max_body)
+        if raw is None:
+            return
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send_error_json(400, "invalid_json")
+            return
+        if not isinstance(data, dict):
+            self._send_error_json(400, "invalid_body")
+            return
+
+        try:
+            model_raw = data.get("model")
+            if model_raw is None:
+                model_raw = ""
+            if not isinstance(model_raw, str):
+                raise _ApiError(400, "unsupported_model", "model must be a string")
+            try:
+                model_name, preset_from_model = _resolve_compat_model(
+                    model_raw, self.server.default_preset
+                )
+            except ValueError as exc:
+                raise _ApiError(400, "unsupported_model", str(exc))
+
+            explicit_preset_provided = False
+            if data.get("preset") not in (None, ""):
+                preset_raw = data.get("preset")
+                if not isinstance(preset_raw, str) or preset_raw not in VALID_PRESETS:
+                    raise _ApiError(400, "invalid_preset")
+                preset = preset_raw
+                explicit_preset_provided = True
+            else:
+                preset = preset_from_model
+            m_norm = model_raw.strip().lower()
+            for _prefix in ("sandai/", "local/"):
+                if m_norm.startswith(_prefix):
+                    m_norm = m_norm[len(_prefix):]
+                    break
+            is_preset_model = m_norm in COMPAT_MODEL_PRESETS
+
+            content = data.get("content")
+            if content is not None and not isinstance(content, list):
+                raise _ApiError(400, "invalid_content", "content must be a list")
+            text_chunks = []
+            first_frame_path = None
+            reference_groups = []
+            image_refs = 0
+            audio_refs = 0
+            video_refs = 0
+            noted_last_frame = False
+            for item in content or []:
+                if not isinstance(item, dict):
+                    raise _ApiError(400, "invalid_content", "content items must be objects")
+                itype = item.get("type")
+                if itype == "text":
+                    text_val = item.get("text")
+                    if isinstance(text_val, str) and text_val.strip():
+                        text_chunks.append(text_val)
+                    continue
+                if itype == "image_url":
+                    media_obj = item.get("image_url")
+                    ref = media_obj.get("url") if isinstance(media_obj, dict) else media_obj
+                    role = item.get("role") or "first_frame"
+                    if role == "last_frame":
+                        if not noted_last_frame:
+                            print(
+                                "[magi2-http] ignoring unsupported last_frame content item",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            noted_last_frame = True
+                        continue
+                    if role in ("", "first_frame"):
+                        if first_frame_path is None:
+                            first_frame_path = self._ingest_media_ref(ref, "image")
+                        elif image_refs < 9:
+                            path = self._ingest_media_ref(ref, "image")
+                            reference_groups.append({"image_path": path})
+                            image_refs += 1
+                        continue
+                    if role == "reference_image":
+                        if image_refs >= 9:
+                            continue
+                        path = self._ingest_media_ref(ref, "image")
+                        reference_groups.append({"image_path": path})
+                        image_refs += 1
+                        continue
+                    continue
+                if itype == "audio_url":
+                    role = item.get("role") or "reference_audio"
+                    if role not in ("", "reference_audio"):
+                        continue
+                    if audio_refs >= 3:
+                        continue
+                    media_obj = item.get("audio_url")
+                    ref = media_obj.get("url") if isinstance(media_obj, dict) else media_obj
+                    path = self._ingest_media_ref(ref, "audio")
+                    reference_groups.append({"audio_path": path})
+                    audio_refs += 1
+                    continue
+                if itype == "video_url":
+                    role = item.get("role") or "reference_video"
+                    if role not in ("", "reference_video"):
+                        continue
+                    if video_refs >= 3:
+                        continue
+                    media_obj = item.get("video_url")
+                    ref = media_obj.get("url") if isinstance(media_obj, dict) else media_obj
+                    path = self._ingest_media_ref(ref, "video")
+                    reference_groups.append({"video_path": path})
+                    video_refs += 1
+                    continue
+
+            prompt_text = "\n".join(text_chunks).strip()
+            if not prompt_text:
+                fallback_prompt = data.get("prompt")
+                if isinstance(fallback_prompt, str):
+                    prompt_text = fallback_prompt.strip()
+            if not prompt_text and first_frame_path is None and not reference_groups:
+                raise _ApiError(400, "prompt_required", "prompt or media content is required")
+
+            ratio_raw = data.get("ratio")
+            if ratio_raw in (None, ""):
+                ratio_raw = data.get("aspect_ratio")
+            if ratio_raw in (None, ""):
+                aspect_ratio = "16:9"
+            elif isinstance(ratio_raw, str):
+                ratio_val = ratio_raw.strip().lower()
+                if ratio_val in ("adaptive", "auto", "keep_ratio"):
+                    aspect_ratio = "16:9"
+                elif ratio_val in VALID_ASPECT_RATIOS:
+                    aspect_ratio = ratio_val
+                else:
+                    raise _ApiError(400, "invalid_aspect_ratio")
+            else:
+                raise _ApiError(400, "invalid_aspect_ratio")
+
+            res_raw = data.get("resolution")
+            if isinstance(res_raw, str) and res_raw.strip().lower() in VALID_RESOLUTIONS:
+                resolution = res_raw.strip().lower()
+            elif isinstance(res_raw, str) and res_raw.strip().lower() == "1080p":
+                resolution = self.server.compat_resolution
+            elif res_raw in (None, ""):
+                if is_preset_model or explicit_preset_provided:
+                    resolution = str(PRESET_DEFAULTS[preset]["resolution"])
+                else:
+                    resolution = self.server.compat_resolution
+            else:
+                resolution = self.server.compat_resolution
+
+            dur_raw = data.get("duration")
+            if dur_raw is None:
+                dur_raw = data.get("seconds")
+            if dur_raw is None or dur_raw == "":
+                seconds = 5.0
+            else:
+                if isinstance(dur_raw, bool):
+                    raise _ApiError(400, "invalid_duration")
+                try:
+                    seconds = float(dur_raw)
+                except (TypeError, ValueError):
+                    raise _ApiError(400, "invalid_duration")
+                if not math.isfinite(seconds):
+                    raise _ApiError(400, "invalid_duration")
+            seconds = max(1.0, min(seconds, self.server.compat_max_seconds))
+
+            pdef = PRESET_DEFAULTS[preset]
+            try:
+                steps = _parse_steps_field(data.get("steps"), int(pdef["steps"]))
+            except ValueError:
+                raise _ApiError(400, "invalid_steps")
+
+            try:
+                seed_val = _parse_seed_field(data.get("seed"))
+            except ValueError:
+                raise _ApiError(400, "invalid_seed")
+            seed = (
+                seed_val
+                if seed_val is not None
+                else (int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF)
+            )
+
+            try:
+                enhance = _parse_bool_field(data.get("enhance"), bool(self.server.compat_enhance))
+            except ValueError:
+                raise _ApiError(400, "invalid_enhance")
+
+            upload_id = Path(first_frame_path).name if first_frame_path else None
+            job_id, _item, status_obj = self._enqueue_job_record(
+                prompt=prompt_text,
+                preset=preset,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+                seconds=seconds,
+                fps=float(pdef.get("fps", 12.5)),
+                steps=steps,
+                seed=seed,
+                enhance=enhance,
+                image_path=first_frame_path,
+                upload_id=upload_id,
+                model=model_name,
+                reference_groups=reference_groups or None,
+            )
+        except _ApiError as exc:
+            self._send_api_error(exc)
+            return
+
+        self._send_json(
+            200,
+            {
+                "id": job_id,
+                "model": model_name,
+                "status": "queued",
+                "created_at": int(status_obj["created_at"]),
+            },
+        )
+
+    def _handle_ark_get_task(self, task_id: str):
+        if not JOB_ID_RE.fullmatch(task_id):
+            self._send_error_json(400, "invalid_job_id")
+            return
+        obj = _read_json(self._status_path(task_id))
+        if obj is None:
+            self._send_error_json(404, "not_found")
+            return
+        raw_state = str(obj.get("state", "")).strip().lower()
+        if raw_state == "queued":
+            status = "queued"
+        elif raw_state == "done":
+            status = "succeeded"
+        elif raw_state == "failed":
+            status = "failed"
+        elif raw_state == "cancelled":
+            status = "cancelled"
+        else:
+            status = "running"
+        now = time.time()
+        try:
+            created_at = int(obj.get("created_at", now))
+        except (TypeError, ValueError):
+            created_at = int(now)
+        try:
+            updated_at = int(obj.get("updated_at", created_at))
+        except (TypeError, ValueError):
+            updated_at = int(now)
+        payload = {
+            "id": task_id,
+            "model": str(obj.get("model") or "magi-2"),
+            "status": status,
+            "progress": _status_progress_pct(obj),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "resolution": obj.get("resolution") or self.server.compat_resolution,
+            "ratio": obj.get("aspect_ratio") or obj.get("ratio") or "16:9",
+            "duration": obj.get("seconds", obj.get("duration", 5.0)),
+        }
+        if status == "succeeded":
+            filename = _resolve_status_filename(obj)
+            if filename:
+                payload["content"] = {
+                    "video_url": self._build_output_url(filename, absolute=True)
+                }
+        elif status in ("failed", "cancelled"):
+            payload["error"] = {
+                "code": raw_state,
+                "message": str(obj.get("error") or raw_state),
+            }
+        self._send_json(200, payload)
+
+    def _handle_ark_delete_task(self, task_id: str):
+        if not JOB_ID_RE.fullmatch(task_id):
+            self._send_error_json(400, "invalid_job_id")
+            return
+        code, res = self._cancel_job_internal(task_id)
+        if code != 200:
+            self._send_json(code, res)
+            return
+        if "already_terminal" in res:
+            term = str(res.get("already_terminal") or "")
+            mapped = "succeeded" if term == "done" else term
+            self._send_json(
+                200,
+                {
+                    "id": task_id,
+                    "status": mapped,
+                    "cancelled": False,
+                    "already_terminal": term,
+                },
+            )
+            return
+        payload = {
+            "id": task_id,
+            "status": "cancelled",
+            "cancelled": res.get("cancelled", False),
+        }
+        if res.get("cancel_requested"):
+            payload["cancel_requested"] = True
+        self._send_json(200, payload)
+
+    # ---------------------------------------------------- OpenAI Videos API
+    def _handle_openai_models(self):
+        created = int(self.server.start_time)
+        data = [
+            {
+                "id": m,
+                "object": "model",
+                "created": created,
+                "owned_by": "magi2-sm80-170hx",
+            }
+            for m in OPENAI_VIDEO_MODELS
+        ]
+        self._send_json(200, {"object": "list", "data": data})
+
+    def _openai_video_obj(self, video_id: str, obj: dict) -> dict:
+        state = str(obj.get("state", "")).strip().lower()
+        if state == "done":
+            status = "completed"
+        elif state == "queued":
+            status = "queued"
+        elif state in ("failed", "cancelled"):
+            status = "failed"
+        elif not state:
+            status = "queued"
+        else:
+            status = "in_progress"
+        now = time.time()
+        try:
+            created_at = int(obj.get("created_at", now))
+        except (TypeError, ValueError):
+            created_at = int(now)
+        resolution = obj.get("resolution") or self.server.compat_resolution
+        aspect_ratio = obj.get("aspect_ratio") or obj.get("ratio") or "16:9"
+        size = obj.get("size")
+        if not isinstance(size, str) or not size:
+            size = _default_size_for(resolution, aspect_ratio)
+        try:
+            seconds = f"{float(obj.get('seconds', 5.0)):g}"
+        except (TypeError, ValueError):
+            seconds = "5"
+        completed_at = None
+        if state == "done":
+            ts = obj.get("finished_at") or obj.get("completed_at") or obj.get("updated_at") or now
+            try:
+                completed_at = int(ts)
+            except (TypeError, ValueError):
+                completed_at = int(now)
+        error = None
+        if state in ("failed", "cancelled"):
+            error = {"code": state, "message": str(obj.get("error") or state)}
+        return {
+            "id": video_id,
+            "object": "video",
+            "model": str(obj.get("model") or "magi-2"),
+            "status": status,
+            "progress": _status_progress_pct(obj),
+            "created_at": created_at,
+            "size": size,
+            "seconds": seconds,
+            "completed_at": completed_at,
+            "error": error,
+        }
+
+    def _handle_openai_create_video(self):
+        ct_header = self.headers.get("Content-Type", "") or ""
+        main_ct = ct_header.split(";", 1)[0].strip().lower()
+        max_body = max(self.server.max_upload_bytes * 2, 64 * 1024 * 1024)
+        file_bytes = None
+        if main_ct == "application/json":
+            raw = self._read_body(max_body)
+            if raw is None:
+                return
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send_error_json(400, "invalid_json")
+                return
+            if not isinstance(data, dict):
+                self._send_error_json(400, "invalid_body")
+                return
+            fields = data
+        elif main_ct == "multipart/form-data":
+            raw = self._read_body(max_body)
+            if raw is None:
+                return
+            try:
+                parts = _parse_multipart_form_data(ct_header, raw)
+            except ValueError as exc:
+                self._send_error_json(400, "invalid_multipart", message=str(exc))
+                return
+            fields = {}
+            for part in parts:
+                part_ctype = (part.get("content_type") or "").lower()
+                is_input_ref_file = part["name"] == "input_reference" and (
+                    part["filename"] is not None
+                    or part_ctype.startswith(("image/", "application/octet-stream"))
+                )
+                if is_input_ref_file:
+                    file_bytes = part["data"]
+                    continue
+                if part["filename"] is not None:
+                    continue
+                try:
+                    fields[part["name"]] = part["data"].decode("utf-8")
+                except UnicodeDecodeError:
+                    self._send_error_json(400, "invalid_multipart", message="invalid field encoding")
+                    return
+        else:
+            self.close_connection = True
+            self._send_error_json(415, "unsupported_media_type")
+            return
+
+        try:
+            model_raw = fields.get("model")
+            if model_raw is None or model_raw == "":
+                model_raw = "magi-2"
+            if not isinstance(model_raw, str):
+                raise _ApiError(400, "unsupported_model", "model must be a string")
+            try:
+                model_name, preset_from_model = _resolve_compat_model(
+                    model_raw, self.server.default_preset
+                )
+            except ValueError as exc:
+                raise _ApiError(400, "unsupported_model", str(exc))
+
+            explicit_preset_provided = False
+            if fields.get("preset") not in (None, ""):
+                preset_raw = fields.get("preset")
+                if not isinstance(preset_raw, str) or preset_raw not in VALID_PRESETS:
+                    raise _ApiError(400, "invalid_preset")
+                preset = preset_raw
+                explicit_preset_provided = True
+            else:
+                preset = preset_from_model
+            m_norm = model_raw.strip().lower()
+            for _prefix in ("sandai/", "local/"):
+                if m_norm.startswith(_prefix):
+                    m_norm = m_norm[len(_prefix):]
+                    break
+            is_preset_model = m_norm in COMPAT_MODEL_PRESETS
+
+            size_raw = fields.get("size")
+            if size_raw is None:
+                size_raw = ""
+            if not isinstance(size_raw, str):
+                raise _ApiError(400, "invalid_size")
+            size_text = size_raw.strip().lower()
+            default_res = self.server.compat_resolution
+            if is_preset_model or explicit_preset_provided:
+                default_res = str(PRESET_DEFAULTS[preset]["resolution"])
+            try:
+                resolution, aspect_ratio = _parse_openai_size(
+                    size_text, default_res
+                )
+            except ValueError as exc:
+                raise _ApiError(400, "invalid_size", str(exc))
+
+            res_override = fields.get("resolution")
+            if res_override not in (None, ""):
+                if not isinstance(res_override, str):
+                    raise _ApiError(400, "invalid_resolution")
+                ro = res_override.strip().lower()
+                if ro in VALID_RESOLUTIONS:
+                    resolution = ro
+                elif ro == "1080p":
+                    resolution = self.server.compat_resolution
+                else:
+                    raise _ApiError(400, "invalid_resolution")
+            ar_override = fields.get("aspect_ratio")
+            if ar_override not in (None, ""):
+                if not isinstance(ar_override, str) or ar_override.strip() not in VALID_ASPECT_RATIOS:
+                    raise _ApiError(400, "invalid_aspect_ratio")
+                aspect_ratio = ar_override.strip()
+            size_echo = size_text if size_text else _default_size_for(resolution, aspect_ratio)
+
+            sec_raw = fields.get("seconds")
+            if sec_raw is None or sec_raw == "":
+                seconds = 5.0
+            else:
+                if isinstance(sec_raw, bool):
+                    raise _ApiError(400, "invalid_seconds")
+                try:
+                    seconds = float(sec_raw)
+                except (TypeError, ValueError):
+                    raise _ApiError(400, "invalid_seconds")
+                if not math.isfinite(seconds):
+                    raise _ApiError(400, "invalid_seconds")
+            seconds = max(1.0, min(seconds, self.server.compat_max_seconds))
+
+            pdef = PRESET_DEFAULTS[preset]
+            try:
+                steps = _parse_steps_field(fields.get("steps"), int(pdef["steps"]))
+            except ValueError:
+                raise _ApiError(400, "invalid_steps")
+            try:
+                seed_val = _parse_seed_field(fields.get("seed"))
+            except ValueError:
+                raise _ApiError(400, "invalid_seed")
+            seed = (
+                seed_val
+                if seed_val is not None
+                else (int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF)
+            )
+            try:
+                enhance = _parse_bool_field(fields.get("enhance"), bool(self.server.compat_enhance))
+            except ValueError:
+                raise _ApiError(400, "invalid_enhance")
+
+            prompt_raw = fields.get("prompt")
+            if prompt_raw is None:
+                prompt = ""
+            elif isinstance(prompt_raw, str):
+                prompt = prompt_raw.strip()
+            else:
+                raise _ApiError(400, "invalid_prompt")
+
+            image_path = None
+            upload_id = None
+            if file_bytes is not None:
+                if len(file_bytes) > self.server.max_upload_bytes:
+                    raise _ApiError(
+                        413, "payload_too_large", f"media exceeds {self.server.max_upload_bytes} bytes"
+                    )
+                ext = _detect_media_ext(file_bytes, "image")
+                if ext is None:
+                    raise _ApiError(415, "unsupported_media_type", "invalid image data")
+                image_path = self._save_upload_bytes(file_bytes, ext)
+                upload_id = Path(image_path).name
+            else:
+                ref = fields.get("input_reference")
+                if ref in (None, ""):
+                    ref = fields.get("image_url")
+                if isinstance(ref, dict) and isinstance(ref.get("url"), str):
+                    ref = ref["url"]
+                if ref not in (None, ""):
+                    if not isinstance(ref, str):
+                        raise _ApiError(400, "invalid_media_ref")
+                    image_path = self._ingest_media_ref(ref, "image")
+                    upload_id = Path(image_path).name
+                elif fields.get("upload_id") not in (None, ""):
+                    uid = fields.get("upload_id")
+                    if not isinstance(uid, str) or not IMAGE_UPLOAD_ID_RE.fullmatch(uid):
+                        raise _ApiError(400, "invalid_upload_id")
+                    up = (self.server.uploads_dir / uid).resolve(strict=False)
+                    if (
+                        not up.is_relative_to(self.server.uploads_dir)
+                        or up == self.server.uploads_dir
+                        or not up.is_file()
+                    ):
+                        raise _ApiError(400, "upload_not_found")
+                    image_path = str(up)
+                    upload_id = uid
+
+            if not prompt and image_path is None:
+                raise _ApiError(400, "prompt_required", "prompt is required")
+
+            job_id, _item, status_obj = self._enqueue_job_record(
+                prompt=prompt,
+                preset=preset,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+                seconds=seconds,
+                fps=float(pdef.get("fps", 12.5)),
+                steps=steps,
+                seed=seed,
+                enhance=enhance,
+                image_path=image_path,
+                upload_id=upload_id,
+                model=model_name,
+                size=size_echo,
+            )
+        except _ApiError as exc:
+            self._send_api_error(exc)
+            return
+
+        self._send_json(
+            200,
+            {
+                "id": job_id,
+                "object": "video",
+                "model": model_name,
+                "status": "queued",
+                "progress": 0,
+                "created_at": int(status_obj["created_at"]),
+                "size": size_echo,
+                "seconds": f"{seconds:g}",
+            },
+        )
+
+    def _handle_openai_list_videos(self, parsed=None):
+        limit = 20
+        if parsed is not None:
+            try:
+                q = urllib.parse.parse_qs(parsed.query)
+                if "limit" in q:
+                    limit = max(1, min(500, int(q["limit"][0])))
+            except (ValueError, TypeError):
+                limit = 20
+        try:
+            entries = []
+            for p in self.server.status_dir.glob("*.json"):
+                if p.name == "_worker.json":
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    entries.append((st.st_mtime_ns, p))
+            entries.sort(key=lambda x: x[0], reverse=True)
+            paths = [p for _, p in entries[: max(limit * 2, 100)]]
+        except OSError:
+            paths = []
+        data = []
+        for p in paths:
+            obj = _read_json(p)
+            if not isinstance(obj, dict):
+                continue
+            video_id = str(obj.get("job_id") or p.stem)
+            if not JOB_ID_RE.fullmatch(video_id):
+                continue
+            data.append(self._openai_video_obj(video_id, obj))
+            if len(data) >= limit:
+                break
+        self._send_json(200, {"object": "list", "data": data})
+
+    def _handle_openai_get_video(self, video_id: str):
+        if not JOB_ID_RE.fullmatch(video_id):
+            self._send_error_json(400, "invalid_job_id")
+            return
+        obj = _read_json(self._status_path(video_id))
+        if obj is None:
+            self._send_error_json(404, "not_found")
+            return
+        self._send_json(200, self._openai_video_obj(video_id, obj))
+
+    def _handle_openai_video_content(self, video_id: str):
+        if not JOB_ID_RE.fullmatch(video_id):
+            self._send_error_json(400, "invalid_job_id")
+            return
+        obj = _read_json(self._status_path(video_id))
+        if obj is None:
+            self._send_error_json(404, "not_found")
+            return
+        state = str(obj.get("state", "")).strip().lower()
+        filename = _resolve_status_filename(obj)
+        if state != "done" or not filename:
+            self._send_error_json(409, "video_not_ready", status=state)
+            return
+        self._handle_output(filename)
+
+    def _handle_openai_delete_video(self, video_id: str):
+        if not JOB_ID_RE.fullmatch(video_id):
+            self._send_error_json(400, "invalid_job_id")
+            return
+        code, res = self._cancel_job_internal(video_id)
+        if code != 200:
+            self._send_json(code, res)
+            return
+        if "already_terminal" in res:
+            cancelled = False
+        else:
+            cancelled = res.get("cancelled", False)
+        self._send_json(
+            200,
+            {
+                "id": video_id,
+                "object": "video.deleted",
+                "deleted": True,
+                "cancelled": cancelled,
             },
         )
 
@@ -1014,6 +2581,10 @@ class Magi2Handler(BaseHTTPRequestHandler):
                     chunk = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
                     if not chunk:
                         self.close_connection = True
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         self._send_error_json(400, "incomplete_body")
                         return
                     if ext is None:
@@ -1021,6 +2592,10 @@ class Magi2Handler(BaseHTTPRequestHandler):
                         ext = _detect_image_ext(head)
                         if ext is None and len(head) >= 12:
                             self.close_connection = True
+                            try:
+                                tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                             self._send_error_json(415, "unsupported_media_type")
                             return
                     fh.write(chunk)
@@ -1030,6 +2605,10 @@ class Magi2Handler(BaseHTTPRequestHandler):
                     ext = _detect_image_ext(head)
                 if ext is None:
                     self.close_connection = True
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     self._send_error_json(415, "unsupported_media_type")
                     return
                 fh.flush()
@@ -1180,6 +2759,7 @@ textarea{min-height:112px;resize:vertical}
 .danger{background:rgba(239,68,68,.12);color:#fca5a5;border:1px solid rgba(239,68,68,.4);border-radius:10px;padding:8px 12px;cursor:pointer;font-size:12px}
 .danger:disabled{opacity:.5;cursor:not-allowed}
 .small-btn{background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+[hidden]{display:none !important}
 .small-btn:hover{border-color:var(--accent);color:#e0f2fe}
 .small-btn.link{color:var(--accent)}
 .error{margin-top:10px;padding:9px 11px;border:1px solid rgba(239,68,68,.4);background:rgba(239,68,68,.10);color:#fecaca;border-radius:10px;font-size:12px}
@@ -1923,6 +3503,14 @@ def create_server(
     api_key="",
     max_upload_mb=25,
     allow_local_paths=False,
+    default_preset="balanced",
+    compat_resolution="720p",
+    compat_max_seconds=8.0,
+    compat_enhance=False,
+    public_base_url="",
+    trust_proxy=False,
+    allow_remote_media=False,
+    allow_private_remote_media=False,
 ) -> ThreadingHTTPServer:
     queue_path = Path(queue_dir).expanduser().resolve()
     out_path = (Path(output_dir).expanduser() if output_dir else (queue_path / "out")).resolve()
@@ -1938,6 +3526,35 @@ def create_server(
 
     api_key = str(api_key or "")
     allow_local_paths = bool(allow_local_paths)
+    default_preset = str(default_preset or "").strip().lower()
+    if default_preset not in VALID_PRESETS:
+        default_preset = "balanced"
+    compat_resolution = str(compat_resolution or "").strip().lower()
+    if compat_resolution not in VALID_RESOLUTIONS:
+        compat_resolution = "720p"
+    try:
+        compat_max_seconds = float(compat_max_seconds)
+    except (TypeError, ValueError):
+        compat_max_seconds = 8.0
+    if not math.isfinite(compat_max_seconds):
+        compat_max_seconds = 8.0
+    compat_max_seconds = max(1.0, min(15.0, compat_max_seconds))
+    compat_enhance = bool(compat_enhance)
+    public_base_url = str(public_base_url or "").strip()
+    trust_proxy = bool(trust_proxy)
+    allow_remote_media = bool(allow_remote_media)
+    allow_private_remote_media = bool(allow_private_remote_media)
+    if public_base_url:
+        pb = urllib.parse.urlsplit(public_base_url)
+        if (
+            not public_base_url.lower().startswith(("http://", "https://"))
+            or pb.scheme.lower() not in ("http", "https")
+            or not pb.netloc
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in public_base_url)
+        ):
+            raise ValueError(
+                "refusing to start: invalid --public-base-url (must start with http:// or https://)"
+            )
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
         print(
             "[magi2-http] WARNING: bound to non-loopback address without MAGI2_HTTP_API_KEY; "
@@ -1945,9 +3562,10 @@ def create_server(
             file=sys.stderr,
             flush=True,
         )
-        if allow_local_paths:
+        if allow_local_paths or allow_remote_media:
             raise ValueError(
-                "refusing to start: non-loopback host with --allow-local-paths and no MAGI2_HTTP_API_KEY"
+                "refusing to start: non-loopback host with --allow-local-paths/--allow-remote-media "
+                "and no MAGI2_HTTP_API_KEY"
             )
 
     server = Magi2HTTPServer((host, int(port)), Magi2Handler)
@@ -1967,6 +3585,14 @@ def create_server(
     server.max_upload_bytes = max(0, int(max_upload_mb)) * 1024 * 1024
     server.max_pending_jobs = max(1, int(os.environ.get("MAGI2_HTTP_MAX_PENDING", str(MAX_PENDING_JOBS))))
     server.allow_local_paths = allow_local_paths
+    server.default_preset = default_preset
+    server.compat_resolution = compat_resolution
+    server.compat_max_seconds = compat_max_seconds
+    server.compat_enhance = compat_enhance
+    server.public_base_url = public_base_url
+    server.trust_proxy = trust_proxy
+    server.allow_remote_media = allow_remote_media
+    server.allow_private_remote_media = allow_private_remote_media
     server.start_time = time.time()
     return server
 
@@ -1980,6 +3606,43 @@ def main(argv=None) -> int:
     ap.add_argument("--api-key", default=os.environ.get("MAGI2_HTTP_API_KEY", ""))
     ap.add_argument("--max-upload-mb", type=int, default=25)
     ap.add_argument("--allow-local-paths", action="store_true")
+    ap.add_argument(
+        "--default-preset",
+        default=os.environ.get("MAGI2_PRESET", "balanced") or "balanced",
+    )
+    ap.add_argument(
+        "--compat-resolution",
+        default=os.environ.get("MAGI2_COMPAT_RESOLUTION", "720p") or "720p",
+    )
+    ap.add_argument(
+        "--compat-max-seconds",
+        type=float,
+        default=os.environ.get("MAGI2_COMPAT_MAX_SECONDS", "8") or "8",
+    )
+    ap.add_argument(
+        "--compat-enhance",
+        action="store_true",
+        default=_env_flag("MAGI2_COMPAT_ENHANCE"),
+    )
+    ap.add_argument(
+        "--public-base-url",
+        default=os.environ.get("MAGI2_PUBLIC_BASE_URL", "") or "",
+    )
+    ap.add_argument(
+        "--trust-proxy",
+        action="store_true",
+        default=_env_flag("MAGI2_TRUST_PROXY"),
+    )
+    ap.add_argument(
+        "--allow-remote-media",
+        action="store_true",
+        default=_env_flag("MAGI2_ALLOW_REMOTE_MEDIA"),
+    )
+    ap.add_argument(
+        "--allow-private-remote-media",
+        action="store_true",
+        default=_env_flag("MAGI2_ALLOW_PRIVATE_REMOTE_MEDIA"),
+    )
     args = ap.parse_args(argv)
 
     try:
@@ -1991,6 +3654,14 @@ def main(argv=None) -> int:
             api_key=args.api_key,
             max_upload_mb=args.max_upload_mb,
             allow_local_paths=args.allow_local_paths,
+            default_preset=args.default_preset,
+            compat_resolution=args.compat_resolution,
+            compat_max_seconds=args.compat_max_seconds,
+            compat_enhance=args.compat_enhance,
+            public_base_url=args.public_base_url,
+            trust_proxy=args.trust_proxy,
+            allow_remote_media=args.allow_remote_media,
+            allow_private_remote_media=args.allow_private_remote_media,
         )
     except ValueError as exc:
         print(f"[magi2-http] {exc}", file=sys.stderr, flush=True)
